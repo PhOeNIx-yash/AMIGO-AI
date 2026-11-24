@@ -28,9 +28,6 @@ export interface RuntimeConfig {
   // Visual & Performance
   targetFps: number;
   maxRenderedMessages: number;
-  defaultSparklesDensity: number;
-  minSparklesSpeed: number;
-  maxSparklesSpeed: number;
 }
 
 const resolveBaseUrl = (): string => {
@@ -85,7 +82,4 @@ export const runtimeConfig: RuntimeConfig = {
   // Performance parameters
   targetFps: 60,
   maxRenderedMessages: 200,
-  defaultSparklesDensity: 80,
-  minSparklesSpeed: 0.4,
-  maxSparklesSpeed: 1.2,
 };

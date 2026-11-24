@@ -33,7 +33,6 @@ import {
 } from "./services/assistantApi";
 import { Sparkles, ChevronUp, Shuffle, Copy, Check, Volume2, X, ThumbsUp, ThumbsDown } from "lucide-react";
 import { ErrorState } from "@/components/ui/error-state";
-import { SparklesCore } from "./components/ui/sparkles-core";
 
 // Lazy load heavy panels and modals for optimal bundle splitting
 const HistoryPanel = lazy(() =>
@@ -52,57 +51,6 @@ const GeneratedContentPanel = lazy(() =>
 function cn(...classes: (string | undefined | null | false)[]) {
   return classes.filter(Boolean).join(" ");
 }
-
-interface SparklesBackgroundProps {
-  className?: string;
-  isDark?: boolean;
-  children?: React.ReactNode;
-}
-
-const DARK_SPARKLES = ["#ffffff", "#38bdf8", "#818cf8", "#c084fc", "#67e8f9"];
-const LIGHT_SPARKLES = ["#0284c7", "#6366f1", "#06b6d4", "#3b82f6"];
-
-const SparklesBackground = React.memo(function SparklesBackground({
-  className,
-  isDark,
-  children,
-}: SparklesBackgroundProps) {
-  return (
-    <div
-      className={cn(
-        "relative min-h-screen w-full overflow-hidden bg-neutral-100 dark:bg-neutral-950",
-        className
-      )}
-    >
-      {/* Sparkles Core Main Background */}
-      <div className="absolute inset-0 pointer-events-none z-0">
-        <SparklesCore
-          id="amigo-main-sparkles"
-          background="transparent"
-          minSize={0.6}
-          maxSize={2.0}
-          particleDensity={isDark ? 80 : 50}
-          className="w-full h-full"
-          particleColor={isDark ? "#ffffff" : "#0284c7"}
-          particleColors={isDark ? DARK_SPARKLES : LIGHT_SPARKLES}
-          speed={0.8}
-          twinkle={true}
-          twinkleSpeed={1.2}
-          interactive={true}
-          cursorMode="repulse"
-          cursorRadius={130}
-          clickPush={8}
-        />
-      </div>
-
-      <div
-        className="pointer-events-none absolute inset-0 bg-neutral-900/10 dark:bg-neutral-950/20"
-      />
-
-      {children}
-    </div>
-  );
-});
 
 function renderFormattedContent(text: string) {
   if (!text) return null;
@@ -1258,7 +1206,10 @@ export default function App() {
   };
 
   return (
-    <SparklesBackground isDark={isDark} className="relative w-full h-[var(--visual-viewport-height,100dvh)] min-h-0 flex items-center justify-center">
+    <div className={cn(
+      "relative w-full h-[var(--visual-viewport-height,100dvh)] min-h-0 flex items-center justify-center overflow-hidden transition-colors duration-500",
+      isDark ? "bg-neutral-950 text-white" : "bg-neutral-100 text-slate-900"
+    )}>
       {/* Floating Trigger Button when Plugin is Minimized */}
       {!isOpen && (
         <motion.button
@@ -1832,6 +1783,6 @@ export default function App() {
         className={`fixed inset-0 w-full h-full border-0 z-50 bg-transparent ${overlayHot ? "pointer-events-auto" : "pointer-events-none"}`}
         style={{ backgroundColor: "transparent", colorScheme: "dark" }}
       />
-    </SparklesBackground>
+    </div>
   );
 }
