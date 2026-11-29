@@ -167,7 +167,7 @@
     const ORDER = ['materialize', 'crt', 'drop'];
     const forcedVariant = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('enter') : null;
     // ptr: the real cursor whenever it's on this screen (even when it hasn't moved for a while), else null.
-    const presence = { auto: false, idle: 1.5, summonIdle: 4.5, lastActive: 0, summoned: false, cursor: null, ptr: null, n: 0 };
+    const presence = { auto: false, idle: 1.5, summonIdle: 4.5, lastActive: 0, summoned: false, working: false, cursor: null, ptr: null, n: 0 };
     let SAFE = R.safe;
     // The visible screen: overlay minus menu bar / Dock / taskbar.
     const bounds = () => ({ l: SAFE.left, t: SAFE.top, r: W - SAFE.right, b: H - SAFE.bottom });
@@ -176,6 +176,8 @@
     // scoots to the closest spot that's clear of the cursor; dropping it somewhere makes that home.
     // byCursor: the cursor position it popped up beside, while it's still there for that request.
     const station = { x: null, y: null, flee: 0, moving: false, quietUntil: 0, held: false, byCursor: null };
+    // Pinned by the user (a tool or a drag): one fixed spot on this screen; no following, fleeing or roaming.
+    let pinSpot = null;
     // The pen: while a drawing holds it, the Sidekick is its cursor form and goes only where the drawing moves its
     // tip (no station, following, fleeing, idle acts or native follower). tip: the arrow's tip, in overlay px.
     // home: where it was when taken, to go back to when the cursor isn't on this screen. tw: running moves (resolved on the agent's clock). idle: a
@@ -353,6 +355,8 @@
 
     // A new request (talking, typing, summoning): come over to the cursor if it's somewhere else now.
     const comeToCursor = () => {
+      if (pinSpot) return; // pinned: it stays where the user put it
+      if (R.sidebar?.on) return; // game mode: it stays in its panel
       const p = presence.ptr;
       if (!p || !visible() || pen.held || m.dragging || m.flung) return;
       if (station.byCursor && Math.hypot(p[0] - station.byCursor[0], p[1] - station.byCursor[1]) < k.R * 2.5) return;
@@ -369,6 +373,10 @@
     // Appear beside the cursor. With the cursor on another screen: at home, unless the cursor is there
     // now, then at the nearest spot that's clear of it.
     const spot = () => {
+      if (pinSpot) { setStation(pinSpot.x, pinSpot.y); return [pinSpot.x, pinSpot.y]; }
+      // Game mode (sidebar.js): at the top of the panel at the screen's edge, never beside a cursor that isn't there.
+      const dock = R.sidebar?.dock?.();
+      if (dock) { setStation(dock[0], dock[1]); station.atDock = true; return dock; }
       const near = besideCursor();
       if (near) { setStation(near[0], near[1], presence.ptr.slice()); station.quietUntil = now + 4; return near; }
       const [cx, cy] = presence.cursor ?? [null, null];
@@ -441,6 +449,9 @@
         k.S('pop');
       }
       b.mood = opts.mood ?? null;
+      // ghost (a reply in a live conversation, host.js): heard, not read, so its bubble isn't drawn. It's still there
+      // underneath, so the mouth, the pacing and the voice keep in step with the words. Prompts and errors never are.
+      b.ghost = b.kind === 'speech' && !!opts.ghost;
       // point: hand target in body radii (e.g. [0.3, -1.6] points up) held while the bubble is open.
       b.point = opts.point ?? null;
       if (b.mood === 'happy') face.set('happy', 0.9);
@@ -586,7 +597,8 @@
       if (bb.closing) { bb.closing += dt; return; }
       if (done) {
         if (!bb.hover && !bb.expanded && !R.voiceOut?.playing()) bb.dwell += dt;
-        const linger = clamp(1.1 + bb.text.length * 0.015, 1.3, bb.overflow ? 8 : 4.5);
+        // Long enough to read, about 200 words a minute (#143: capped at 4.5 s, long replies closed mid-read).
+        const linger = clamp(1.1 + bb.text.split(/\s+/).filter(Boolean).length / 3.3, 1.3, 30);
         if (bb.kind === 'speech' && bb.dwell > linger) close(bb);
         if (bb.kind === 'thought' && bb.dwell > 0.4) close(bb);
       }
@@ -603,6 +615,7 @@
     };
     const TAIL_SIDE = { above: 'bottom', below: 'top', right: 'left', left: 'right' };
     const drawBubble = (ctx, bb) => {
+      if (bb.ghost) return; // heard, not read (open())
       const fade = bb.closing ? clamp(1 - bb.closing / 0.3, 0, 1) : clamp(bb.age / 0.22, 0, 1);
       const f = (bb.frame = bubbleBox(bb));
       if (fade <= 0 || f.w < 12 || f.h < 10) return;
@@ -686,6 +699,7 @@
 
     // ---- the bubble's words: real type, crisp at any size ----
     const drawText = (ctx, env, bb) => {
+      if (bb.ghost) return;
       const ph = bb.input && !bb.text;
       const fr = bb.frame;
       if (!fr || (!bb.text && !bb.input)) return;
@@ -711,7 +725,7 @@
         let f = fonts.get(st);
         if (!f) {
           const w = st & (md?.BOLD ?? 0) ? 700 : base, it = st & (md?.ITAL ?? 0) ? 'italic ' : '';
-          f = `${it}${w} ${fpx}px "Martian Mono", Menlo, ui-monospace, monospace`; fonts.set(st, f);
+          f = `${it}${w} ${fpx}px "Martian Mono", "Roamies Arabic", Menlo, ui-monospace, monospace`; fonts.set(st, f);
         }
         return f;
       };
@@ -724,6 +738,19 @@
         const edge = Math.min(1, fadeTop ? (cy / lh) * 1.2 : 1, fadeBot ? ((ih - cy) / lh) * 1.2 : 1);
         if (edge <= 0.02) continue;
         tctx.globalAlpha = clamp(edge, 0, 1);
+        // Arabic and Hebrew: the line is drawn whole, right-aligned, so letters join and run right to left (letter
+        // by letter on the grid they came out disjoined and backwards, #69). It drops per-letter styling there.
+        if (R.rtl(line.s)) {
+          const n = Math.min(line.s.length, shown - line.start);
+          if (n > 0) {
+            const rf = R.rtlFont(line.s, fontFor(0)); // its own narrow space between Arabic words
+            if (curFont !== rf) { curFont = rf; tctx.font = rf; }
+            tctx.fillStyle = ink; tctx.direction = 'rtl'; tctx.textAlign = 'right';
+            tctx.fillText(line.s.slice(0, n).trimEnd(), iw, cy, iw);
+            tctx.direction = 'ltr'; tctx.textAlign = 'left';
+          }
+          continue;
+        }
         for (let j = 0; j < line.s.length; j++) {
           const idx = line.start + j;
           if (idx >= shown) break;
@@ -820,10 +847,10 @@
       ctx.restore();
     };
 
-    const hitBubble = (bb, x, y) => bb && !bb.closing && x >= bb.x.x && x <= bb.x.x + bb.w.x && y >= bb.y.x && y <= bb.y.x + bb.h.x;
+    const hitBubble = (bb, x, y) => bb && !bb.closing && !bb.ghost && x >= bb.x.x && x <= bb.x.x + bb.w.x && y >= bb.y.x && y <= bb.y.x + bb.h.x;
 
     // Back beside the cursor wherever it is now (they may have moved on meanwhile), else where it was when taken.
-    const penHome = () => (presence.ptr && besideCursor(fol.side < 0 ? 'left' : 'right', presence.ptr)) ?? pen.home ?? [m.x, m.y];
+    const penHome = () => R.sidebar?.dock?.() ?? (presence.ptr && besideCursor(fol.side < 0 ? 'left' : 'right', presence.ptr)) ?? pen.home ?? [m.x, m.y];
     // Working in another app (act_in_app): it turns into its cursor and blinks from spot to spot as the helper reports
     // them, then back beside the user's cursor. Held like a drawing's pen, so it no longer chases the real cursor when
     // a step borrows it. Clicks don't wait for it: when spots come faster than it hops, it skips to the newest one.
@@ -836,10 +863,10 @@
           hand.took = true;
           if (!pen.held) await api.pen.take('hand');
         } else if (hand.want && hand.next && handHolds()) {
-          const [x, y] = hand.next;
+          const [x, y, tap] = hand.next;
           hand.next = null;
           await api.pen.jump(x, y);
-          if (handHolds()) await api.pen.tap(x, y);
+          if (tap && handHolds()) await api.pen.tap(x, y);
         } else if (!hand.want && handHolds()) {
           const [hx, hy] = penHome(), [ox, oy] = tipOff();
           await api.pen.jump(hx - ox, hy - oy);
@@ -949,18 +976,33 @@
         },
       },
       // Its work in another app: begin() when a step lands somewhere or takes the real cursor, at() for each spot
-      // (overlay px), end() when the work is over (resolves once it is back to its own size beside the cursor).
+      // (overlay px; tap: false for a hover, which a tap would make look like a click), end() when the work is over
+      // (resolves once it is back to its own size beside the cursor).
       hand: {
         begin() { if (!hand.want) { hand.want = true; handKick(); } },
-        at(x, y) { if (hand.want) { hand.next = [x, y]; handKick(); } },
+        at(x, y, { tap = true } = {}) { if (hand.want) { hand.next = [x, y, tap]; handKick(); } },
         end() { hand.want = false; hand.took = false; hand.next = null; return handKick(); },
       },
       // Make (x, y) home and move there now, e.g. to restore where the user last left it.
       place: (x, y) => {
-        setStation(x, y); m.x = x; m.y = y; m.vx = m.vy = 0; m.mode = 'rest'; m.rest = 1;
+        setStation(x, y); k.teleport(+x, +y); m.mode = 'rest'; m.rest = 1;
         station.moving = false; station.flee = 0; station.quietUntil = now + 1;
       },
+      // Keep it in one spot on this screen: no following the cursor, no hopping away, no roaming. A drag moves the pin.
+      pin: (x, y) => {
+        pinSpot = { x: +x, y: +y };
+        setStation(+x, +y); station.byCursor = null;
+        m.anchor = { x: +x, y: +y, r: 0 };
+        fol.on = false; m.drive = null;
+        // Snap there now: the tail, hands and ears go with it, instead of trailing behind as if it walked.
+        k.teleport(+x, +y); m.mode = 'rest'; m.rest = 1;
+        station.moving = false; station.flee = 0; station.quietUntil = now + 1;
+      },
+      unpin: () => { pinSpot = null; if (m.anchor) m.anchor.r = k.R * 0.35; },
+      get pinned() { return pinSpot ? { ...pinSpot } : null; },
       setAuto: (on, idle) => { presence.auto = !!on; if (idle) presence.idle = idle; presence.lastActive = now; },
+      // A request is in progress: the Sidekick stays up for the whole turn, between its thoughts, tools and replies.
+      working: (on) => { presence.working = !!on; presence.lastActive = now; },
       get visible() { return visible(); },
       // The speech bubble is still typing its words out.
       typing: () => !!b && b.kind === 'speech' && b.shown < b.text.length,
@@ -1097,6 +1139,24 @@
         return p;
       },
     };
+    // The voice's feeling (voice-out.js feel()) on the face while it talks: the eyes (the kit's face moods), the brows
+    // and the mouth between words. Every look draws these its own way (JARVIS, with no face, by its heart and a tremor).
+    const FEEL = {
+      joy: { face: 'happy', rest: 'grin' },
+      laugh: { face: 'happy', brow: 'raised', rest: 'grin' },
+      warm: { rest: 'closed' },
+      sad: { brow: 'sad', rest: 'frown' },
+      cry: { brow: 'sad', rest: 'frown' },
+      angry: { brow: 'angry', rest: 'frown' },
+      shout: { face: 'surprised', brow: 'angry' },
+      surprised: { face: 'surprised', brow: 'raised', rest: 'o' },
+      scared: { face: 'surprised', brow: 'sad', rest: 'flat' },
+      curious: { brow: 'raised', rest: 'flat' },
+      smug: { brow: 'determined', rest: 'closed' },
+      flat: { rest: 'flat' },
+      determined: { brow: 'determined', rest: 'flat' },
+      tired: { brow: 'sad', rest: 'o' },
+    };
     function bubblePose(dt) {
       {
         const t = now;
@@ -1121,16 +1181,18 @@
         const talking = b.shown < b.text.length || !!R.voiceOut?.playing();
         gestT += dt * (talking ? 1 : 0.3);
         const g = Math.sin(gestT * 3.1), g2 = Math.sin(gestT * 1.7 + 1);
-        const brow = b.mood === 'annoyed' ? 'angry' : b.mood === 'concerned' ? 'raised' : b.mood === 'determined' ? 'determined' : null;
+        const said = talking ? R.voiceOut?.feel?.() ?? null : null, feel = FEEL[said];
+        if (feel?.face) face.set(feel.face, 0.25);
+        const brow = feel?.brow ?? (b.mood === 'annoyed' ? 'angry' : b.mood === 'concerned' ? 'raised' : b.mood === 'determined' ? 'determined' : null);
         if (b.point) {
           const bob = Math.sin(t * 5) * 0.06;
-          return { arms: 1, tr: [b.point[0], b.point[1] + bob], tl: [-0.9, 0.45], mouth: mouthT > 0 ? mouthMode : 'grin', brow: 'raised', mode: talking ? 'talk' : null };
+          return { arms: 1, tr: [b.point[0], b.point[1] + bob], tl: [-0.9, 0.45], mouth: mouthT > 0 ? mouthMode : feel?.rest ?? 'grin', brow: feel?.brow ?? 'raised', rest: feel?.rest, feel: said, mode: talking ? 'talk' : null };
         }
         return {
           arms: talking ? 1 : 0.4,
           tr: [0.95 + g * 0.08, 0.05 - Math.max(0, g) * 0.35], tl: [-0.98 - g2 * 0.06, 0.25 - Math.max(0, g2) * 0.18],
           // No hop while it talks: the body (and the bubble and cards placed from it) stays level to be read.
-          mouth: mouthT > 0 ? mouthMode : b.mood === 'annoyed' ? 'frown' : null, brow, mode: talking ? 'talk' : null,
+          mouth: mouthT > 0 ? mouthMode : feel?.rest ?? (b.mood === 'annoyed' ? 'frown' : null), brow, rest: feel?.rest, feel: said, mode: talking ? 'talk' : null,
         };
       }
     }
@@ -1160,7 +1222,9 @@
         const onStage = stage();
         if (presence.auto) {
           const hover = env.mouse?.active && Math.hypot(env.mouse.x - m.x, env.mouse.y - m.y) < k.R * 1.5;
-          const busyNow = b || dying.length || tool || pen.held || now < actUntil || m.dragging || m.flung || hover || k.presence === 'in' || R.panel?.working;
+          // A turn in progress (#83) and a voice still talking both count: an answer moved onto the card has no bubble
+          // left to keep it here, and leaving mid-sentence left nothing on screen to stop it with.
+          const busyNow = b || dying.length || tool || pen.held || now < actUntil || m.dragging || m.flung || hover || k.presence === 'in' || R.panel?.working || presence.working || R.voiceOut?.playing();
           if (busyNow) presence.lastActive = now;
           const idleFor = presence.summoned ? presence.summonIdle : presence.idle;
           if (k.presence === 'shown' && now - presence.lastActive > idleFor) { presence.summoned = false; k.vanish(nextVariant()); }
@@ -1174,11 +1238,17 @@
         if (k.presence === 'shown') {
           if (station.x == null) setStation(m.x, m.y);
           const held = m.dragging || m.flung;
+          // Game mode turned on while it's up: off to the panel at the screen's edge, once (it can still be dragged).
+          const dock = R.sidebar?.dock?.();
+          if (dock && !pinSpot && !station.atDock && !held && !pen.held) { setStation(dock[0], dock[1]); m.goTo(dock[0], dock[1]); station.moving = true; station.atDock = true; }
+          else if (!dock && station.atDock) station.atDock = false;
           if (held && !station.held) station.from = [m.x, m.y];
           // Dropped somewhere new: that's home now, and the cursor gets a moment to move off.
           // A plain click (press without moving it) isn't a move.
           if (station.held && !held && station.from && Math.hypot(m.x - station.from[0], m.y - station.from[1]) > k.R * 0.5) {
             setStation(m.x, m.y); station.quietUntil = now + 2.5; station.moving = false;
+            // Dragged while pinned: that new spot is the pin now.
+            if (pinSpot) { pinSpot = { x: m.x, y: m.y }; m.anchor = { x: m.x, y: m.y, r: 0 }; }
           }
           station.held = held;
           // A fullscreen game pinned the cursor (host.js): leave the spot beside it or under it, clear of where it's pinned.
@@ -1189,11 +1259,11 @@
           }
           // Popped up beside the cursor: it goes where the cursor goes (until it's dragged somewhere).
           if (pen.held) { fol.on = false; m.drive = held ? null : penDrive; station.flee = 0; }
-          else if (!held && station.byCursor && presence.ptr) { follow(env, dt); station.flee = 0; }
+          else if (!held && !pinSpot && station.byCursor && presence.ptr) { follow(env, dt); station.flee = 0; }
           else { fol.on = false; m.drive = null; }
           nativeStep(dt, self);
           // While drawing, stay put: the user's cursor is supposed to come over here.
-          if (!held && env.mouse && !pen.held && !station.byCursor) {
+          if (!pinSpot && !held && env.mouse && !pen.held && !station.byCursor) {
             const cx = env.mouse.x, cy = env.mouse.y, dBody = Math.hypot(cx - m.x, cy - m.y);
             // Pointing right at it or its bubble means "I want this"; hovering around it means "you're in my way".
             const onIt = dBody < m.radius * 1.1 || (b && hitBubble(b, cx, cy));

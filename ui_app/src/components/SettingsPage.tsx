@@ -1690,12 +1690,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                                     <span>conf {Math.round((mem.confidence ?? 1) * 100)}%</span>
                                     <span>·</span>
                                     <span>weight {Math.round((mem.effective_weight ?? 1) * 100)}%</span>
-                                    {mem.timestamp && (
-                                      <>
-                                        <span>·</span>
-                                        <span>{new Date(mem.timestamp).toLocaleDateString()}</span>
-                                      </>
-                                    )}
+                                    {(() => {
+                                      if (!mem.timestamp) return null;
+                                      const parsed = new Date(String(mem.timestamp).replace(/^"+|"+$/g, ""));
+                                      if (Number.isNaN(parsed.getTime())) return null;
+                                      return (
+                                        <>
+                                          <span>·</span>
+                                          <span>{parsed.toLocaleDateString()}</span>
+                                        </>
+                                      );
+                                    })()}
                                   </div>
                                 </div>
                                 <div className="flex items-center space-x-1 shrink-0">

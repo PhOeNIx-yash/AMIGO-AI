@@ -1302,11 +1302,14 @@ def _tool_memory_recall(params, query, spoken):
     q_low = q.lower()
 
     fact = _as_str(params.get("fact"))
-    if action == "store" or fact:
+    if action == "store":
         if not fact:
             fact = q
-        rag_engine.add_user_fact(fact, category="user_memory")
+        rag_engine.add_user_fact(fact, category="user_memory", source="user-stated")
         return f"I've remembered that: {fact}.", None, {"status": "stored", "fact": fact}
+    if fact and not q:
+        q = fact
+        q_low = q.lower()
 
     recalled_facts = []
     recalled = rag_engine.search(

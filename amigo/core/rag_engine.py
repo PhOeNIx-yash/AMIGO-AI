@@ -189,11 +189,26 @@ def _invalidate_user_facts_cache() -> None:
 _VALID_MEMORY_SOURCES = {"user-stated", "inferred", "correction"}
 
 
+def _unquote_meta(val: Any, default: Any = "") -> Any:
+    """Decode JSON-stringified Memvid extra_metadata values cleanly."""
+    if val is None:
+        return default
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                return json.loads(s)
+            except Exception:
+                return s.strip('"')
+        return s
+    return val
+
+
 def _normalize_memory_source(source: str | None, category: str = "") -> str:
-    raw = str(source or "").strip().lower().replace("_", "-")
+    raw = str(_unquote_meta(source, "")).strip().lower().replace("_", "-")
     if raw in _VALID_MEMORY_SOURCES:
         return raw
-    cat_low = str(category or "").strip().lower()
+    cat_low = str(_unquote_meta(category, "")).strip().lower()
     if "correction" in cat_low:
         return "correction"
     if cat_low in ("inferred", "auto", "user_preference"):
@@ -231,7 +246,7 @@ def _compute_memory_decay(
     recency_factor = 1.0
     if timestamp:
         try:
-            ts_str = str(timestamp).strip().replace("Z", "+00:00")
+            ts_str = str(_unquote_meta(timestamp, "")).strip().replace("Z", "+00:00")
             parsed = datetime.datetime.fromisoformat(ts_str)
             if parsed.tzinfo is not None:
                 parsed = parsed.astimezone().replace(tzinfo=None)
@@ -305,12 +320,12 @@ def _get_user_facts_records() -> list[dict[str, Any]]:
                                 clean = str(fact).strip().strip('"')
                                 if clean and clean.lower() not in seen:
                                     seen.add(clean.lower())
-                                    cat = meta.get("category", "user_profile")
-                                    imp = float(meta.get("importance", 1.0))
+                                    cat = str(_unquote_meta(meta.get("category"), "user_profile"))
+                                    imp = float(_unquote_meta(meta.get("importance"), 1.0))
                                     src = _normalize_memory_source(meta.get("source"), cat)
-                                    raw_conf = meta.get("confidence")
-                                    conf = float(raw_conf) if raw_conf is not None else _default_confidence_for_source(src)
-                                    ts = str(meta.get("timestamp") or frame_data.get("created_at") or "")
+                                    raw_conf = _unquote_meta(meta.get("confidence"), None)
+                                    conf = float(raw_conf) if raw_conf is not None and raw_conf != "" else _default_confidence_for_source(src)
+                                    ts = str(_unquote_meta(meta.get("timestamp") or frame_data.get("created_at"), ""))
                                     fid = item.get("frame_id") or frame_data.get("frame_id") or uri
                                     records.append({
                                         "id": str(fid),

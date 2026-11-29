@@ -16,7 +16,11 @@
   R.unit = (env) => env.unit ?? Math.min(env.w, env.h);
   // Screen edges covered by the menu bar / Dock / taskbar, in CSS px. The desktop host keeps it current.
   R.safe = { top: 0, right: 0, bottom: 0, left: 0 };
-  R.setSafe = (s) => { for (const k of ['top', 'right', 'bottom', 'left']) R.safe[k] = Math.max(0, +s?.[k] || 0); R.origin = { x: +s?.ox || 0, y: +s?.oy || 0 }; };
+  R.setSafe = (s) => { for (const k of ['top', 'right', 'bottom', 'left']) R.safe[k] = Math.max(0, +s?.[k] || 0); R.origin = { x: +s?.ox || 0, y: +s?.oy || 0 };
+    // The notch capsule keeps its own space at the top while it's open (notch.js): cards and drawings land below it.
+    R.safeTop0 = R.safe.top; R.safe.top = Math.max(R.safe.top, R.notchReserve || 0);
+    // The camera notch on this screen (macOS, main.rs safe_js), for the notch capsule (notch.js), or null.
+    const n = s?.notch; R.safe.notch = n && +n.w > 0 ? { x: +n.x || 0, w: +n.w, h: +n.h || 32 } : null; };
   R.origin = { x: 0, y: 0 };
 
   // Damped 1D spring, used for squash/pop.
@@ -475,6 +479,12 @@
   // Rectangles covering where test(x, y) is true inside box [x, y, w, h], sampled every `cell` px: a run of hits
   // along a row is one rectangle, and the same run on the rows below grows it. Flat [x, y, w, h, …] in whole px,
   // each grown by `pad` all round (what's sampled moves, and the shape made from these is set a moment later).
+  // Text in a right-to-left script (Hebrew, Arabic, Syriac, Thaana, N'Ko and their presentation forms, #69).
+  const RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+  R.rtl = (s) => RTL.test(String(s ?? ''));
+  // A canvas font for right-to-left text: the Arabic font first, so its own narrow space is used between Arabic words
+  // (Martian Mono's space is a whole monospace cell). Other text keeps the font it was given.
+  R.rtlFont = (s, font) => (R.rtl(s) ? String(font).replace('"Martian Mono"', '"Roamies Arabic RTL", "Martian Mono"') : font);
   R.hitRects = (test, box, cell = 12, pad = 8) => {
     const out = [];
     const x0 = Math.floor(box[0]), y0 = Math.floor(box[1]), cols = Math.ceil(box[2] / cell), rows = Math.ceil(box[3] / cell);
@@ -576,11 +586,11 @@
         if (!pointer.active || nowMs - pointer.last > 250) setPointer(x, y);
         pointer.active = true; pointer.last = nowMs;
       } else if (x !== pointer.x || y !== pointer.y) setPointer(x, y);
-      return !!down || list.some((o) => o.c.mover.dragging || o.c.hit?.(x, y)) || !!hitAt(x, y) || !!R.panelHit?.(x, y) || !!R.askBarHit?.(x, y) || !!R.homeHit?.(x, y) || !!R.inkHit?.(x, y);
+      return !!down || list.some((o) => o.c.mover.dragging || o.c.hit?.(x, y)) || !!hitAt(x, y) || !!R.panelHit?.(x, y) || !!R.askBarHit?.(x, y) || !!R.homeHit?.(x, y) || !!R.inkHit?.(x, y) || !!R.notchHit?.(x, y);
     };
     // Linux hosts shape the window's click area from these instead of following the cursor (host.js): ptr's answer
     // for a point without moving the pointer, and the patch of screen the canvas covers now (null: nothing drawn).
-    R.hitTest = (x, y) => list.some((o) => o.c.hit?.(x, y)) || !!hitAt(x, y) || !!R.panelHit?.(x, y) || !!R.askBarHit?.(x, y) || !!R.homeHit?.(x, y) || !!R.inkHit?.(x, y);
+    R.hitTest = (x, y) => list.some((o) => o.c.hit?.(x, y)) || !!hitAt(x, y) || !!R.panelHit?.(x, y) || !!R.askBarHit?.(x, y) || !!R.homeHit?.(x, y) || !!R.inkHit?.(x, y) || !!R.notchHit?.(x, y, false);
     R.hitBox = () => (cw && ch ? [vx, vy, cw, ch] : null);
     // On the window, not the canvas: the canvas is only as big as what's drawn, and hit areas can reach past it.
     // Clicks on other page elements (the research card) are theirs.

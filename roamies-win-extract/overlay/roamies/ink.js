@@ -8,7 +8,7 @@
   if (!R || typeof document === 'undefined') return;
 
   // ---------------------------------------------------------------- look
-  const P = 4, MONO = '"Martian Mono", ui-monospace, monospace', DOTO = '"Doto", "Martian Mono", ui-monospace, monospace';
+  const P = 4, MONO = '"Martian Mono", "Roamies Arabic", ui-monospace, monospace', DOTO = '"Doto", "Martian Mono", "Roamies Arabic", ui-monospace, monospace';
   const ACC = '#78ffe2', HOT = '#e6fffa', MID = '#28c4b8', DEEP = '#0e5c60', EDGE = 'rgba(3,39,34,0.6)';
   const GLASS = 'rgba(6,22,24,0.94)', TEXT = '#dcfff6', DIM = '#8ab8b0', INKDARK = '#032722';
   const TONES = { accent: ACC, teal: '#78ffe2', amber: '#ffcf5c', coral: '#ff8a7a', lilac: '#b9a4ff', sky: '#7cc8ff', lime: '#b6f36b', red: '#ff6b6b', white: '#e8fffa' };
@@ -247,7 +247,7 @@
   // Words typing themselves in; the last couple land white.
   function typed(c, str, x, y, font, color, u, o = {}) {
     str = String(str ?? '');
-    c.save(); c.font = font; c.textBaseline = o.baseline || 'alphabetic'; c.textAlign = 'left';
+    c.save(); c.font = R.rtlFont(str, font); c.textBaseline = o.baseline || 'alphabetic'; c.textAlign = 'left';
     const full = c.measureText(str).width, x0 = o.anchor === 'middle' ? x - full / 2 : o.anchor === 'end' ? x - full : x;
     // With reduced motion the words are simply there.
     const n = reduced() ? str.length : Math.floor(str.length * clamp(u, 0, 1));
@@ -400,18 +400,7 @@
       if (out >= 1) this.alive = false;
     } });
   }
-  // Roamies v0.1.47: Cards and reply bubbles stay for as long as needed and stay while pointer rests on it (up to 60s)
-  const leaveAfter = async (m, ms) => {
-    const t0 = now(), maxWait = 60.0;
-    while (now() - t0 < ms / 1000) {
-      if ((m.hover || m.hoverId || m.pinned) && now() - t0 < maxWait) {
-        await sleep(150);
-        continue;
-      }
-      await sleep(100);
-    }
-    m.leave = now(); touch(0.5);
-  };
+  const leaveAfter = async (m, ms) => { await sleep(ms); m.leave = now(); touch(0.5); };
 
   // ---------------------------------------------------------------- screen marks
   const strokeMark = (part, pts, color = ACC, extra = {}) => add({ z: 3, part, screen: true, pts, color, ...extra, draw(b, l, t) { pen(b, l, this, this.pts, this.p, this.color, { w: this.w }); this.more?.(b, l, t); } });
@@ -585,7 +574,9 @@
   // to right); never on another card or a screen mark.
   let winRect = null;
   function place(w, h, part, strict = false) {
-    const S = scr(), top = S[1] + 12, bot = S[3] - 64; // room for the caption
+    // Game mode (sidebar.js): cards stack in the panel at the screen's right edge, below the Roamie.
+    const side = R.sidebar?.on ? R.sidebar : null;
+    const S = scr(), top = S[1] + (side ? side.top : 12), bot = S[3] - 64; // room for the caption
     // Cards keep a small gap from each other (their boxes already include the shadow), marks a bigger one. A card
     // that's fading out is no longer in the way.
     const panel = R.panel?.rect, up = marks.filter((m) => m.alive && m.card && !m.leaving);
@@ -595,6 +586,7 @@
     const overWin = !winRect || (!roomL && !roomR);
     const fits = (x) => x >= S[0] + 8 && x + w <= S[2] - 8 && (overWin || x >= winRect[0] + winRect[2] || x + w <= winRect[0]);
     const xs = [];
+    if (side) { const x = S[2] - Math.max(w, side.width - 32) / 2 - w / 2 - 16; for (let y = top; y + h <= bot; y += 12) { const r = [x, y, w, h]; if (!taken.some((q) => overlap(r, q) > 0)) return r; } if (!strict) return [x, top, w, h]; }
     if (roomL || overWin) xs.push(S[0] + 16);
     for (const b of up.map(markBox).sort((a, q) => a[0] - q[0])) { const x = b[0] + b[2] + 8; if (fits(x)) xs.push(x); }
     if (roomR) xs.push(winRect[0] + winRect[2] + 20);
@@ -608,7 +600,6 @@
   // Where a new card goes. Only a few cards stay up at once and none sits on another: the oldest close to make way
   // (the sidecar hears each one). Regression: eight cards at once left no room, and the last was drawn over the first.
   // A drawing that goes by itself (the tour, the setup showcase) keeps all of its cards.
-  // Roamies v0.1.46: Up to 8 cards now stay on screen at once (was 4)
   const MAX_CARDS = 8;
   function roomFor(w, h, part) {
     const old = () => [...new Set(marks.filter((q) => q.alive && q.card && !q.local && !q.pinned && !q.leaving && q.part !== part && !drawnBy.has(q.part)).sort((a, b) => a.born - b.born).map((q) => q.part))];
@@ -631,14 +622,28 @@
     b.fillRect(px - 4, py - 6, 8, 2); b.fillRect(px - 2, py - 4, 4, 4); b.fillRect(px - 5, py, 10, 2); b.fillRect(px - 1, py + 2, 2, 4);
   }
   async function card(m, w, h, inner, o = {}) {
-    const full = h;
+    let full = h;
     h = Math.min(full, maxCardH());
     // The size the assistant chose (draw's card_size): small or large opens zoomed (never past the screen), placed for
     // that size; full opens, then goes full screen. The corner and the full-screen button work as always afterwards.
-    const S0 = scr(), fit = Math.max(1, Math.min((S0[2] - S0[0] - 32) / (w + 8), (S0[3] - S0[1] - 100) / (h + 14)));
-    const k = Math.min(m.card_size === 'small' ? 0.8 : m.card_size === 'large' ? 1.5 : 1, fit);
-    const [x, y] = roomFor(Math.round(w * k), Math.round(h * k), m.part), bar = o.bar === false ? 0 : 26;
-    const c = add({ z: 2, part: m.part, card: true, kind: m.kind, cw: 0, ch: 0, p: 0, done: 0, w, h, ox: x, oy: y, k, sy: 0, scrollMax: Math.max(0, full - h), color: tone(m.tone), live: o.live, pinned: !!m.pinned, box: () => [x - 4, y - 4, w + 8, h + 14],
+    // Deep explain: one big card at a time, zoomed to cover most of the screen and centred above the caption; the
+    // card before it goes as it comes.
+    const deep = deepParts.has(m.part);
+    const S0 = scr();
+    let k, x, y;
+    if (deep) {
+      const before = [...new Set(marks.filter((q) => q.alive && q.card && !q.local && !q.leaving && q.part !== m.part).map((q) => q.part))];
+      for (const id of before) { R.ink.send?.({ type: 'ink_closed', part: id }); fadeOut(partMarks(id), 0.35); }
+      const SW = S0[2] - S0[0], SH = S0[3] - S0[1] - 80;
+      k = Math.max(1, Math.min((SW * 0.86) / w, (SH * 0.94) / h, 2.6));
+      x = S0[0] + (SW - w * k) / 2; y = S0[1] + Math.max(8, (SH - h * k) / 2);
+    } else {
+      const fit = Math.max(1, Math.min((S0[2] - S0[0] - 32) / (w + 8), (S0[3] - S0[1] - 100) / (h + 14)));
+      k = Math.min(m.card_size === 'small' ? 0.8 : m.card_size === 'large' ? 1.5 : 1, fit);
+      [x, y] = roomFor(Math.round(w * k), Math.round(h * k), m.part);
+    }
+    const bar = o.bar === false ? 0 : 26;
+    const c = add({ z: 2, part: m.part, card: true, kind: m.kind, cw: 0, ch: 0, p: 0, done: 0, w, h, ox: x, oy: y, k, deep, sy: 0, scrollMax: Math.max(0, full - h), color: tone(m.tone), live: o.live, box: () => [x - 4, y - 4, w + 8, h + 14],
       draw(b, l, t) {
         if (this.cw < 4) return;
         chrome(b, x, y, this.cw, this.ch, { edge: o.edge ? colorOf(this, this.color) : ACC });
@@ -684,6 +689,15 @@
         return [...more, ...out, { rect: [x, y, w, h], kind: 'card', part: m.part }];
       },
     });
+    // Taller insides (a list that got an item): the card grows, up to the screen's height and then it scrolls, and moves
+    // up if it would run off the bottom.
+    c.grow = (nh) => {
+      full = nh; h = Math.min(nh, maxCardH()); c.h = h; c.scrollMax = Math.max(0, full - h); c.sy = Math.min(c.sy, c.scrollMax);
+      if (c.p >= 1) c.ch = h;
+      const S = scr(), kk = c.k ?? 1, over = y + c.dy + h * kk + 64 - S[3];
+      if (over > 0 && !c.full) c.dy -= Math.min(over, Math.max(0, y + c.dy - S[1] - 4));
+      touch(1.2);
+    };
     await fly(x, y); sfx('expand');
     await tween(0.45, (u) => { const e = ease(u); c.cw = w * e; c.ch = h * e; penApi()?.set?.(x + c.cw * k, y + c.ch * k); });
     c.p = 1; c.done = now(); touch(1.5); syncClearAll();
@@ -692,6 +706,8 @@
     return c;
   }
   const BODY = `400 13px ${MONO}`, SMALL = `400 11px ${MONO}`;
+  // Drawn checklists that are up, by part: each takes its new items (listItems).
+  const lists = new Map();
   // The tallest a card may be: the screen less its margins and the caption.
   const maxCardH = () => Math.max(160, scr()[3] - scr()[1] - 100);
   // A row of sources: favicon (or a dot) and name, each opening its link.
@@ -822,22 +838,75 @@
         sfx('pip'); moving = true; touch(1);
       };
     },
+    // A checklist: a click on a ring ticks an item off (or back), on its words edits it, and "+ Add" adds one. The
+    // sidecar asks for the words and hears every change (list_card), and sends the new items back (listItems).
     async list(m) {
-      const TITLE = `800 20px ${DOTO}`;
+      const TITLE = `800 20px ${DOTO}`, S = { items: m.items.map(String), done: m.items.map(() => false), born: [], ver: m.items.map(() => 0), down: 0 };
+      const ticked = new Map(), ink = new Map();
       // The whole title and every point in full: 280 wide, wider while a point runs past three lines or it's too tall.
       const lay = (w) => {
-        const title = wrapRows(m.title || 'list', w - 36, TITLE), items = m.items.map((it) => wrapRows(it, w - 58, BODY)), tops = [];
+        const title = wrapRows(m.title || 'list', w - 36, TITLE), items = S.items.map((it) => wrapRows(it, w - 58, BODY)), tops = [];
         let yy = 50 + (title.length - 1) * 24; for (const r of items) { tops.push(yy); yy += r.length * 19 + 11; }
-        return { w, title, items, tops, h: 26 + yy + 6 };
+        return { w, title, items, tops, addY: yy + 2, h: 26 + yy + 2 + 26 + 14 };
       };
       let L = lay(280);
       for (const wide of [360, 440]) if (L.h > maxCardH() || L.items.some((r) => r.length > 3)) L = lay(wide);
-      const { w, title, items, tops, h } = L, rings = items.map(() => loop(0, 0, 12, 12, { pad: 0, r: 6, over: 0.1 }));
-      await card(m, w, h, function (b, l, t, x, y, age) {
+      // Each item's ring, tick and strike-through, made once (and again when its words change) so the ink holds still.
+      const shapes = (i) => {
+        const key = `${i}.${S.ver[i]}`;
+        if (!ink.has(key)) ink.set(key, { ring: loop(0, 0, 12, 12, { pad: 0, r: 6, over: 0.1 }), check: handLine([2.5, 6], [5.5, 9.5], { jitter: 0.3 }).concat(handLine([5.5, 9.5], [10.5, 2.5], { jitter: 0.3 })),
+          strikes: L.items[i].map((ln) => handLine([0, 0], [textW(ln, BODY) + 4, 0], { jitter: 0.6 })) });
+        return [key, ink.get(key)];
+      };
+      let hits = [];
+      const c = await card(m, L.w, L.h, function (b, l, t, x, y, age) {
+        hits = [];
+        const { w, title, items, tops } = L;
         title.forEach((r, i) => typed(b, r, x + 18, y + 30 + i * 24, TITLE, TEXT, (age - i * 0.2) / 0.4));
-        items.forEach((r, i) => { const a = age - 0.3 - i * 0.26; if (a <= 0) return; pen(b, l, this, rings[i].map(([px, py]) => [px + x + 18, py + y + tops[i]]), clamp(a / 0.3, 0, 1), this.color, { key: 'r' + i, w: 2.4 }); wrapped(b, r, x + 40, y + tops[i] + 11, 19, BODY, TEXT, a / 0.4); });
+        items.forEach((r, i) => {
+          const a = S.born[i] != null ? t - S.born[i] : age - 0.3 - i * 0.26;
+          if (a <= 0) return;
+          const top = y + tops[i], rh = r.length * 19, done = S.done[i], [key, sh] = shapes(i), tick = `t${i}`, edit = `e${i}`;
+          if (this.hoverId === tick || this.hoverId === edit) { b.fillStyle = rgba(ACC, 0.07); b.fillRect(this.hoverId === tick ? x + 8 : x + 34, top - 5, this.hoverId === tick ? 30 : w - 42, rh + 6); }
+          pen(b, l, this, placed(this, `r${key}`, sh.ring, x + 18, top), clamp(a / 0.3, 0, 1), done ? MID : this.color, { key: `r${key}`, w: 2.4 });
+          wrapped(b, r, x + 40, top + 11, 19, BODY, done ? DIM : TEXT, a / 0.4);
+          if (done) {
+            const u = ticked.has(i) ? t - ticked.get(i) : 9;
+            pen(b, l, this, placed(this, `c${key}`, sh.check, x + 18, top), clamp(u / 0.2, 0, 1), HOT, { key: `c${key}`, w: 2.2 });
+            sh.strikes.forEach((st, k) => pen(b, l, this, placed(this, `s${key}.${k}`, st, x + 38, top + 6 + k * 19), clamp((u - 0.1 - k * 0.2) / 0.3, 0, 1), MID, { key: `s${key}.${k}`, w: 1.8 }));
+          }
+          hits.push({ rect: [x + 8, top - 5, 30, rh + 6], kind: 'pick', id: tick }, { rect: [x + 38, top - 5, w - 46, rh + 6], kind: 'pick', id: edit });
+        });
+        const a = age - 0.3 - S.items.length * 0.26, bw = Math.round(textW('+ Add', CHIP()) + 30), br = [x + 18, y + L.addY, bw, 26];
+        if (a <= 0) return;
+        chip(b, br[0], br[1], br[2], br[3], '+ Add', a, { hover: this.hoverId === 'add', down: now() - S.down < 0.15 });
+        hits.push({ rect: br, kind: 'pick', id: 'add' });
       }, { title: 'list' });
-      for (let i = 0; i < items.length; i++) { touch(0.5); await sleep(260); }
+      c.more = () => hits.map((q) => ({ ...q, part: m.part }));
+      c.keep = true;
+      c.pick = (id) => {
+        const send = (o) => R.ink.send?.({ type: 'list_card', part: m.part, ...o });
+        if (id === 'add') { S.down = now(); sfx('pip'); send({ op: 'add' }); return; }
+        const i = Number(String(id).slice(1));
+        if (!(i >= 0 && i < S.items.length)) return;
+        if (id[0] === 'e') { sfx('pip'); send({ op: 'edit', i }); return; }
+        S.done[i] = !S.done[i];
+        if (S.done[i]) { ticked.set(i, now()); sfx('done'); } else { ticked.delete(i); sfx('tick'); }
+        send({ op: 'tick', i, done: S.done[i] });
+        touch(1.5);
+      };
+      // The sidecar's items after an add or an edit: new ones are written in, changed ones get fresh ink.
+      lists.set(m.part, (items) => {
+        if (!c.alive) { lists.delete(m.part); return; }
+        items.forEach((it, i) => {
+          if (i >= S.items.length) { S.born[i] = now(); S.done[i] = false; S.ver[i] = 0; sfx('pip'); } else if (it !== S.items[i]) S.ver[i]++;
+        });
+        S.items = items.slice(); S.done.length = items.length;
+        L = lay(L.w);
+        c.__ol = {}; c.__at = {};
+        c.grow(L.h);
+      });
+      for (let i = 0; i < S.items.length; i++) { touch(0.5); await sleep(260); }
     },
     async clip(m) {
       const TF = `800 18px ${DOTO}`, CF = `400 12px ${MONO}`;
@@ -1019,8 +1088,6 @@
     quiz: (m) => drawQuiz(m),
     ticket: (m) => drawTicket(m),
     medal: (m) => drawMedal(m),
-    image: (m) => drawImageCard(m),
-    gallery: (m) => drawGalleryCard(m),
   };
 
   // ---------------------------------------------------------------- molecules: a 2D layout from the parsed SMILES
@@ -1819,350 +1886,6 @@
     sfx('hype'); burst(cx, cy, true);
   }
 
-  function loadOverlayImage(url, fbUrl) {
-    return new Promise((resolve) => {
-      if (!url && !fbUrl) return resolve(null);
-      const img = new Image();
-      let done = false;
-      const timer = setTimeout(() => {
-        if (!done) { done = true; resolve(null); }
-      }, 4000);
-      img.onload = () => {
-        if (!done) {
-          done = true;
-          clearTimeout(timer);
-          touch();
-          resolve(img.naturalWidth && img.naturalHeight ? img : null);
-        }
-      };
-      img.onerror = () => {
-        if (fbUrl && fbUrl !== url) {
-          const fb = new Image();
-          fb.onload = () => {
-            if (!done) {
-              done = true;
-              clearTimeout(timer);
-              touch();
-              resolve(fb.naturalWidth && fb.naturalHeight ? fb : null);
-            }
-          };
-          fb.onerror = () => {
-            if (!done) { done = true; clearTimeout(timer); resolve(null); }
-          };
-          fb.src = fbUrl;
-        } else {
-          if (!done) { done = true; clearTimeout(timer); resolve(null); }
-        }
-      };
-      img.src = url || fbUrl;
-    });
-  }
-
-  async function drawImageCard(m) {
-    const w = 400;
-    const HEAD = `800 18px ${DOTO}`, BODY_FONT = `400 12px ${MONO}`;
-    const imgUrl = m.image_url || m.src || m.url || '';
-    const fbUrl = m.thumbnail_url || m.thumb || '';
-
-    // Asynchronously load image without blocking card creation:
-    // First try thumbnail (or direct URL) for instant display, then swap in full-res
-    const state = { img: null, loaded: false, failed: false };
-    const primaryUrl = fbUrl || imgUrl;
-    if (primaryUrl) {
-      const im1 = new Image();
-      im1.onload = () => {
-        if (!state.failed) {
-          state.img = im1;
-          state.loaded = true;
-          touch(1.2);
-        }
-        if (imgUrl && imgUrl !== primaryUrl) {
-          const im2 = new Image();
-          im2.onload = () => {
-            if (!state.failed) {
-              state.img = im2;
-              touch(1.2);
-            }
-          };
-          im2.src = imgUrl;
-        }
-      };
-      im1.onerror = () => {
-        if (imgUrl && imgUrl !== primaryUrl) {
-          const im2 = new Image();
-          im2.onload = () => {
-            state.img = im2;
-            state.loaded = true;
-            touch(1.2);
-          };
-          im2.onerror = () => {
-            state.failed = true;
-            touch(0.6);
-          };
-          im2.src = imgUrl;
-        } else {
-          state.failed = true;
-          touch(0.6);
-        }
-      };
-      im1.src = primaryUrl;
-    } else {
-      state.failed = true;
-    }
-
-    const pad = 20;
-    const contentW = w - pad * 2;
-    const heads = m.heading ? wrapRows(m.heading, contentW, HEAD) : [];
-    const headH = heads.length ? heads.length * 24 + 8 : 0;
-    const rows = m.text ? wrapRows(m.text, contentW, BODY_FONT) : [];
-    const textH = rows.length ? rows.length * 17 + 8 : 0;
-    const items = (m.items ?? []).map((it) => wrapRows(it, contentW - 24, BODY_FONT));
-    const itemsH = items.reduce((s, r) => s + r.length * 17 + 6, 0);
-
-    const imgH = primaryUrl ? 175 : 0;
-    const domain = m.domain || (m.source_url ? ellipsize(m.source_url.replace(/^https?:\/\//, ''), 32, `500 10px ${MONO}`) : '');
-    const domH = domain ? 26 : 0;
-    const h = 26 + 16 + (imgH ? imgH + 14 : 0) + headH + textH + itemsH + domH + 12;
-
-    const ticks = items.map((_, i) => handLine([0, 0], [7, 0], { jitter: 0.3 }));
-    let hits = [];
-
-    const c = await card(m, w, h, function (b, l, t, x, y, age) {
-      let yy = y + 26 + 14;
-      if (imgH) {
-        const ix = x + pad, iy = yy;
-        if (!state.failed) {
-          b.save();
-          b.beginPath();
-          const r = 6;
-          b.moveTo(ix + r, iy);
-          b.lineTo(ix + contentW - r, iy);
-          b.quadraticCurveTo(ix + contentW, iy, ix + contentW, iy + r);
-          b.lineTo(ix + contentW, iy + imgH - r);
-          b.quadraticCurveTo(ix + contentW, iy + imgH, ix + contentW - r, iy + imgH);
-          b.lineTo(ix + r, iy + imgH);
-          b.quadraticCurveTo(ix, iy + imgH, ix, iy + imgH - r);
-          b.lineTo(ix, iy + r);
-          b.quadraticCurveTo(ix, iy, ix + r, iy);
-          b.closePath();
-          b.clip();
-
-          if (state.loaded && state.img && state.img.naturalWidth && state.img.naturalHeight) {
-            const sAspect = contentW / imgH;
-            const iAspect = state.img.naturalWidth / state.img.naturalHeight;
-            let sx = 0, sy = 0, sw = state.img.naturalWidth, sh = state.img.naturalHeight;
-            if (iAspect > sAspect) {
-              sw = Math.round(sh * sAspect);
-              sx = Math.round((state.img.naturalWidth - sw) / 2);
-            } else {
-              sh = Math.round(sw / sAspect);
-              sy = Math.round((state.img.naturalHeight - sh) / 2);
-            }
-            b.drawImage(state.img, sx, sy, sw, sh, ix, iy, contentW, imgH);
-          } else {
-            b.fillStyle = 'rgba(120, 255, 226, 0.04)';
-            b.fillRect(ix, iy, contentW, imgH);
-            typed(b, 'Loading visual...', ix + contentW / 2, iy + imgH / 2 + 4, `500 11px ${MONO}`, DIM, 1, { anchor: 'middle' });
-          }
-          b.restore();
-
-          b.strokeStyle = 'rgba(120, 255, 226, 0.2)';
-          b.lineWidth = 1;
-          b.strokeRect(ix, iy, contentW, imgH);
-
-          if (m.source_url) {
-            hits.push({ rect: [ix, iy, contentW, imgH], kind: 'link', url: m.source_url });
-          }
-        }
-        yy += imgH + 14;
-      }
-
-      if (heads.length) {
-        heads.forEach((r, i) => typed(b, r, x + pad, yy + 16 + i * 24, HEAD, TEXT, (age - i * 0.2) / 0.5));
-        yy += headH;
-      }
-
-      if (rows.length) {
-        wrapped(b, rows, x + pad, yy + 4, 17, BODY_FONT, TEXT, (age - 0.2) / 0.6);
-        yy += textH;
-      }
-
-      if (items.length) {
-        items.forEach((r, i) => {
-          const a = age - 0.3 - i * 0.2;
-          if (a <= 0) return;
-          pen(b, l, this, ticks[i].map(([px, py]) => [px + x + pad + 2, py + yy + 1]), clamp(a / 0.2, 0, 1), this.color, { key: 'imgk' + i, w: 2.4 });
-          wrapped(b, r, x + pad + 16, yy + 4, 17, BODY_FONT, TEXT, a / 0.5);
-          yy += r.length * 17 + 6;
-        });
-      }
-
-      if (domain && m.source_url) {
-        const dw = Math.round(textW(domain, `500 10px ${MONO}`) + 24);
-        const dx = x + pad, dy = yy + 2;
-        b.fillStyle = 'rgba(120, 255, 226, 0.08)';
-        b.fillRect(dx, dy, dw, 18);
-        b.strokeStyle = 'rgba(120, 255, 226, 0.25)';
-        b.strokeRect(dx, dy, dw, 18);
-        typed(b, domain + ' ↗', dx + 8, dy + 13, `500 10px ${MONO}`, ACC, (age - 0.4) / 0.4);
-        hits.push({ rect: [dx, dy, dw, 18], kind: 'link', url: m.source_url });
-      }
-    }, { title: m.title || 'image' });
-
-    c.more = () => hits.map((q) => ({ ...q, part: m.part }));
-  }
-
-  async function drawGalleryCard(m) {
-    const w = 450;
-    const HEAD = `800 18px ${DOTO}`, BODY_FONT = `400 12px ${MONO}`;
-    const rawImgs = Array.isArray(m.images) ? m.images.slice(0, 4) : [];
-
-    // Asynchronously load gallery images without stalling card presentation
-    const states = rawImgs.map((im) => {
-      const state = { img: null, loaded: false, failed: false, item: im };
-      const u = im.image_url || im.src || im.url || '';
-      const fb = im.thumbnail_url || im.thumb || '';
-      const firstSrc = fb || u;
-      if (firstSrc) {
-        const im1 = new Image();
-        im1.onload = () => {
-          if (!state.failed) {
-            state.img = im1;
-            state.loaded = true;
-            touch(1.2);
-          }
-          if (u && u !== firstSrc) {
-            const im2 = new Image();
-            im2.onload = () => {
-              if (!state.failed) {
-                state.img = im2;
-                touch(1.2);
-              }
-            };
-            im2.src = u;
-          }
-        };
-        im1.onerror = () => {
-          if (u && u !== firstSrc) {
-            const im2 = new Image();
-            im2.onload = () => {
-              state.img = im2;
-              state.loaded = true;
-              touch(1.2);
-            };
-            im2.onerror = () => {
-              state.failed = true;
-              touch(0.6);
-            };
-            im2.src = u;
-          } else {
-            state.failed = true;
-            touch(0.6);
-          }
-        };
-        im1.src = firstSrc;
-      } else {
-        state.failed = true;
-      }
-      return state;
-    });
-
-    const count = states.length;
-    const pad = 20;
-    const contentW = w - pad * 2;
-
-    const heads = m.heading ? wrapRows(m.heading, contentW, HEAD) : [];
-    const headH = heads.length ? heads.length * 24 + 8 : 0;
-    const rows = m.text ? wrapRows(m.text, contentW, BODY_FONT) : [];
-    const textH = rows.length ? rows.length * 17 + 8 : 0;
-
-    const cols = count >= 2 ? 2 : 1;
-    const cellW = cols === 2 ? Math.floor((contentW - 10) / 2) : contentW;
-    const cellH = cols === 2 ? 115 : 170;
-    const gridRows = count > 2 ? 2 : (count > 0 ? 1 : 0);
-    const gridH = gridRows ? gridRows * cellH + (gridRows - 1) * 10 + 14 : 0;
-
-    const h = 26 + 16 + headH + (gridH || 0) + textH + 16;
-    let hits = [];
-
-    const c = await card(m, w, h, function (b, l, t, x, y, age) {
-      let yy = y + 26 + 14;
-
-      if (heads.length) {
-        heads.forEach((r, i) => typed(b, r, x + pad, yy + 16 + i * 24, HEAD, TEXT, (age - i * 0.2) / 0.5));
-        yy += headH;
-      }
-
-      if (count > 0) {
-        states.forEach((st, idx) => {
-          const item = st.item;
-          const col = idx % cols;
-          const row = Math.floor(idx / cols);
-          const cx = x + pad + col * (cellW + 10);
-          const cy = yy + row * (cellH + 10);
-
-          b.save();
-          b.beginPath();
-          const r = 6;
-          b.moveTo(cx + r, cy);
-          b.lineTo(cx + cellW - r, cy);
-          b.quadraticCurveTo(cx + cellW, cy, cx + cellW, cy + r);
-          b.lineTo(cx + cellW, cy + cellH - r);
-          b.quadraticCurveTo(cx + cellW, cy + cellH, cx + cellW - r, cy + cellH);
-          b.lineTo(cx + r, cy + cellH);
-          b.quadraticCurveTo(cx, cy + cellH, cx, cy + cellH - r);
-          b.lineTo(cx, cy + r);
-          b.quadraticCurveTo(cx, cy, cx + r, cy);
-          b.closePath();
-          b.clip();
-
-          if (st.loaded && st.img && st.img.naturalWidth && st.img.naturalHeight) {
-            const sAspect = cellW / cellH;
-            const iAspect = st.img.naturalWidth / st.img.naturalHeight;
-            let sx = 0, sy = 0, sw = st.img.naturalWidth, sh = st.img.naturalHeight;
-            if (iAspect > sAspect) {
-              sw = Math.round(sh * sAspect);
-              sx = Math.round((st.img.naturalWidth - sw) / 2);
-            } else {
-              sh = Math.round(sw / sAspect);
-              sy = Math.round((st.img.naturalHeight - sh) / 2);
-            }
-            b.drawImage(st.img, sx, sy, sw, sh, cx, cy, cellW, cellH);
-          } else {
-            b.fillStyle = 'rgba(120, 255, 226, 0.04)';
-            b.fillRect(cx, cy, cellW, cellH);
-            if (!st.failed) {
-              typed(b, '...', cx + cellW / 2, cy + cellH / 2, `500 11px ${MONO}`, DIM, 1, { anchor: 'middle' });
-            }
-          }
-
-          b.fillStyle = 'rgba(0,0,0,0.65)';
-          b.fillRect(cx, cy + cellH - 22, cellW, 22);
-          b.restore();
-
-          const cap = ellipsize(item.title || item.domain || 'Source', cellW - 12, `500 10px ${MONO}`);
-          typed(b, cap, cx + 6, cy + cellH - 7, `500 10px ${MONO}`, TEXT, age / 0.4);
-
-          b.strokeStyle = 'rgba(120, 255, 226, 0.2)';
-          b.lineWidth = 1;
-          b.strokeRect(cx, cy, cellW, cellH);
-
-          const linkUrl = item.source_url || item.image_url;
-          if (linkUrl) {
-            hits.push({ rect: [cx, cy, cellW, cellH], kind: 'link', url: linkUrl });
-          }
-        });
-        yy += gridH;
-      }
-
-      if (rows.length) {
-        wrapped(b, rows, x + pad, yy + 6, 17, BODY_FONT, TEXT, (age - 0.2) / 0.6);
-      }
-    }, { title: m.title || 'gallery' });
-
-    c.more = () => hits.map((q) => ({ ...q, part: m.part }));
-  }
-
   // ---------------------------------------------------------------- edits on what's drawn (part ids p1, p2 …)
   const partMarks = (id) => marks.filter((m) => m.alive && m.part === id);
   const partBox = (ms) => ms.reduce((u, m) => union(u, markBox(m)), null);
@@ -2237,10 +1960,22 @@
   // Spoken lines: the marks are released across the line from when its audio starts (voice-out.js learns how many
   // characters a second the voice says); text only, about 2.6 words a second.
   const cps = () => R.voiceOut?.cps?.() ?? 15;
-  async function voiceStart() {
+  // A slow connection can take several seconds to start the voice (#143): the drawing waits for it rather than running
+  // ahead. P: how much of the reply had played when the drawing's lines began.
+  async function voiceStart(clock) {
     const t0 = now();
-    while (now() - t0 < 2.5) { if (R.voiceOut?.playing()) return now(); await sleep(50); }
+    while (now() - t0 < 8) { if (R.voiceOut?.playing()) { clock.P = R.voiceOut.played?.() ?? null; return now(); } await sleep(50); }
     return now();
+  }
+  // Until the voice has said `chars` of the drawing's lines, by the audio that has actually played, so a voice that
+  // stalls (chunks arriving late) holds the drawing too. With no voice going, the clock's estimate `t` instead.
+  async function untilSaid(chars, clock, t, gen) {
+    const V = R.voiceOut;
+    while (gen === G.gen) {
+      if (clock.P == null || !V?.speaking?.()) return until_(t, gen);
+      if ((V.played() - clock.P) * cps() >= chars) return;
+      await sleep(50);
+    }
   }
   const until_ = async (t, gen) => { while (now() < t && gen === G.gen) await sleep(Math.min(100, (t - now()) * 1000)); };
 
@@ -2259,15 +1994,18 @@
     return f(m, ctx);
   }
   async function runBeat(b, e, clock, gen) {
-    const voiced = b.voiced && clock.T != null, chars = String(b.caption ?? '').length;
-    const t0 = voiced ? Math.max(now(), clock.T + clock.before / cps()) : now();
+    const voiced = b.voiced && clock.T != null, chars = String(b.caption ?? '').length, said = clock.before;
+    const est = voiced ? Math.max(now(), clock.T + said / cps()) : now();
     const dur = voiced ? Math.max(1.2, chars / cps()) : Math.max(1.6, String(b.caption ?? '').split(/\s+/).filter(Boolean).length / 2.6);
     clock.before += chars + 1;
-    // Behind the voice (the previous beat's marks took longer than its line): draw this one faster to catch up.
-    const late = now() - t0;
-    if (penApi()) penApi().speed = late > 0.4 ? clamp(1 + late / 2, 1, 2.5) : 1;
-    await until_(t0, gen);
+    if (voiced) await untilSaid(said, clock, est, gen); else await until_(est, gen);
     if (gen !== G.gen) return;
+    // Behind the voice (the previous beat's marks took longer than its line): this line started `late` seconds ago, so
+    // its marks are timed from then and drawn faster to catch up.
+    const V = R.voiceOut, heard = voiced && clock.P != null && V?.speaking?.() ? (V.played() - clock.P) * cps() : null;
+    const late = Math.min(dur, heard != null ? Math.max(0, heard - said) / cps() : Math.max(0, now() - est));
+    if (penApi()) penApi().speed = late > 0.4 ? clamp(1 + late / 2, 1, 2.5) : 1;
+    const t0 = now() - late;
     caption.show(b.caption);
     upcoming = b.marks.filter((m) => m.at?.rect && SCREEN_MARKS[m.kind]).map((m) => grow(rectOf(m), 4));
     const ctx = { num: 0 }, made = [];
@@ -2283,6 +2021,14 @@
     }
     upcoming = [];
     await until_(t0 + dur, gen);
+    // A deep card closes when the next opens (#143): written replies keep it up long enough to read, and longer while
+    // the pointer rests on it (up to a minute). Spoken ones follow the voice, which is saying the next line.
+    if (b.read && !voiced) {
+      await until_(t0 + Math.max(dur, b.read), gen);
+      const mine = () => marks.filter((q) => q.alive && q.deep && b.marks.some((x) => x.part && x.part === q.part));
+      const held = now();
+      while (gen === G.gen && now() - held < 60 && G.ptr && mine().some((q) => inside(markBox(q), G.ptr[0], G.ptr[1]))) await sleep(200);
+    }
     if (gen !== G.gen || !b.wait) return;
     const result = await waitFor(b, made, gen);
     G.clock = null;
@@ -2316,6 +2062,7 @@
   async function runSeg(e, gen) {
     R.ink.send?.({ type: 'draw_started', id: e.id, seg: e.seg });
     if (e.fade) for (const b of e.beats ?? []) for (const m of b.marks) if (m.part) drawnBy.set(m.part, e.id);
+    if (e.deep) for (const b of e.beats ?? []) for (const m of b.marks) if (m.part) deepParts.add(m.part);
     if (e.win) winRect = locRect(e.win);
     if (e.busy?.length) busyRects = e.busy.map(locRect);
     for (const ed of e.edits ?? []) { if (gen !== G.gen) return; if (ed.do !== 'clear') { await take(); G.held = true; } await edit(ed); }
@@ -2325,8 +2072,8 @@
     // when the next line is only spoken once its beat is sent.
     const voiced = (e.beats ?? []).some((b) => b.voiced);
     let clock = G.clock?.id === e.id ? G.clock : null;
-    if (!clock) clock = G.clock = { id: e.id, T: voiced ? await voiceStart() : null, before: 0 };
-    else if (clock.T == null && voiced) clock.T = await voiceStart();
+    if (!clock) { clock = G.clock = { id: e.id, T: null, P: null, before: 0 }; if (voiced) clock.T = await voiceStart(clock); }
+    else if (clock.T == null && voiced) clock.T = await voiceStart(clock);
     for (const b of e.beats ?? []) { if (gen !== G.gen) return; await runBeat(b, e, clock, gen); }
   }
   async function pump() {
@@ -2349,6 +2096,7 @@
   // A drawing that goes by itself (the welcome tour): faded `sec` after it finishes, waiting while the pointer rests
   // on one of its pieces (they may be about to click a button).
   const drawnBy = new Map(); // part → drawing id, for drawings that fade by themselves
+  const deepParts = new Set(); // parts of a deep explanation: big cards, one at a time
   function fadeLater(id, sec) {
     const mine = () => marks.filter((m) => m.alive && drawnBy.get(m.part) === id);
     const tick = () => {
@@ -2627,13 +2375,11 @@
     send: null, invoke: null,
     // A segment of a drawing from the sidecar: { id, seg, beats, edits, last, win, busy }.
     play(e) { G.q.push(e); pump(); },
-    pin: pinPart,
-    edit: (ed) => edit(ed),
     // { screen: true } clears the screen marks (cards stay); otherwise everything but the reminders card, which
-    // { all: true } (Esc) takes too. stop: also ends what's playing.
+    // { all: true } (Esc) takes too. parts: these go as well (a cancelled request's cards). stop: also ends what's playing.
     clear(e = {}) {
       if (e.stop || !e.screen) stop();
-      const gone = marks.filter((m) => m.alive && !m.pinned && (e.screen ? m.screen : e.all || !m.local));
+      const gone = marks.filter((m) => m.alive && !m.pinned && (e.parts?.includes(m.part) || (e.screen ? m.screen : e.all || !m.local)));
       fadeOut(gone);
     },
     // Another window came to the front, or that window moved or closed: the drawing no longer sits on what it was
@@ -2654,5 +2400,10 @@
     whenIdle: () => (G.playing || G.q.length ? new Promise((r) => G.idle.push(r)) : Promise.resolve()),
     // Where a card w × h would go now (the web answer card uses it, so it lines up with the drawn ones): [x, y, w, h].
     spot: (w, h) => place(w, h),
+    // A rect from the helpers (screen points) in this overlay's coordinates, for game mode (sidebar.js).
+    toLocal: (r) => locRect(r),
+    sidebarChanged: () => touch(0.5),
+    // A drawn list's items after the user added or edited one (the sidecar sends them back).
+    listItems(part, items) { if (Array.isArray(items)) lists.get(part)?.(items.map(String)); },
   };
 })();

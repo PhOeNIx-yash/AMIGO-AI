@@ -1,7 +1,7 @@
 """
 Unified Speech Engine Module for Amigo Voice Assistant.
 Handles high-fidelity Neural Text-to-Speech (TTS via Pocket TTS / Kyutai 24kHz Offline Mimi neural engine)
-and Offline Speech-to-Text (STT via Vosk Neural Recognizer).
+and Offline Multilingual Speech-to-Text (STT via Faster-Whisper + Silero VAD).
 """
 
 import base64
@@ -1045,106 +1045,116 @@ def stop_speaking() -> None:
 
 
 # ────────────────────────────────────────────────────────────────
-# ── VOSK HIGH-ACCURACY OFFLINE SPEECH-TO-TEXT (STT) ENGINE ──────
+# ── FASTER-WHISPER MULTILINGUAL OFFLINE SPEECH-TO-TEXT (STT) ───────
 # ────────────────────────────────────────────────────────────────
 
-_vosk_model = None
-_vosk_model_lock = threading.Lock()
-_VOSK_INIT_ATTEMPTED = False
-_VOSK_IS_AVAILABLE = False
-_VOSK_DIR = os.path.join(_MODELS_ROOT, "vosk")
+_whisper_model = None
+_whisper_model_lock = threading.Lock()
+_WHISPER_INIT_ATTEMPTED = False
+_WHISPER_IS_AVAILABLE = False
+_WHISPER_DIR = os.path.join(_MODELS_ROOT, "whisper")
+_WHISPER_MODEL_SIZE = os.environ.get("AMIGO_WHISPER_MODEL", "base")
 
 
-def _find_vosk_model_path() -> str:
-    candidates = [
-        os.path.join(_VOSK_DIR, "vosk-model-small-en-in-0.4"),
-        os.path.join(_VOSK_DIR, "vosk-model-small-en-us-0.15"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "vosk", "vosk-model-small-en-in-0.4"),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "vosk", "vosk-model-small-en-us-0.15"),
-    ]
-    for path in candidates:
-        if os.path.isdir(path) and (os.path.exists(os.path.join(path, "am")) or os.path.exists(os.path.join(path, "ivector"))):
-            return path
-
-    if os.path.isdir(_VOSK_DIR):
-        for sub in os.listdir(_VOSK_DIR):
-            sub_path = os.path.join(_VOSK_DIR, sub)
-            if os.path.isdir(sub_path) and (os.path.exists(os.path.join(sub_path, "am")) or os.path.exists(os.path.join(sub_path, "ivector"))):
-                return sub_path
-    return ""
-
-
-def _ensure_vosk_model_downloaded() -> str:
-    existing = _find_vosk_model_path()
-    if existing:
-        return existing
-
-    os.makedirs(_VOSK_DIR, exist_ok=True)
-    zip_path = os.path.join(_VOSK_DIR, "model.zip")
-    url = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
-    try:
-        logger.info("[STT] Downloading lightweight Vosk offline model (~40MB)...")
-        import requests
-        req_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        with requests.get(url, headers=req_headers, stream=True, timeout=30.0) as resp:
-            resp.raise_for_status()
-            with open(zip_path, "wb") as out_f:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if chunk:
-                        out_f.write(chunk)
-        import zipfile
-        with zipfile.ZipFile(zip_path, "r") as z:
-            z.extractall(_VOSK_DIR)
-        if os.path.exists(zip_path):
-            os.remove(zip_path)
-        logger.info("[STT] Vosk offline STT model downloaded and unpacked successfully.")
-        return _find_vosk_model_path()
-    except Exception as e:
-        logger.error("[STT] Failed to download Vosk model: %s", e)
-        if os.path.exists(zip_path):
-            try:
-                os.remove(zip_path)
-            except Exception:
-                pass
-        return ""
+def _has_cached_whisper_model() -> bool:
+    if not os.path.isdir(_WHISPER_DIR):
+        return False
+    for root, _, files in os.walk(_WHISPER_DIR):
+        fset = set(files)
+        if "model.bin" in fset and "config.json" in fset and ("vocabulary.txt" in fset or "vocabulary.json" in fset):
+            return True
+    return False
 
 
 def get_stt_recognizer():
-    global _vosk_model, _VOSK_INIT_ATTEMPTED, _VOSK_IS_AVAILABLE
-    if _vosk_model is not None:
-        return _vosk_model
+    global _whisper_model, _WHISPER_INIT_ATTEMPTED, _WHISPER_IS_AVAILABLE
+    if _whisper_model is not None:
+        return _whisper_model
 
-    with _vosk_model_lock:
-        if _vosk_model is not None:
-            return _vosk_model
-        if _VOSK_INIT_ATTEMPTED and not _VOSK_IS_AVAILABLE:
+    with _whisper_model_lock:
+        if _whisper_model is not None:
+            return _whisper_model
+        if _WHISPER_INIT_ATTEMPTED and not _WHISPER_IS_AVAILABLE:
             return None
 
-        _VOSK_INIT_ATTEMPTED = True
+        _WHISPER_INIT_ATTEMPTED = True
         try:
-            from vosk import Model, SetLogLevel
-            SetLogLevel(-1)
+            from faster_whisper import WhisperModel
         except ImportError:
-            logger.warning("[STT] vosk not installed.")
-            _VOSK_IS_AVAILABLE = False
+            logger.warning("[STT] faster-whisper not installed.")
+            _WHISPER_IS_AVAILABLE = False
             return None
 
-        model_path = _ensure_vosk_model_downloaded()
-        if not model_path:
-            _VOSK_IS_AVAILABLE = False
-            return None
+        os.makedirs(_WHISPER_DIR, exist_ok=True)
+        local_only = _has_cached_whisper_model()
+
+        # Prefer CUDA float16 when available, otherwise CPU int8
+        device = "cpu"
+        compute_type = "int8"
+        try:
+            import ctranslate2
+            if ctranslate2.get_cuda_device_count() > 0:
+                device = "cuda"
+                compute_type = "float16"
+        except Exception:
+            pass
+
+        prev_offline = os.environ.get("HF_HUB_OFFLINE")
+        prev_hf_const = None
+        if not local_only:
+            os.environ["HF_HUB_OFFLINE"] = "0"
+            try:
+                import huggingface_hub.constants as _hf_const
+                prev_hf_const = getattr(_hf_const, "HF_HUB_OFFLINE", None)
+                _hf_const.HF_HUB_OFFLINE = False
+            except Exception:
+                pass
 
         try:
             t0 = time.perf_counter()
-            logger.info("[STT] Loading Vosk offline engine from %s...", model_path)
-            _vosk_model = Model(model_path)
-            _VOSK_IS_AVAILABLE = True
-            logger.info("[STT] Vosk offline STT ready in %.1fms.", (time.perf_counter() - t0) * 1000)
-            return _vosk_model
+            logger.info(
+                "[STT] Loading Faster-Whisper (%s, %s/%s) from %s...",
+                _WHISPER_MODEL_SIZE,
+                device,
+                compute_type,
+                _WHISPER_DIR,
+            )
+            try:
+                _whisper_model = WhisperModel(
+                    _WHISPER_MODEL_SIZE,
+                    device=device,
+                    compute_type=compute_type,
+                    download_root=_WHISPER_DIR,
+                    local_files_only=local_only,
+                )
+            except Exception as cuda_err:
+                if device == "cuda":
+                    logger.warning("[STT] CUDA Whisper init failed (%s); falling back to CPU int8.", cuda_err)
+                    _whisper_model = WhisperModel(
+                        _WHISPER_MODEL_SIZE,
+                        device="cpu",
+                        compute_type="int8",
+                        download_root=_WHISPER_DIR,
+                        local_files_only=local_only,
+                    )
+                else:
+                    raise
+            _WHISPER_IS_AVAILABLE = True
+            logger.info("[STT] Faster-Whisper STT ready in %.1fms.", (time.perf_counter() - t0) * 1000)
+            return _whisper_model
         except Exception as e:
-            logger.error("[STT] Failed to initialize Vosk model: %s", e)
-            _VOSK_IS_AVAILABLE = False
+            logger.error("[STT] Failed to initialize Faster-Whisper model: %s", e)
+            _WHISPER_IS_AVAILABLE = False
             return None
+        finally:
+            if prev_offline is not None:
+                os.environ["HF_HUB_OFFLINE"] = prev_offline
+            if prev_hf_const is not None:
+                try:
+                    import huggingface_hub.constants as _hf_const
+                    _hf_const.HF_HUB_OFFLINE = prev_hf_const
+                except Exception:
+                    pass
 
 
 def is_stt_available() -> bool:
@@ -1153,7 +1163,7 @@ def is_stt_available() -> bool:
 
 def get_stt_engine_name() -> str:
     if is_stt_available():
-        return "Vosk (Offline Neural STT)"
+        return f"Faster-Whisper ({_WHISPER_MODEL_SIZE} Multilingual STT)"
     return "Unavailable"
 
 
@@ -1179,16 +1189,17 @@ def transcribe_samples(samples: np.ndarray, sample_rate: int = 16000) -> str:
         if peak < 0.01:
             return ""
 
-        samples = samples / max(peak, 0.2)
-        pcm_bytes = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        samples = np.clip(samples / max(peak, 0.2), -1.0, 1.0).astype(np.float32)
 
-        from vosk import KaldiRecognizer
-        rec = KaldiRecognizer(model, 16000)
-        rec.AcceptWaveform(pcm_bytes)
-        res = json.loads(rec.FinalResult())
-        return res.get("text", "").strip()
+        segments, _info = model.transcribe(
+            samples,
+            beam_size=1,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 400},
+        )
+        return " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip()).strip()
     except Exception as e:
-        logger.error("[STT] Vosk transcription error: %s", e)
+        logger.error("[STT] Faster-Whisper transcription error: %s", e)
         return ""
 
 
@@ -1262,11 +1273,11 @@ def _warmup_stt():
                 t = np.linspace(0.0, 0.2, 3200, dtype=np.float32)
                 warmup_signal = (0.02 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
                 transcribe_samples(warmup_signal, 16000)
-                logger.debug("[STT] Vosk STT primed.")
+                logger.debug("[STT] Faster-Whisper STT primed.")
         except Exception:
             pass
 
-    threading.Thread(target=_run, daemon=True, name="VoskSTT-Warmup").start()
+    threading.Thread(target=_run, daemon=True, name="WhisperSTT-Warmup").start()
 
 
 _warmup_stt()
