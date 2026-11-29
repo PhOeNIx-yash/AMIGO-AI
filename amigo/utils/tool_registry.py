@@ -182,6 +182,8 @@ _ui_broadcast_cb = None
 _call_ctx = threading.local()
 _PENDING_CONFIRMATION: dict[str, Any] | None = None
 _IO_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="amigo-io")
+import atexit
+atexit.register(_IO_EXECUTOR.shutdown, wait=False)
 
 
 def set_media_update_callback(cb):
@@ -1129,7 +1131,8 @@ def _tool_open_app(params, query, spoken):
     if not app_name:
         return "Which application would you like to open?", None, {"status": "missing_app"}
 
-    if not is_known_app(app_name) and not is_app_already_running(app_name):
+    already_running = is_app_already_running(app_name)
+    if not is_known_app(app_name) and not already_running:
         return (
             f"I couldn't find an app called '{app_name.title()}' installed on your PC. Which application would you like to open?",
             None,
@@ -1139,7 +1142,7 @@ def _tool_open_app(params, query, spoken):
         update_active_state("active_app", {"name": app_name})
         return f"Opened {app_name.title()}.", None, {"status": "completed", "app": app_name}
 
-    if is_app_already_running(app_name):
+    if already_running:
         update_active_state("active_app", {"name": app_name})
         return f"{app_name.title()} is already open.", None, {"status": "completed", "app": app_name}
 
@@ -1659,6 +1662,8 @@ _live_media_cache: tuple[str, str, str] | None = None
 _live_media_cache_time: float = 0.0
 _live_media_refreshing: bool = False
 _live_media_lock = threading.Lock()
+_live_media_done = threading.Event()
+_live_media_done.set()
 
 
 def _fetch_live_media_worker() -> None:
@@ -1679,6 +1684,7 @@ def _fetch_live_media_worker() -> None:
     finally:
         with _live_media_lock:
             _live_media_refreshing = False
+            _live_media_done.set()
 
 
 def _get_live_media_title_from_windows(wait_if_cold: bool = False) -> tuple[str, str, str] | None:
@@ -1689,16 +1695,12 @@ def _get_live_media_title_from_windows(wait_if_cold: bool = False) -> tuple[str,
             return _live_media_cache
         if not _live_media_refreshing:
             _live_media_refreshing = True
+            _live_media_done.clear()
             _IO_EXECUTOR.submit(_fetch_live_media_worker)
         current_cache = _live_media_cache
 
     if current_cache is None and wait_if_cold:
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline:
-            with _live_media_lock:
-                if not _live_media_refreshing or _live_media_cache is not None:
-                    break
-            time.sleep(0.02)
+        _live_media_done.wait(timeout=0.5)
     with _live_media_lock:
         return _live_media_cache
 
@@ -1979,6 +1981,7 @@ def _tool_file_action(params, query, spoken, default_action="open"):
     action = params.get("action") or default_action
     t_idx = params.get("target_index")
 
+    target_path = None
     if t_idx is None and target and not os.path.isfile(target):
         matches, _ = find_files(target)
         if len(matches) > 1 and os.path.basename(matches[0]).lower() != target.lower():
@@ -1989,8 +1992,11 @@ def _tool_file_action(params, query, spoken, default_action="open"):
                 None,
                 {"status": "multiple_matches", "matches": matches[:_FILE_RESULT_LIMIT]},
             )
+        if matches:
+            target_path = matches[0]
 
-    target_path = resolve_document_path(target, target_index=t_idx)
+    if not target_path:
+        target_path = resolve_document_path(target, target_index=t_idx)
     if not (target_path and os.path.exists(target_path)):
         return "Which file would you like to open?", None, {"status": "missing_file"}
 
@@ -2018,11 +2024,15 @@ def _tool_show_images(params, query, spoken):
     from amigo.services.screen_pen import emit_roamies_images
 
     img_future = _IO_EXECUTOR.submit(search_images, target, 4)
-    exp_future = _IO_EXECUTOR.submit(
-        get_ai_response,
-        f"Provide a crisp, direct 1 to 2 sentence visual description and explanation of {target}.",
-        max_tokens=_VISUAL_SUMMARY_MAX_TOKENS,
-        is_voice=True,
+    exp_future = (
+        None
+        if _as_str(spoken)
+        else _IO_EXECUTOR.submit(
+            get_ai_response,
+            f"Provide a crisp, direct 1 to 2 sentence visual description and explanation of {target}.",
+            max_tokens=_VISUAL_SUMMARY_MAX_TOKENS,
+            is_voice=True,
+        )
     )
 
     try:
@@ -2031,11 +2041,12 @@ def _tool_show_images(params, query, spoken):
         logger.debug("[Show Images] search_images failed: %s", exc)
         images = []
 
-    explanation = ""
-    try:
-        explanation = _as_str(exp_future.result(timeout=8.0))
-    except Exception as exc:
-        logger.debug("[Show Images] Explanation generation note: %s", exc)
+    explanation = _as_str(spoken)
+    if exp_future is not None:
+        try:
+            explanation = _as_str(exp_future.result(timeout=8.0))
+        except Exception as exc:
+            logger.debug("[Show Images] Explanation generation note: %s", exc)
 
     primary_url = images[0]["source_url"] if images else f"https://www.google.com/search?q={urllib.parse.quote(target)}"
 
@@ -2245,6 +2256,7 @@ def _tool_screen_pen_annotate(params, query, spoken):
             topic=topic,
             data=data,
             beats=beats,
+            app=params.get("app"),
         )
         if res.get("status") == "success":
             msg = res.get("summary") or (
@@ -2840,7 +2852,7 @@ TOOL_DEFINITIONS = [
     ),
     _tool(
         "media_control",
-        "Control or inspect media playback (play, pause, next, previous, status).",
+        "Control media playback or check what song, track, or music is currently playing (play, pause, next, previous, status).",
         {"action": _p("string", "play | pause | next | previous | status")},
         ["action"],
     ),
@@ -2912,8 +2924,8 @@ TOOL_DEFINITIONS = [
     _tool("get_setting", "Check the state of a named system setting.", {"setting": _p("string", "Setting name")}, ["setting"]),
     _tool("open_history", "Open or close the history drawer.", {"action": _p("string", "open | close")}),
     _tool("get_weather", "Fetch current weather or forecast.", {"city": _p("string", "City name")}),
-    _tool("set_timer", "Start a countdown timer.", {"duration": _p("string", "Duration"), "seconds": _p("integer", "Seconds"), "label": _p("string", "Label")}),
-    _tool("set_reminder", "Schedule a reminder for a future time.", {"message": _p("string", "Reminder message"), "time": _p("string", "Time or offset")}, ["message", "time"]),
+    _tool("set_timer", "Start a plain countdown timer for a duration (e.g., set a timer for 5 minutes).", {"duration": _p("string", "Duration"), "seconds": _p("integer", "Seconds"), "label": _p("string", "Label")}),
+    _tool("set_reminder", "Schedule a reminder with a message or task for a future time or offset (e.g., remind me to call mom in 30 minutes).", {"message": _p("string", "Reminder message"), "time": _p("string", "Time or offset")}, ["message", "time"]),
     _tool("list_reminders", "List active scheduled reminders.", {}),
     _tool("cancel_reminder", "Cancel a scheduled reminder or timer.", {"query": _p("string", "Reminder topic"), "all": _p("boolean", "Cancel all")}),
     _tool("snooze_reminder", "Snooze a reminder for a duration.", {"duration": _p("string", "Duration"), "duration_seconds": _p("number", "Seconds"), "reminder_id": _p("string", "ID")}),
@@ -2993,7 +3005,7 @@ CORE PRINCIPLES:
 2. Chain multi-step requests using "$prev" for prior step output when needed.
 3. Ground parameters strictly in the user's request, context, or conversation history; never fabricate targets.
 4. Use `document_qa` for questions about local/indexed files; use `summarize_document` for full-document summaries; use `chat` for explanations, comparisons, and general Q&A (never chain `chat` with `screen_pen_annotate`, and never expose internal tool names or JSON/schema terms in spoken replies).
-5. Output ONLY valid JSON: {"actions": [{"tool": "<tool_name>", "params": {...}}]}
+5. Output ONLY valid JSON: {"actions": [{"tool": "<tool_name>", "params": {...}}]}. When tool is "chat" (and no external document/web fetch is needed), ALWAYS write your complete, natural reply inside params.response so no second pass is needed.
 
 TOOLS AVAILABLE:
 <<TOOLS>>
@@ -3348,47 +3360,6 @@ def _validate_tool_specific_params(t_name: str, call_params: dict, has_prior_out
     return errors
 
 
-def _validate_tool_grounding(t_name: str, call_params: dict, grounding_text: str) -> list[str]:
-    errors: list[str] = []
-    if t_name == "open_app":
-        app_val = _as_str(call_params.get("name"))
-        if app_val and not _is_tokens_grounded(app_val, grounding_text):
-            errors.append(f"Tool 'open_app' parameter name='{app_val}' is not grounded.")
-    elif t_name in ("change_setting", "get_setting"):
-        set_val = _as_str(call_params.get("setting"))
-        if set_val and not _is_tokens_grounded(set_val, grounding_text):
-            errors.append(f"Tool '{t_name}' parameter setting='{set_val}' is not grounded.")
-    elif t_name == "control_windows_system":
-        cat_val = _as_str(call_params.get("category") or call_params.get("action") or call_params.get("mode"))
-        if not cat_val or not _is_tokens_grounded(cat_val, grounding_text):
-            errors.append(f"Tool 'control_windows_system' target '{cat_val}' is not grounded.")
-    elif t_name == "open_website":
-        site_url = _as_str(call_params.get("url"))
-        parsed_url = urllib.parse.urlparse(site_url if "://" in site_url else f"https://{site_url}")
-        host_parts = [p for p in (parsed_url.netloc or "").lower().split(".") if p and p != "www"]
-        host_stem = " ".join(host_parts[:-1]) if len(host_parts) > 1 else " ".join(host_parts)
-        if not host_stem or not _is_tokens_grounded(host_stem, grounding_text):
-            errors.append(f"Tool 'open_website' target '{site_url}' is not grounded.")
-    elif t_name in ("set_volume", "set_brightness"):
-        act_v = _as_str(call_params.get("action")).lower()
-        lvl = call_params.get("level")
-        need_lvl = t_name == "set_brightness" or not act_v or act_v in ("set_volume", "set")
-        if need_lvl and lvl is not None and not isinstance(lvl, bool):
-            try:
-                lvl_int = int(lvl)
-                if not re.search(rf"\b{lvl_int}\b", grounding_text):
-                    errors.append(f"Tool '{t_name}' level='{lvl_int}' is not grounded.")
-            except (ValueError, TypeError):
-                pass
-    elif t_name in ("screen_act", "act_in_app") and not call_params.get("steps"):
-        act_s = _as_str(call_params.get("action")).lower()
-        tgt_s = _as_str(call_params.get("target") or call_params.get("field"))
-        if tgt_s and not (act_s == "scroll" and tgt_s.lower() in _SCROLL_DIRS):
-            if not _is_tokens_grounded(tgt_s, grounding_text):
-                errors.append(f"Tool '{t_name}' target='{tgt_s}' is not grounded.")
-    return errors
-
-
 def _validate_action_plan(tool_calls: list[dict], grounding_text: str | None = None) -> list[str]:
     errors: list[str] = []
     prior_tools: set[str] = set()
@@ -3432,8 +3403,6 @@ def _validate_action_plan(tool_calls: list[dict], grounding_text: str | None = N
             errors.append(f"Tool '{t_name}' is missing required parameter(s): {', '.join(missing)}.")
 
         errors.extend(_validate_tool_specific_params(t_name, call_params, has_prior_output))
-        if grounding_text:
-            errors.extend(_validate_tool_grounding(t_name, call_params, grounding_text))
 
         prior_tools.add(t_name)
 
@@ -3489,9 +3458,6 @@ def _normalize_tool_calls(tool_calls: list[dict], final_response: str) -> None:
                 if not call.get("speak"):
                     call["speak"] = reply_val
 
-    if any(c.get("tool") == "chat" for c in tool_calls) and len(tool_calls) > 1:
-        tool_calls[:] = [c for c in tool_calls if c.get("tool") != "screen_pen_annotate"]
-
 
 def _build_clarification_action(query: str, tool_calls: list[dict]) -> tuple[list[dict], str]:
     first_bad_tool = tool_calls[0].get("tool", "action") if tool_calls else "action"
@@ -3506,7 +3472,6 @@ def _build_clarification_action(query: str, tool_calls: list[dict]) -> tuple[lis
 
 def _route_with_llm(query: str, conversation_history: list | None = None) -> tuple[list[dict], str]:
     messages = _build_router_messages(query, conversation_history=conversation_history)
-    grounding_text = _build_grounding_text(query, conversation_history=conversation_history)
     try:
         response = query_local_llm(
             messages,
@@ -3525,14 +3490,14 @@ def _route_with_llm(query: str, conversation_history: list | None = None) -> tup
         return [_chat_action(msg)], msg
 
     tool_calls = _parse_tool_calls(response)
-    schema_errors = _validate_action_plan(tool_calls, grounding_text=grounding_text)
+    schema_errors = _validate_action_plan(tool_calls)
 
     if schema_errors and tool_calls:
         repair_msg = (
             "Your previous action plan had validation errors:\n"
             + "\n".join(f"- {e}" for e in schema_errors)
             + f"\nOriginal user query: '{query}'\n"
-            "Output a corrected JSON action plan using ONLY values stated by the user or in context."
+            "Output a corrected JSON action plan."
         )
         try:
             repair_response = query_local_llm(
@@ -3547,7 +3512,7 @@ def _route_with_llm(query: str, conversation_history: list | None = None) -> tup
                 raise_on_error=False,
             )
             repaired_calls = _parse_tool_calls(repair_response)
-            repaired_errors = _validate_action_plan(repaired_calls, grounding_text=grounding_text)
+            repaired_errors = _validate_action_plan(repaired_calls)
             if repaired_calls and not repaired_errors:
                 tool_calls = repaired_calls
                 response = repair_response

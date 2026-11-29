@@ -77,11 +77,14 @@ class ProactiveIntelligence:
         self.config = self._load_config()
         self.state = self._load_state()
         self._running = False
+        self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._speak_callback: Optional[Callable[[str], None]] = None
         self._broadcast_callback: Optional[Callable[[str, dict], None]] = None
         self._lock = threading.Lock()
         self._alerted_calendar_events = set()
+        self._latest_weather: Optional[Dict[str, Any]] = None
+        self._upcoming_events: list[Dict[str, Any]] = []
 
     def _load_config(self) -> Dict:
         """Load configuration from file."""
@@ -150,6 +153,7 @@ class ProactiveIntelligence:
             return
 
         self._running = True
+        self._stop_event.clear()
         now = time.time()
         # Initialize check timestamps so alerts don't burst on startup
         if not self.state.last_weather_check:
@@ -170,6 +174,7 @@ class ProactiveIntelligence:
     def stop(self) -> None:
         """Stop the proactive intelligence background thread."""
         self._running = False
+        self._stop_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
         self._save_state()
@@ -184,7 +189,8 @@ class ProactiveIntelligence:
                 logger.error(f"Proactive loop error: {e}")
 
             interval = self.config.get("monitoring_interval_seconds", 60)
-            time.sleep(interval)
+            if self._stop_event.wait(interval):
+                break
 
     def _check_and_act(self) -> None:
         """Check all monitoring conditions and generate suggestions adaptively."""
@@ -291,35 +297,28 @@ class ProactiveIntelligence:
             logger.debug(f"System health check error: {e}")
 
     def _check_weather(self, now: float) -> None:
-        """Check weather and alert on significant severe conditions."""
+        """Refresh latest weather snapshot for contextual LLM reasoning."""
         self.state.last_weather_check = now
         try:
             from amigo.services.weather import get_weather_data
             weather = get_weather_data()
             if weather and weather.get("success"):
-                condition = weather.get("condition", "").lower()
-                temp = weather.get("temp_c") or weather.get("temperature", 0)
-
-                extreme_conditions = ["tornado", "hurricane", "blizzard", "cyclone", "typhoon", "severe storm"]
-                for extreme in extreme_conditions:
-                    if extreme in condition:
-                        self._send_notification(
-                            "weather_severe",
-                            f"Severe weather advisory: {weather.get('condition', 'Unknown')} at {temp}°C.",
-                            level="warning",
-                            is_priority=True,
-                        )
-                        break
+                self._latest_weather = {
+                    "condition": weather.get("condition", ""),
+                    "temp_c": weather.get("temp_c") or weather.get("temperature"),
+                    "city": weather.get("city", ""),
+                }
         except Exception as e:
             logger.debug(f"Weather check error: {e}")
 
     def _check_calendar(self, now: float) -> None:
-        """Check calendar for upcoming events within the next 15 minutes."""
+        """Check calendar for upcoming events and cache them for contextual reasoning."""
         self.state.last_calendar_check = now
         try:
             from amigo.services.calendar_integration import get_upcoming_events, is_outlook_available
             if is_outlook_available():
-                events = get_upcoming_events(days=1)
+                events = get_upcoming_events(days=1) or []
+                self._upcoming_events = events[:5]
                 current_time = datetime.datetime.now()
 
                 for event in events:
@@ -348,7 +347,7 @@ class ProactiveIntelligence:
             logger.debug(f"Calendar check error: {e}")
 
     def _gather_context(self) -> Dict:
-        """Gather rich user, window, activity, and temporal context."""
+        """Gather rich user, window, focus-session, schedule, conversation, and system context."""
         now = time.time()
         user_name = "there"
         try:
@@ -360,15 +359,21 @@ class ProactiveIntelligence:
         except Exception:
             pass
 
-        # Foreground window & focus tracking
+        # Foreground app, window title & browser URL
+        app_name = ""
         window_title = ""
+        browser_url = ""
         try:
-            from amigo.services.screen_vision import get_active_window_title
-            window_title = get_active_window_title().strip()
+            from amigo.services import hands
+            front_res = hands.front()
+            if front_res.get("ok"):
+                app_name = str(front_res.get("app") or "").strip()
+                window_title = str(front_res.get("title") or "").strip()
+                browser_url = str(front_res.get("url") or "").strip()
         except Exception:
             pass
 
-        # Calculate continuous focus duration in current activity
+        # Continuous focus duration in current window
         if window_title and window_title == self.state.current_window_title:
             focus_minutes = max(0, int((now - self.state.active_window_start) / 60))
         else:
@@ -376,42 +381,58 @@ class ProactiveIntelligence:
             self.state.active_window_start = now
             focus_minutes = 0
 
-        # Activity categorization
-        w_lower = window_title.lower()
-        if any(k in w_lower for k in ["visual studio", "code", "pycharm", "cursor", "sublime", "terminal", "powershell", "bash", "cmd", "git"]):
-            category = "coding"
-            activity_label = "coding and development"
-        elif any(k in w_lower for k in ["spotify", "youtube", "vlc", "netflix", "music", "video"]):
-            category = "media"
-            activity_label = "listening to music or streaming media"
-        elif any(k in w_lower for k in ["chrome", "edge", "firefox", "brave", "safari", "opera"]):
-            category = "browsing"
-            activity_label = "browsing the web"
-        elif any(k in w_lower for k in ["word", "excel", "powerpoint", "notion", "obsidian", "pdf", "reader", "acrobat"]):
-            category = "document"
-            activity_label = "reading or writing documents"
-        elif any(k in w_lower for k in ["steam", "game", "discord"]):
-            category = "gaming_chat"
-            activity_label = "gaming or chatting"
-        else:
-            category = "general"
-            activity_label = "working at the computer"
-
         dt = datetime.datetime.now()
         hour = dt.hour
         day_name = dt.strftime("%A")
-        if 5 <= hour < 12:
-            period = "morning"
-        elif 12 <= hour < 14:
-            period = "midday"
-        elif 14 <= hour < 18:
-            period = "afternoon"
-        elif 18 <= hour < 22:
-            period = "evening"
-        else:
-            period = "late night"
+        time_str = dt.strftime("%I:%M %p").lstrip("0")
 
-        # Ambient media state
+        # Active focus session (if user started one)
+        focus_session = get_focus_status()
+        focus_goal = ""
+        focus_left_mins = 0
+        if focus_session.get("active"):
+            focus_goal = str(focus_session.get("goal") or "Focus")
+            focus_left_mins = max(0, int((focus_session.get("end_time", now) - now) / 60))
+
+        # Upcoming reminders within next 2 hours
+        upcoming_reminders: list[str] = []
+        try:
+            from amigo.core.reminder_timer import load_reminders
+            for r in load_reminders() or []:
+                if r.get("done"):
+                    continue
+                t_str = str(r.get("target_time") or "")
+                if t_str:
+                    try:
+                        t_dt = datetime.datetime.fromisoformat(t_str.replace("Z", "+00:00"))
+                        mins = (t_dt - dt).total_seconds() / 60
+                        if 0 <= mins <= 120:
+                            upcoming_reminders.append(f"{r.get('message', 'Reminder')} (in {int(mins)}m)")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        # Recent conversation topics
+        recent_topics: list[str] = []
+        try:
+            from amigo.core.rag_engine import get_recent_conversations
+            for turn in (get_recent_conversations(2) or []):
+                uq = str(turn.get("user") or "").strip()
+                if uq:
+                    recent_topics.append(uq[:80])
+        except Exception:
+            pass
+
+        # Battery & media state
+        battery_info = ""
+        try:
+            batt = psutil.sensors_battery()
+            if batt:
+                battery_info = f"{round(batt.percent)}% ({'charging' if batt.power_plugged else 'on battery'})"
+        except Exception:
+            pass
+
         current_media = None
         try:
             from amigo.core.rag_engine import get_active_state
@@ -422,182 +443,128 @@ class ProactiveIntelligence:
 
         return {
             "user_name": user_name,
+            "app_name": app_name,
             "window_title": window_title,
-            "category": category,
-            "activity_label": activity_label,
+            "browser_url": browser_url,
+            "activity_label": f"{app_name}: {window_title}".strip(": ") or "Desktop",
             "focus_minutes": focus_minutes,
+            "focus_session_goal": focus_goal,
+            "focus_session_left_mins": focus_left_mins,
+            "upcoming_reminders": upcoming_reminders[:3],
+            "upcoming_events": [
+                f"{e.get('subject', 'Event')} at {e.get('start', '')}" for e in self._upcoming_events[:3]
+            ],
+            "recent_topics": recent_topics,
+            "weather": self._latest_weather,
+            "battery": battery_info,
             "hour": hour,
             "day_name": day_name,
-            "period": period,
+            "time_str": time_str,
             "current_media": current_media,
             "timestamp": now,
         }
 
-    def _evaluate_opportunity(self, ctx: Dict) -> Optional[tuple[str, str]]:
+    def _evaluate_and_synthesize_with_llm(self, ctx: Dict, force: bool = False) -> Optional[tuple[str, str, str]]:
         """
-        Evaluates context to identify a genuine, timely opportunity for proactive assistance.
-        Returns (opportunity_key, description) or None if user should be left undisturbed.
-        """
-        hour = ctx["hour"]
-        period = ctx["period"]
-        focus_mins = ctx["focus_minutes"]
-        category = ctx["category"]
-        break_threshold = self.config.get("focus_break_threshold_minutes", 75)
-
-        # 1. Focus & Wellness: user has been working continuously for 75+ minutes
-        if focus_mins >= break_threshold:
-            return ("wellness_break", f"User has been focused on {category} for {focus_mins} minutes without a break.")
-
-        # 2. Late Night Wind-Down: active past 11 PM
-        if period == "late night" and (hour >= 23 or hour < 5):
-            return ("late_night_winddown", f"User is active late at night ({hour:02d}:00).")
-
-        # 3. Morning Kickoff: first activity in the morning
-        if period == "morning" and 6 <= hour < 10 and self.state.suggestions_this_hour == 0:
-            return ("morning_kickoff", "Start of the morning work session.")
-
-        # 4. Midday Pause: lunchtime during long continuous work
-        if period == "midday" and 12 <= hour < 14 and focus_mins >= 40:
-            return ("midday_pause", "Midday lunchtime pause during continuous work.")
-
-        # 5. Evening Wrap-up: 5 PM to 7 PM
-        if 17 <= hour < 19 and focus_mins >= 35:
-            return ("evening_wrapup", "End of day approaching.")
-
-        # 6. Deep coding focus support: coding for 45+ minutes
-        if category == "coding" and focus_mins >= 45:
-            return ("coding_focus", f"User is deep into coding in {ctx['window_title']}.")
-
-        # 7. Learned routine patterns
-        if self.config.get("pattern_learning_enabled", True):
-            routine_key = f"{datetime.datetime.now().weekday()}_{hour}"
-            if routine_key in self.state.user_routines:
-                routine = self.state.user_routines[routine_key]
-                if routine.get("count", 0) >= 3:
-                    action = routine.get("common_action")
-                    if action and action not in self.state.dismissed_suggestions:
-                        return (f"routine_{action}", f"User frequently performs action '{action}' around this time.")
-
-        return None
-
-    def _synthesize_suggestion_with_llm(self, ctx: Dict, opp_key: str, opp_desc: str) -> Optional[str]:
-        """
-        Uses local LLM to generate a natural, context-aware 1-sentence thought.
-        Returns None if LLM determines user should not be disturbed (PASS) or is busy.
+        Let the local LLM evaluate the full live context and decide whether to chime in.
+        Returns (topic_id, level, message) or None if the user should not be disturbed.
         """
         try:
             from amigo.core.llm_agent import query_local_llm, _inference_lock
-            # If user is currently conversing with Amigo, do not interrupt
             if _inference_lock.locked():
                 return None
 
-            prompt = (
-                f"Context:\n"
-                f"- User: {ctx['user_name']}\n"
-                f"- Time: {ctx['day_name']} {ctx['period']} ({ctx['hour']:02d}:00)\n"
-                f"- Active App: {ctx['window_title'] or 'Desktop'}\n"
-                f"- Activity: {ctx['activity_label']} ({ctx['focus_minutes']}m continuous)\n"
-                f"- Situation: {opp_desc}\n\n"
-                f"Evaluate if an unobtrusive check-in is helpful right now.\n"
-                f"If the user is in flow and interrupting would be annoying, reply PASS.\n"
-                f"Otherwise, write 1 warm, natural sentence addressing {ctx['user_name']} (max 15 words).\n"
-                f"Do not use markdown, quotes, or robotic assistant clichés."
+            recent_lines = [
+                f"- [{r.get('id', '')}] {r.get('text', '')}"
+                for r in self.state.recent_suggestions[-5:]
+                if r.get("text")
+            ]
+            routine_key = f"{datetime.datetime.now().weekday()}_{ctx['hour']}"
+            routine = self.state.user_routines.get(routine_key, {})
+            common_action = routine.get("common_action") if routine.get("count", 0) >= 3 else None
+
+            ctx_lines = [
+                f"- User: {ctx['user_name']}",
+                f"- Time: {ctx['day_name']}, {ctx['time_str']}",
+                f"- Active Window: {ctx['activity_label']} (continuous: {ctx['focus_minutes']}m)",
+            ]
+            if ctx["browser_url"]:
+                ctx_lines.append(f"- Browser URL: {ctx['browser_url'][:100]}")
+            if ctx["focus_session_goal"]:
+                ctx_lines.append(
+                    f"- Active Focus Session: '{ctx['focus_session_goal']}' ({ctx['focus_session_left_mins']}m remaining)"
+                )
+            if ctx["upcoming_reminders"]:
+                ctx_lines.append(f"- Upcoming Reminders: {'; '.join(ctx['upcoming_reminders'])}")
+            if ctx["upcoming_events"]:
+                ctx_lines.append(f"- Upcoming Calendar: {'; '.join(ctx['upcoming_events'])}")
+            if ctx["recent_topics"]:
+                ctx_lines.append(f"- Recent Conversation: {' | '.join(ctx['recent_topics'])}")
+            if ctx["weather"]:
+                ctx_lines.append(f"- Weather: {ctx['weather']}")
+            if ctx["battery"]:
+                ctx_lines.append(f"- Battery: {ctx['battery']}")
+            if ctx["current_media"]:
+                ctx_lines.append(f"- Media Playing: {ctx['current_media']}")
+            if common_action:
+                ctx_lines.append(f"- Learned Habit at this hour: user often uses '{common_action}'")
+            if self.state.dismissed_suggestions:
+                ctx_lines.append(f"- Dismissed topics (DO NOT repeat): {', '.join(self.state.dismissed_suggestions[-8:])}")
+            if recent_lines:
+                ctx_lines.append("- Recently said (DO NOT repeat):\n" + "\n".join(recent_lines))
+
+            instruction = (
+                "Decide if there is a genuinely helpful, timely reason to speak to the user right now "
+                "(e.g., drifting off an active focus goal, an upcoming reminder/meeting conflict, severe weather, "
+                "or an overdue break after 75+ minutes of continuous work)."
+                if not force
+                else "Write a single genuinely helpful, context-aware check-in based on what the user is currently doing."
             )
 
-            system_prompt = (
-                f"You are Amigo, a perceptive and friendly AI companion to {ctx['user_name']}. "
-                f"Speak naturally like a thoughtful human friend. "
-                f"Output at most 1 short sentence (under 16 words). "
-                f"If no interruption is warranted, output PASS."
+            prompt = (
+                "LIVE CONTEXT:\n"
+                + "\n".join(ctx_lines)
+                + f"\n\n{instruction}\n"
+                'Output JSON ONLY: {"notify": true/false, "topic": "<short_snake_case_id>", '
+                '"level": "info|suggestion|warning", "message": "<1 warm natural sentence under 18 words>"}'
             )
 
             res = query_local_llm(
                 prompt,
-                system_prompt=system_prompt,
-                max_tokens=50,
-                temperature=0.75,
+                system_prompt=(
+                    f"You are Amigo, an intelligent, perceptive desktop companion for {ctx['user_name']}. "
+                    "Prefer staying silent (notify=false) if the user is in normal flow and has no urgent need. "
+                    "Never repeat recent or dismissed topics. Output valid JSON only."
+                ),
+                max_tokens=110,
+                temperature=0.4,
                 thinking=False,
-                sanitize=True,
-                stop=["\n", "User:", "Amigo:"],
+                sanitize=False,
                 non_blocking=True,
+                response_format={"type": "json_object"},
             )
             if not res:
                 return None
 
-            clean = res.strip().strip('"').strip("'").strip()
-            # If LLM opted to PASS, respect its decision and stay silent
-            if clean.upper() == "PASS" or "PASS" in clean.upper()[:6]:
+            parsed = json.loads(res)
+            if not isinstance(parsed, dict) or not parsed.get("notify"):
                 return None
-            if "having trouble" in clean.lower() or len(clean.split()) > 25 or len(clean) < 6:
+            msg = str(parsed.get("message") or "").strip().strip('"')
+            if not msg or len(msg) < 6 or len(msg.split()) > 28 or "having trouble" in msg.lower():
                 return None
-
-            return clean
+            topic = str(parsed.get("topic") or "contextual_nudge").strip().lower().replace(" ", "_")[:40]
+            if topic in self.state.dismissed_suggestions:
+                return None
+            level = str(parsed.get("level") or "suggestion").strip().lower()
+            if level not in ("info", "suggestion", "warning"):
+                level = "suggestion"
+            return topic, level, msg
         except Exception as e:
-            logger.debug(f"[Proactive] LLM synthesis fallback: {e}")
+            logger.debug(f"[Proactive] LLM evaluation skipped: {e}")
             return None
 
-    def _get_dynamic_fallback(self, ctx: Dict, opp_key: str) -> str:
-        """Diverse, natural fallback templates parameterized with user context."""
-        name = ctx["user_name"]
-        app = ctx["window_title"] or "your work"
-        app_short = app.split(" - ")[-1].strip() if " - " in app else app
-        if len(app_short) > 20:
-            app_short = "your work"
-
-        pools = {
-            "wellness_break": [
-                f"You've been in the zone for quite a while, {name}. Don't forget to take a quick stretch and hydrate.",
-                f"Friendly reminder to rest your eyes for a moment, {name}—you've been working hard.",
-                f"Great focus session so far, {name}! Good time to stand up and grab some water when you hit a pause.",
-                f"Remember to take a breather whenever you reach a natural stopping point, {name}.",
-            ],
-            "late_night_winddown": [
-                f"Working late tonight, {name}? Remember to get some rest when you reach a good stopping spot.",
-                f"Burning the midnight oil, {name}! Let me know if you want me to jot down any quick reminders for tomorrow.",
-                f"It's getting pretty late, {name}—don't forget to get some good sleep tonight.",
-            ],
-            "morning_kickoff": [
-                f"Good morning, {name}! Hope your day gets off to a great start. I'm right here if you need anything.",
-                f"Morning, {name}! Let me know if you'd like me to pull up your schedule or the weather today.",
-                f"Good morning, {name}! Wishing you a smooth and productive day ahead.",
-            ],
-            "midday_pause": [
-                f"Getting close to lunchtime, {name}. Remember to take a breather and grab some food when you're ready.",
-                f"Midday already! Don't forget to step away and refuel whenever you're at a good pausing point, {name}.",
-            ],
-            "evening_wrapup": [
-                f"Heading towards the evening, {name}. Let me know if you'd like to review any notes or wrap things up.",
-                f"Wrapping up for the day soon, {name}? I'm here if you need any reminders set for tomorrow.",
-            ],
-            "coding_focus": [
-                f"Deep in the code, {name}! Let me know if you'd like some focus music or help documenting anything.",
-                f"Great coding flow in {app_short}, {name}. Let me know if you hit any roadblocks.",
-            ],
-        }
-
-        candidates = pools.get(opp_key)
-        if not candidates:
-            if opp_key.startswith("routine_"):
-                action = opp_key.replace("routine_", "")
-                candidates = [
-                    f"Noticed you often check {action} around this time, {name}. Would you like me to pull that up?",
-                    f"Want a hand with {action}, {name}? You usually check this about now.",
-                ]
-            else:
-                candidates = [
-                    f"Hope everything is going smoothly today, {name}. Let me know if you need any assistance.",
-                    f"Standing by if there's anything I can help you with, {name}.",
-                ]
-
-        # Filter out recently used candidates to avoid repetition
-        recent_texts = {r.get("text", "") for r in self.state.recent_suggestions}
-        fresh = [c for c in candidates if c not in recent_texts]
-        if fresh:
-            return random.choice(fresh)
-        return random.choice(candidates)
-
     def _generate_suggestions(self, now: float) -> None:
-        """Generate proactive suggestions adaptively based on context, flow, and learning."""
+        """Evaluate live context via LLM and emit a suggestion only when genuinely valuable."""
         max_per_hour = self.config.get("max_suggestions_per_hour", 2)
         if self.state.suggestions_this_hour >= max_per_hour:
             return
@@ -606,42 +573,25 @@ class ProactiveIntelligence:
         if now - self.state.last_notification_time < cooldown:
             return
 
+        if not self.config.get("use_llm_synthesis", True):
+            return
+
         ctx = self._gather_context()
-        opp = self._evaluate_opportunity(ctx)
-        if not opp:
+        decision = self._evaluate_and_synthesize_with_llm(ctx, force=False)
+        if not decision:
             return
 
-        opp_key, opp_desc = opp
-
-        # Check if this specific opportunity was dismissed
-        if opp_key in self.state.dismissed_suggestions:
-            return
-
-        # Attempt natural LLM synthesis if enabled
-        message = None
-        if self.config.get("use_llm_synthesis", True):
-            message = self._synthesize_suggestion_with_llm(ctx, opp_key, opp_desc)
-
-        # If LLM returned PASS or was skipped, message is None
-        # If user explicitly wants suggestions or LLM gave null due to lock, use diverse fallback
-        if not message and opp_key in ("wellness_break", "late_night_winddown"):
-            message = self._get_dynamic_fallback(ctx, opp_key)
-
-        if not message:
-            return
-
-        # Check recent duplication
+        opp_key, level, message = decision
         recent_texts = {r.get("text", "").strip().lower() for r in self.state.recent_suggestions}
         if message.strip().lower() in recent_texts:
             return
 
-        # Record and emit
         self.state.recent_suggestions.append({
             "id": opp_key,
             "text": message,
             "time": now,
         })
-        self._send_notification("suggestion", message, level="suggestion", suggestion_id=opp_key)
+        self._send_notification("suggestion", message, level=level, suggestion_id=opp_key)
 
     def _send_notification(
         self,
@@ -681,13 +631,16 @@ class ProactiveIntelligence:
                 },
             )
 
-        # 2. Voice output
+        # 2. Voice output (non-blocking so monitoring loop never stalls)
         voice_allowed = self.config.get("voice_enabled", True)
         if (voice_allowed or level == "critical") and self._speak_callback:
-            try:
-                self._speak_callback(message)
-            except Exception as e:
-                logger.error(f"[Proactive] Error speaking notification: {e}")
+            def _speak_async(msg: str) -> None:
+                try:
+                    self._speak_callback(msg)
+                except Exception as e:
+                    logger.error(f"[Proactive] Error speaking notification: {e}")
+
+            threading.Thread(target=_speak_async, args=(message,), daemon=True, name="ProactiveSpeak").start()
 
         self.state.last_notification_time = now
         if level == "suggestion":
@@ -701,12 +654,10 @@ class ProactiveIntelligence:
         """Manually trigger a proactive notification, evaluating dynamically if message is omitted."""
         if not message or message in ("generate", "auto", "dynamic"):
             ctx = self._gather_context()
-            opp = self._evaluate_opportunity(ctx) or ("wellness_break", "Demonstration proactive check-in.")
-            opp_key, opp_desc = opp
-            synthesized = None
-            if self.config.get("use_llm_synthesis", True):
-                synthesized = self._synthesize_suggestion_with_llm(ctx, opp_key, opp_desc)
-            message = synthesized or self._get_dynamic_fallback(ctx, opp_key)
+            decision = self._evaluate_and_synthesize_with_llm(ctx, force=True)
+            if not decision:
+                return ""
+            _, level, message = decision
 
         if self._broadcast_callback:
             self._broadcast_callback(
@@ -787,7 +738,7 @@ class ProactiveIntelligence:
                 "user_name": ctx.get("user_name"),
                 "activity": ctx.get("activity_label"),
                 "focus_minutes": ctx.get("focus_minutes"),
-                "period": ctx.get("period"),
+                "time": ctx.get("time_str"),
             },
             "state": {
                 "suggestions_this_hour": self.state.suggestions_this_hour,

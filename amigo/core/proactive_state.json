@@ -1,14 +1,20 @@
 {
-  "last_weather_check": 1795541221.7440867,
-  "last_calendar_check": 1795541221.7440867,
-  "last_system_check": 1795541349.6265867,
-  "last_notification_time": 1794918013.556244,
+  "last_weather_check": 1795951841.427364,
+  "last_calendar_check": 1795951841.427364,
+  "last_system_check": 1795951841.427364,
+  "last_notification_time": 1795942966.0910666,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1795539418.7578225,
-  "active_window_start": 1795541283.5756068,
+  "last_hour_reset": 1795949266.0620635,
+  "active_window_start": 1795951842.7730873,
   "current_window_title": "amigo-main - Antigravity IDE - server.py",
-  "recent_suggestions": [],
+  "recent_suggestions": [
+    {
+      "id": "wellness_break",
+      "text": "Hey Yash, you've been deep in this for hours maybe take a quick stretch?",
+      "time": 1795942964.0883882
+    }
+  ],
   "learned_patterns": {},
   "user_routines": {},
   "dismissed_suggestions": [],

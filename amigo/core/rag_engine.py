@@ -2370,7 +2370,7 @@ def search_async(query: str, target_collections: list[str] | None = None, top_k:
 
 def flush_write_queues() -> None:
     try:
-        _executor.shutdown(wait=False, cancel_futures=True)
+        _executor.shutdown(wait=True, cancel_futures=False)
     except Exception:
         pass
     try:

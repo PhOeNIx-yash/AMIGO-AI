@@ -621,6 +621,9 @@ def _ps_radio_op(kind: str, new_state: str | None):
     return new_state
 
 
+_RADIO_WINRT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="amigo-radio-winrt")
+
+
 def _radio_op(kind: str, new_state: str | None):
     """new_state None -> read ('on'/'off'/None for mixed); else set it."""
     try:
@@ -645,11 +648,7 @@ def _radio_op(kind: str, new_state: str | None):
                 raise PermissionError(f"Windows refused to switch the {kind} radio")
         return new_state
 
-    pool = ThreadPoolExecutor(max_workers=1)  # own loop: the assistant may already run one
-    try:
-        return pool.submit(lambda: asyncio.run(go())).result(timeout=RADIO_TIMEOUT)
-    finally:
-        pool.shutdown(wait=False)
+    return _RADIO_WINRT_POOL.submit(lambda: asyncio.run(go())).result(timeout=RADIO_TIMEOUT)
 
 
 # --------------------------------------------------------------------------- #

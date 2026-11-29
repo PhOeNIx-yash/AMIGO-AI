@@ -26,7 +26,7 @@ export const AMIGO_ORB_PRESETS: {
   orbState: OrbState;
   desc: string;
 }[] = [
-  { id: "orbits", name: "Cosmic Orbits", orbState: "working", desc: "3D gyroscopic particle orbits" },
+  { id: "orbits", name: "Cosmic Orbits", orbState: "working", desc: "3D planetary particle orbits" },
   { id: "rubik", name: "Puzzle Matrix", orbState: "reasoning", desc: "3D geometric reasoning cube matrix" },
   { id: "morph", name: "Morphing Core", orbState: "compacting", desc: "3D topological squeeze-and-fuse geometry" },
   { id: "ring", name: "Harmonic Rings", orbState: "working", desc: "3D quantum torus concentric orbital ring" },
@@ -138,7 +138,7 @@ function getOrbRenderConfig(
       case "orbits":
         return {
           state: "working",
-          variant: "gyro",
+          variant: "default",
           render: dashes,
           shapeId: "sphere",
           renderId: "dashes",
@@ -203,7 +203,7 @@ function getOrbRenderConfig(
       case "ring":
         return {
           state: "working",
-          variant: "gyro",
+          variant: "default",
           shape: torus,
           shapeId: "torus",
           renderId: "dots",
@@ -238,7 +238,7 @@ function getOrbRenderConfig(
       case "ring":
         return {
           state: "working",
-          variant: "gyro",
+          variant: "default",
           shape: torus,
           shapeId: "torus",
           renderId: "dots",
@@ -287,7 +287,7 @@ function getOrbRenderConfig(
       default:
         return {
           state: "working",
-          variant: "gyro",
+          variant: "default",
           shapeId: "sphere",
           renderId: "dots",
           speed: 1.5,
@@ -360,7 +360,7 @@ function getOrbRenderConfig(
     case "ring":
       return {
         state: "working",
-        variant: "gyro",
+        variant: "default",
         shape: torus,
         shapeId: "torus",
         renderId: "dots",
@@ -399,7 +399,7 @@ function getOrbRenderConfig(
     default:
       return {
         state: "working",
-        variant: "gyro",
+        variant: "default",
         shapeId: "sphere",
         renderId: "dots",
         speed: 1.0,

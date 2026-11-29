@@ -814,6 +814,9 @@ def play_pause_media():
 _UNAVAILABLE = object()
 
 
+_MEDIA_WINRT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="amigo-media-winrt")
+
+
 def _media_info_via_winrt():
     """Fast in-process query of Windows' media session API (winsdk or winrt)."""
     try:
@@ -855,11 +858,7 @@ def _media_info_via_winrt():
                 continue
         return None
 
-    pool = ThreadPoolExecutor(max_workers=1)
-    try:
-        return pool.submit(lambda: asyncio.run(_query())).result(timeout=MEDIA_QUERY_TIMEOUT)
-    finally:
-        pool.shutdown(wait=False)
+    return _MEDIA_WINRT_POOL.submit(lambda: asyncio.run(_query())).result(timeout=MEDIA_QUERY_TIMEOUT)
 
 
 def _media_info_via_script():

@@ -479,8 +479,164 @@ def _to_screen_points(x: int | float, y: int | float, normalized: bool) -> tuple
         return round((fx / 1000.0) * sw, 1), round((fy / 1000.0) * sh, 1)
 
 
+def _find_rect_via_winocr(
+    target_text: str,
+    tokens: list[str],
+    sw: float,
+    sh: float,
+) -> list[float] | None:
+    """Capture screen and locate *target_text* word/line bounding boxes via Windows OCR (`winocr`)."""
+    try:
+        from amigo.services.screen_vision import capture_screen_image, _get_ocr_loop
+        import winocr
+    except Exception:
+        return None
+
+    img = capture_screen_image(save_path=None, target="screen")
+    if img is None:
+        try:
+            from PIL import ImageGrab
+            img = ImageGrab.grab()
+        except Exception:
+            return None
+    if img is None:
+        return None
+
+    iw, ih = img.size
+    if iw <= 0 or ih <= 0:
+        return None
+    sx = sw / float(iw)
+    sy = sh / float(ih)
+
+    try:
+        loop = _get_ocr_loop()
+        ocr_res = loop.run_until_complete(winocr.recognize_pil(img))
+    except Exception as exc:
+        logger.debug("[Target Rect winocr] OCR failed: %s", exc)
+        return None
+
+    lines = getattr(ocr_res, "lines", None) or []
+    t_low = target_text.lower()
+    best_rect: list[float] | None = None
+    best_score = 0.0
+
+    for line in lines:
+        line_text = str(getattr(line, "text", "") or "").strip()
+        words = getattr(line, "words", None) or []
+        if not line_text or not words:
+            continue
+        l_low = line_text.lower()
+
+        # Check multi-word phrase or single-token matches at word level
+        matched_rects: list[tuple[float, float, float, float]] = []
+        if t_low in l_low:
+            # Find contiguous words matching target_text
+            for w in words:
+                w_text = str(getattr(w, "text", "") or "").strip().lower()
+                br = getattr(w, "bounding_rect", None)
+                if not w_text or br is None:
+                    continue
+                if w_text in t_low or t_low in w_text or any(tok in w_text for tok in tokens):
+                    matched_rects.append((
+                        float(br.x) * sx,
+                        float(br.y) * sy,
+                        float(br.width) * sx,
+                        float(br.height) * sy,
+                    ))
+            score = 100.0 if t_low == l_low else 80.0
+        elif tokens:
+            hits = 0
+            for w in words:
+                w_text = str(getattr(w, "text", "") or "").strip().lower()
+                br = getattr(w, "bounding_rect", None)
+                if not w_text or br is None:
+                    continue
+                if any(tok == w_text or tok in w_text for tok in tokens):
+                    hits += 1
+                    matched_rects.append((
+                        float(br.x) * sx,
+                        float(br.y) * sy,
+                        float(br.width) * sx,
+                        float(br.height) * sy,
+                    ))
+            score = 50.0 * (hits / max(1, len(tokens))) if hits else 0.0
+        else:
+            score = 0.0
+
+        if matched_rects and score > best_score:
+            min_x = min(r[0] for r in matched_rects)
+            min_y = min(r[1] for r in matched_rects)
+            max_x = max(r[0] + r[2] for r in matched_rects)
+            max_y = max(r[1] + r[3] for r in matched_rects)
+            bw, bh = max_x - min_x, max_y - min_y
+            if bw > 0 and bh > 0 and bw <= sw * 0.85 and bh <= sh * 0.85:
+                best_score = score
+                best_rect = [round(min_x, 1), round(min_y, 1), round(bw, 1), round(bh, 1)]
+
+    return best_rect
+
+
+def _find_rect_via_llm_controls(
+    target_text: str,
+    controls: list[dict[str, Any]],
+    is_invalid_box,
+) -> list[float] | None:
+    """Use the local LLM to semantically match *target_text* to a visible UIA control."""
+    candidates: list[tuple[int, str, list[float]]] = []
+    for idx, c in enumerate(controls):
+        if not isinstance(c, dict):
+            continue
+        b = c.get("bounds")
+        if not isinstance(b, list) or len(b) != 4 or b[2] <= 0 or b[3] <= 0:
+            continue
+        bx, by, bw, bh = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+        if is_invalid_box(bx, by, bw, bh):
+            continue
+        lbl = str(c.get("label") or c.get("name") or c.get("value") or "").strip()
+        role = str(c.get("role") or c.get("control_type") or "").strip()
+        if not lbl:
+            continue
+        candidates.append((idx, f"[{idx}] {role}: {lbl[:60]}", [bx, by, bw, bh]))
+        if len(candidates) >= 40:
+            break
+
+    if not candidates:
+        return None
+
+    try:
+        from amigo.core.llm_agent import query_local_llm
+        prompt = (
+            f"Target UI element to highlight: {target_text}\n"
+            "Visible controls:\n"
+            + "\n".join(line for _, line, _ in candidates)
+            + '\nReturn JSON {"id": <matching integer id or null>} for the control that best matches the target.'
+        )
+        raw = query_local_llm(
+            prompt,
+            system_prompt="You match a user's visual target description to the best matching UI control ID. Output only JSON.",
+            max_tokens=40,
+            temperature=0.0,
+            thinking=False,
+            sanitize=False,
+            non_blocking=True,
+            response_format={"type": "json_object"},
+        )
+        if not raw:
+            return None
+        parsed = _extract_json_object(raw)
+        cid = parsed.get("id")
+        if cid is not None and not isinstance(cid, bool):
+            cid_int = int(cid)
+            for idx, _, rect in candidates:
+                if idx == cid_int:
+                    return rect
+    except Exception as exc:
+        logger.debug("[Target Rect LLM] Semantic control match failed: %s", exc)
+    return None
+
+
 def _resolve_target_rect(label: str, app: str | None = None) -> list[float] | None:
-    """Resolve real on-screen bounds `[x, y, w, h]` for *label* via Rust `hands` (`app` / `front` -> `screen`)."""
+    """Resolve real on-screen bounds `[x, y, w, h]` for *label* via UIA, OCR (`hands`/`winocr`), and LLM control matching."""
     target_text = str(label or "").strip().strip("\"'")
     if not target_text:
         return None
@@ -516,8 +672,11 @@ def _resolve_target_rect(label: str, app: str | None = None) -> list[float] | No
             return False
 
         ui_res = hands.ui(ui_target)
-        if ui_res.get("ok"):
-            controls = ui_res.get("controls") or []
+        if not ui_res.get("ok") and ui_target != "front":
+            ui_res = hands.ui("front")
+
+        controls = (ui_res.get("controls") or []) if ui_res.get("ok") else []
+        if controls:
             best_viewport_c = None
             best_viewport_score = -1.0
             best_chrome_c = None
@@ -602,6 +761,17 @@ def _resolve_target_rect(label: str, app: str | None = None) -> list[float] | No
                                     chrome_match = [bx, by, adj_w, bh]
         if chrome_match is not None:
             return chrome_match
+
+        # Stage 2b: Native Windows OCR word-level bounding boxes on captured screenshot
+        winocr_rect = _find_rect_via_winocr(target_text, tokens, sw, sh)
+        if winocr_rect is not None:
+            return winocr_rect
+
+        # Stage 3: LLM semantic matching over live UIA controls
+        if controls:
+            llm_rect = _find_rect_via_llm_controls(target_text, controls, _is_invalid_box)
+            if llm_rect is not None:
+                return llm_rect
     except Exception as exc:
         logger.debug("[Target Rect] Failed resolving '%s': %s", target_text, exc)
     return None
@@ -1650,6 +1820,7 @@ def screen_pen_annotate(
     topic: Optional[str] = None,
     data: Optional[dict[str, Any]] = None,
     beats: Optional[list[dict[str, Any]]] = None,
+    app: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Emit a Roamies JavaScript `ink.js` / `ink3d.js` beat event for screen annotations or visual diagrams."""
     act = str(action or "").strip().lower()
@@ -1726,15 +1897,23 @@ def screen_pen_annotate(
 
     has_explicit_coords = x is not None and y is not None
     is_placeholder_coords = bool(x == 0 and y == 0)
-    if label and (is_placeholder_coords or not has_explicit_coords):
-        resolved_rect = _resolve_target_rect(label)
-        if resolved_rect:
-            has_explicit_coords = False
-        elif not has_explicit_coords or is_placeholder_coords:
+    target_query = str(label or topic or "").strip()
+    if is_placeholder_coords or not has_explicit_coords:
+        if target_query:
+            resolved_rect = _resolve_target_rect(target_query, app=app) if app else _resolve_target_rect(target_query)
+            if resolved_rect:
+                has_explicit_coords = False
+            else:
+                return {
+                    "status": "error",
+                    "code": "TARGET_NOT_FOUND",
+                    "error": f"Could not locate '{target_query}' on screen.",
+                }
+        else:
             return {
                 "status": "error",
                 "code": "TARGET_NOT_FOUND",
-                "error": f"Could not locate '{label}' on screen.",
+                "error": "Please specify what on screen you want me to highlight or point to.",
             }
     else:
         resolved_rect = None

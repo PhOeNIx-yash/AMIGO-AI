@@ -130,7 +130,22 @@ except Exception:
 
 logger = logging.getLogger("amigo.ui_server")
 
-_bg_tasks = ThreadPoolExecutor(max_workers=2, thread_name_prefix="AmigoBg")
+_bg_tasks = ThreadPoolExecutor(max_workers=4, thread_name_prefix="AmigoBg")
+_html_cache_lock = threading.Lock()
+_html_cache: dict[str, tuple[float, str]] = {}
+
+
+def _read_cached_html(path: str) -> str:
+    mtime = os.path.getmtime(path)
+    with _html_cache_lock:
+        cached = _html_cache.get(path)
+        if cached and cached[0] == mtime:
+            return cached[1]
+    with open(path, "r", encoding="utf-8") as fh:
+        content = fh.read()
+    with _html_cache_lock:
+        _html_cache[path] = (mtime, content)
+    return content
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 
@@ -306,11 +321,15 @@ def _process_query(
     clipboard_used = False
 
     t0 = time.perf_counter()
-    if attached_context:
-        # When user explicitly attaches a file in the UI, route directly to chat with that context
-        actions = [{"tool": "chat", "params": {"doc_context": attached_context}, "speak": ""}]
-    else:
-        actions = get_agent_action(clean_user_query, conversation_history=history)
+    actions = get_agent_action(clean_user_query, conversation_history=history)
+    if attached_context and actions:
+        for act in actions:
+            if isinstance(act, dict) and act.get("tool") in (
+                "chat", "summarize_document", "ask_document", "document_qa", "generate_content", "draft_email", "search_knowledge"
+            ):
+                p = act.setdefault("params", {})
+                if isinstance(p, dict) and not p.get("doc_context") and not p.get("context"):
+                    p["doc_context"] = attached_context
 
     logger.debug("[Timing] request_id=%s stage=route duration_ms=%.1f", request_id, (time.perf_counter() - t0) * 1000)
 
@@ -401,8 +420,8 @@ def _process_query(
         "user_query": clean_user_query,
     })
 
-    # Run disk/RAG memory persistence and speech playback asynchronously in a background daemon thread
-    def _async_persist_and_speak():
+    # Run disk/RAG memory persistence and speech playback asynchronously without head-of-line blocking
+    def _async_persist():
         try:
             add_to_memory(
                 clean_user_query,
@@ -415,10 +434,10 @@ def _process_query(
             )
         except Exception as e:
             logger.debug("[Memory] Async save failed: %s", e)
-        if final_reply:
-            speak(final_reply, request_id=request_id)
 
-    _bg_tasks.submit(_async_persist_and_speak)
+    _bg_tasks.submit(_async_persist)
+    if final_reply:
+        _bg_tasks.submit(speak, final_reply, request_id=request_id)
 
     return {
         "tool": primary_tool,
@@ -484,8 +503,7 @@ if not os.path.exists(_UI_DIST_DIR):
 def index():
     dist_index = os.path.join(_UI_DIST_DIR, "index.html")
     if os.path.exists(dist_index):
-        with open(dist_index, "r", encoding="utf-8") as f:
-            return f.read()
+        return _read_cached_html(dist_index)
     info = get_active_model_info()
     return jsonify({
         "status": "online",
@@ -652,9 +670,6 @@ def api_assistant_process():
     speech_reply = _extract_text_from_json(speech_reply)
     speech_reply = re.sub(r'(?:\n+|\s+)(?:\[?(?:Sources?|References?|Citations?)\]?\s*:)\s*[\s\S]*$', '', speech_reply, flags=re.IGNORECASE).strip()
     speech_reply = re.sub(r'\[(?:\d+|Source\s*\d+[^\]]*)\]', '', speech_reply, flags=re.IGNORECASE)
-    file_results = result_metadata.get("file_results")
-    if isinstance(file_results, list) and file_results:
-        speech_reply = f"I found {len(file_results)} matching files. Choose one on your screen or say 'Open number 1'."
 
     status = result_metadata.get("status") or "completed"
     headlines = {
@@ -721,7 +736,7 @@ def api_action_execute():
                 spoken, _ = _strip_reasoning(spoken)
                 spoken = _extract_text_from_json(spoken)
                 spoken = _normalize_llm_markdown(spoken)
-                speak(spoken)
+                _bg_tasks.submit(speak, spoken)
                 broadcaster.broadcast("chat_message", {
                     "sender": "assistant",
                     "text": spoken,
@@ -1393,10 +1408,9 @@ def initialize_amigo_async():
 
     spinner = ["|", "/", "-", "\\"]
     i, start_time = 0, time.time()
-    while not _llm_ready.is_set():
+    while not _llm_ready.wait(timeout=0.5):
         print(f"\r[ AMIGO ] Loading AI model... {spinner[i % 4]} ({time.time() - start_time:.1f}s)", end="", flush=True)
         i += 1
-        time.sleep(0.1)
 
     if _llm_load_error:
         print(f"\r[ AMIGO ] AI model load FAILED: {_llm_load_error}")
@@ -1481,8 +1495,7 @@ def serve_roamies_overlay(filename: str = "desktop.html"):
         return jsonify({"error": "Roamies overlay directory not found"}), 404
     if filename in ("", "desktop.html"):
         html_path = os.path.join(_OVERLAY_DIR, "desktop.html")
-        with open(html_path, "r", encoding="utf-8") as fh:
-            html = fh.read()
+        html = _read_cached_html(html_path)
         html = html.replace(
             "</head>",
             "<style>html,body{background:transparent!important;color-scheme:dark;}</style></head>",
@@ -1547,6 +1560,7 @@ def api_overlay_draw():
 # Debounce map and in-progress lock for overlay actions to prevent rapid duplicate clicks or stacking
 _recent_overlay_actions: dict[str, float] = {}
 _in_progress_actions: set[str] = set()
+_overlay_action_lock = threading.Lock()
 
 
 @app.route("/api/overlay/action", methods=["POST"])
@@ -1595,23 +1609,24 @@ def api_overlay_action():
 
     # Debounce rapid clicks on the same action (minimum 0.7 seconds)
     now = time.time()
-    if len(_recent_overlay_actions) > 64:
-        cutoff = now - 5.0
-        expired = [k for k, ts in _recent_overlay_actions.items() if ts < cutoff]
-        for k in expired:
-            _recent_overlay_actions.pop(k, None)
-
     action_key = f"{act_type}:{part}" if part else f"{act_type}:{data.get('id', '')}"
-    if action_key in _in_progress_actions:
-        logger.info("[Overlay Action] Action already in progress: %s", action_key)
-        return jsonify({"status": "in_progress", "action": action_key})
+    with _overlay_action_lock:
+        if len(_recent_overlay_actions) > 64:
+            cutoff = now - 5.0
+            expired = [k for k, ts in _recent_overlay_actions.items() if ts < cutoff]
+            for k in expired:
+                _recent_overlay_actions.pop(k, None)
 
-    last_act = _recent_overlay_actions.get(action_key, 0.0)
-    if now - last_act < 0.7:
-        logger.info("[Overlay Action] Debounced rapid duplicate event: %s", action_key)
-        return jsonify({"status": "debounced", "action": action_key})
-    _recent_overlay_actions[action_key] = now
-    _in_progress_actions.add(action_key)
+        if action_key in _in_progress_actions:
+            logger.info("[Overlay Action] Action already in progress: %s", action_key)
+            return jsonify({"status": "in_progress", "action": action_key})
+
+        last_act = _recent_overlay_actions.get(action_key, 0.0)
+        if now - last_act < 0.7:
+            logger.info("[Overlay Action] Debounced rapid duplicate event: %s", action_key)
+            return jsonify({"status": "debounced", "action": action_key})
+        _recent_overlay_actions[action_key] = now
+        _in_progress_actions.add(action_key)
 
     try:
         # 1. Interactive Setting Toggles (Bluetooth, Wi-Fi, Night Light, etc.)
@@ -1681,7 +1696,7 @@ def api_overlay_action():
                 from amigo.services import os_automation
                 from amigo.utils.tool_registry import emit_interactive_brightness
                 from amigo.services.screen_pen import emit_overlay_sfx
-                current_b = int(os_automation.get_system_status().get("brightness") or 50)
+                current_b = int(os_automation.get_brightness() or 50)
                 new_b = min(100, current_b + 10)
                 os_automation.set_brightness(new_b)
                 emit_overlay_sfx("pip")
@@ -1695,7 +1710,7 @@ def api_overlay_action():
                 from amigo.services import os_automation
                 from amigo.utils.tool_registry import emit_interactive_brightness
                 from amigo.services.screen_pen import emit_overlay_sfx
-                current_b = int(os_automation.get_system_status().get("brightness") or 50)
+                current_b = int(os_automation.get_brightness() or 50)
                 new_b = max(0, current_b - 10)
                 os_automation.set_brightness(new_b)
                 emit_overlay_sfx("pip")
@@ -1739,7 +1754,8 @@ def api_overlay_action():
                 except Exception as exc:
                     return jsonify({"status": "error", "message": str(exc)}), 500
     finally:
-        _in_progress_actions.discard(action_key)
+        with _overlay_action_lock:
+            _in_progress_actions.discard(action_key)
 
     return jsonify({"status": "ok"})
 

@@ -24,7 +24,7 @@ except Exception:
 
 from amigo.core.llm_agent import add_to_memory, get_ai_response_stream, load_memory, get_quick_feedback
 from amigo.services.app_opener import ensure_built
-from amigo.core.llm_agent import get_active_model_info, get_clipboard_text, init_local_llm, sanitize_for_tts, _RE_PROBE_GUARD
+from amigo.core.llm_agent import get_active_model_info, get_clipboard_text, init_local_llm, sanitize_for_tts
 from amigo.core.llm_agent import get_agent_action, get_agent_actions
 from amigo.core.reminder_timer import init_reminders
 from amigo.services.web_search import search_web, format_for_llm, scrape_web_info
@@ -32,6 +32,7 @@ from amigo.utils.tool_registry import execute_tool
 from amigo.utils.tts import (
     speak as tts_speak,
     stop_speaking,
+    is_speaking,
     set_voice,
     get_voice_catalog,
     get_active_voice,
@@ -121,10 +122,13 @@ def speak_stream(sentence_generator, interruption_event: threading.Event | None 
             else:
                 print(f"{clean_text}", end=" ", flush=True)
 
-            speak(clean_text, interruption_event=interruption_event)
+            # Queue non-blocking so LLM generation & TTS synthesis of next sentence pipeline with playback
+            tts_speak(clean_text, block=False)
 
         if first_printed:
             print(flush=True)
+        while is_speaking() and not interruption_event.is_set():
+            interruption_event.wait(0.05)
         return " ".join(collected).strip()
     finally:
         monitor.stop()
@@ -177,11 +181,13 @@ def _execute_action(action: dict, query: str, spoken_so_far: list, interruption_
     if interruption_event and interruption_event.is_set():
         return ""
 
-    # Streaming conversation / live web search answer
-    if tool == "chat" or (tool == "web_search" and not spoken):
+    # Streaming conversation / live web search answer (skip 2nd pass if router already produced spoken reply for chat)
+    if (tool == "chat" and not spoken) or (tool == "web_search" and not spoken):
         snippets = scrape_web_info(params.get("query", query)) if tool == "web_search" else None
         gen = get_ai_response_stream(query, web_context=snippets, interruption_event=interruption_event)
         spoken = speak_stream(gen, interruption_event=interruption_event)
+    elif tool == "chat" and spoken:
+        speak(spoken, interruption_event=interruption_event)
     else:
         spoken, url, meta = execute_tool(tool, params, query=query, spoken=spoken)
         if spoken:
@@ -198,11 +204,7 @@ def process_agent_query(query: str) -> None:
     clipboard_used = bool(get_clipboard_text())
 
     # Get both tool actions and final LLM response
-    if _RE_PROBE_GUARD.search(query):
-        actions = [{"tool": "chat", "params": {}, "speak": ""}]
-        final_response = ""
-    else:
-        actions, final_response = get_agent_actions(query, conversation_history=history)
+    actions, final_response = get_agent_actions(query, conversation_history=history)
 
     combined_spoken = []
     last_tool = "chat"

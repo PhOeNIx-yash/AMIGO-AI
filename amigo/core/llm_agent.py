@@ -256,13 +256,11 @@ def _get_internet_status() -> tuple[str, bool]:
     with _internet_cache_lock:
         if now - float(_internet_status_cache["timestamp"]) <= SETTINGS.internet_cache_ttl:
             return str(_internet_status_cache["status"]), bool(_internet_status_cache["online"])
-
-    online = is_internet_connected()
-    status = "Connected (Online)" if online else "Disconnected (Offline)"
-    with _internet_cache_lock:
+        online = is_internet_connected()
+        status = "Connected (Online)" if online else "Disconnected (Offline)"
         _internet_status_cache["status"] = status
         _internet_status_cache["online"] = online
-        _internet_status_cache["timestamp"] = now
+        _internet_status_cache["timestamp"] = time.time()
     return status, online
 
 
@@ -355,13 +353,30 @@ def build_turn_runtime_context(
 ) -> str:
     global _turn_context_cache
     now_ts = time.time()
+    cache_key = (
+        query.strip(),
+        web_context,
+        doc_context,
+        pending_confirmation.strip(),
+    )
+    # Fast-path cache check BEFORE performing any RAG/disk/screen I/O.
+    # Short TTL (min of turn_context_ttl and 4s) reuses context within the same turn
+    # (router -> response) while staying fresh across separate turns.
+    fast_ttl = min(SETTINGS.turn_context_ttl, 4.0)
+    with _turn_context_lock:
+        if _turn_context_cache is not None:
+            c_time, c_key, c_val = _turn_context_cache
+            if (now_ts - c_time < fast_ttl) and (c_key == cache_key):
+                return c_val
 
     ctx_blocks: list[str] = []
-    now = datetime.datetime.now()
-    ctx_blocks.append(f"[Current Time: {now.strftime('%A, %B %d, %Y %I:%M %p').lstrip('0')} ({_day_period(now.hour)})]")
 
     if pending_confirmation:
         ctx_blocks.append(pending_confirmation)
+
+    user_prof = _get_cached_user_profile()
+    if user_prof:
+        ctx_blocks.append(f"[User Profile & Memory]:\n{user_prof}")
 
     active_ctx = ""
     try:
@@ -391,10 +406,6 @@ def build_turn_runtime_context(
             item_lines.append(f"  [{i}]: {val}")
         ctx_blocks.append("[Recent Results List (0=first, 1=second, ..., -1=last)]:\n" + "\n".join(item_lines))
 
-    user_prof = _get_cached_user_profile()
-    if user_prof:
-        ctx_blocks.append(f"[User Profile & Memory]:\n{user_prof}")
-
     screen = get_last_screen_text()
     if screen:
         ctx_blocks.append(f"[Screen OCR]: {screen[:300]}")
@@ -404,24 +415,13 @@ def build_turn_runtime_context(
     if doc_context:
         ctx_blocks.append(f"[Retrieved Local Context]:\n{doc_context}")
 
-    res = "\n\n".join(ctx_blocks)
-    cache_key = (
-        query.strip(),
-        web_context,
-        doc_context,
-        pending_confirmation.strip(),
-        active_ctx,
-        user_prof,
-        screen[:300],
-        tuple(item_lines),
-    )
+    # Place dynamic timestamp last so static profile/context prefix stays KV-cacheable.
+    now = datetime.datetime.now()
+    ctx_blocks.append(f"[Current Time: {now.strftime('%A, %B %d, %Y %I:%M %p').lstrip('0')} ({_day_period(now.hour)})]")
 
+    res = "\n\n".join(ctx_blocks)
     with _turn_context_lock:
-        if _turn_context_cache is not None:
-            c_time, c_key, c_val = _turn_context_cache
-            if (now_ts - c_time < SETTINGS.turn_context_ttl) and (c_key == cache_key):
-                return c_val
-        _turn_context_cache = (now_ts, cache_key, res)
+        _turn_context_cache = (time.time(), cache_key, res)
     return res
 
 
@@ -430,7 +430,7 @@ def build_unified_history_messages(
     max_turns: int = 3,
     for_router: bool = False,
 ) -> list[dict]:
-    history = conversation_history or rag_engine.get_recent_conversations(count=max_turns)
+    history = conversation_history if conversation_history is not None else rag_engine.get_recent_conversations(count=max_turns)
     formatted: list[dict] = []
     for turn in history[-max_turns:]:
         u = str(turn.get("user") or turn.get("user_query") or turn.get("query") or "").strip()
@@ -467,9 +467,6 @@ def _build_ai_messages(
     conversation_history: list | None = None,
     is_voice: bool = True,
 ) -> list[dict]:
-    if doc_context and doc_context.strip().startswith("[Attached "):
-        use_memory = False
-
     messages: list[dict] = [{"role": "system", "content": get_static_system_prompt()}]
     if use_memory:
         history_count = 3 if is_voice else 5
@@ -524,7 +521,16 @@ def _is_valid_model_file(path: str, min_bytes: int | None = None) -> bool:
         return False
 
 
-def _discover_models() -> dict[str, ModelSpec]:
+_models_cache_lock = threading.Lock()
+_models_cache: tuple[float, dict[str, ModelSpec]] | None = None
+
+
+def _discover_models(force_refresh: bool = False) -> dict[str, ModelSpec]:
+    global _models_cache
+    now = time.time()
+    with _models_cache_lock:
+        if not force_refresh and _models_cache is not None and (now - _models_cache[0]) < 5.0:
+            return dict(_models_cache[1])
     specs = dict(_MODEL_REGISTRY)
     if os.path.isdir(MODEL_DIR):
         try:
@@ -543,6 +549,8 @@ def _discover_models() -> dict[str, ModelSpec]:
                         )
         except OSError as exc:
             logger.debug("[Model Discovery] Could not scan %s: %s", MODEL_DIR, exc)
+    with _models_cache_lock:
+        _models_cache = (time.time(), dict(specs))
     return specs
 
 
@@ -1247,19 +1255,29 @@ def stream_sentence_chunks(
             return
 
         buffer += token
-        if _RE_THINK_OPEN.search(buffer):
-            in_think = True
         if in_think:
+            if ">" in token and _RE_THINK_CLOSE.search(buffer):
+                close_match = _RE_THINK_CLOSE.search(buffer)
+                if close_match:
+                    buffer = buffer[close_match.end():]
+                    in_think = False
+            continue
+
+        if "<" in token and _RE_THINK_OPEN.search(buffer):
+            in_think = True
             close_match = _RE_THINK_CLOSE.search(buffer)
             if close_match:
-                buffer = buffer[close_match.end() :]
+                buffer = buffer[close_match.end():]
                 in_think = False
             else:
                 continue
-        else:
+        elif ">" in token and "</" in buffer:
             close_match = _RE_THINK_CLOSE.search(buffer)
             if close_match:
-                buffer = buffer[close_match.end() :]
+                buffer = buffer[close_match.end():]
+
+        if not any(ch in token for ch in (".", "!", "?", "\n", " ", "\t")):
+            continue
 
         splits = _RE_SENTENCE_SPLIT.split(buffer)
         if len(splits) > 1:
@@ -1275,7 +1293,7 @@ def stream_sentence_chunks(
         clean = _RE_SPEAKER_PREFIX.sub("", buffer.strip()).strip()
         close_match = _RE_THINK_CLOSE.search(clean)
         if close_match:
-            clean = clean[close_match.end() :].strip()
+            clean = clean[close_match.end():].strip()
         if clean and not in_think:
             yield clean
 
