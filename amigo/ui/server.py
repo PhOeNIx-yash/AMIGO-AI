@@ -727,6 +727,8 @@ def api_action_execute():
                 rag_engine.add_user_fact(
                     f"User clarification: For request '{orig_prompt}', user chose tool '{tool}'",
                     category="user_correction",
+                    source="correction",
+                    confidence=1.0,
                 )
 
             # Record action in conversation history so follow-up questions know what was opened/run
@@ -766,12 +768,12 @@ def api_feedback():
     try:
         if fb_type == "good":
             fact = f"User verified helpful: For '{query or 'query'}', the answer was accurate."
-            rag_engine.add_user_fact(fact, category="user_preference")
+            rag_engine.add_user_fact(fact, category="user_preference", source="inferred", confidence=0.8)
             logger.info("[Feedback] Recorded positive reinforcement: %s", fact)
             return jsonify({"status": "ok", "message": "Positive feedback recorded"})
         elif fb_type == "wrong":
             fact = f"User correction: For '{query or 'query'}', the user clarified: '{correction}' (correction over '{resp[:120]}')"
-            rag_engine.add_user_fact(fact, category="user_correction")
+            rag_engine.add_user_fact(fact, category="user_correction", source="correction", confidence=1.0)
             logger.info("[Feedback] Recorded correction: %s", fact)
             return jsonify({"status": "ok", "message": "Correction saved to memory"})
         return jsonify({"status": "error", "message": "Unknown feedback type"}), 400
@@ -928,6 +930,62 @@ def clear_memory():
             rag_engine.clear_user_facts()
         broadcaster.broadcast("history_cleared", {})
         return jsonify({"success": True, "message": "Memory cleared"})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/memories", methods=["GET", "POST", "OPTIONS"])
+def api_memories_collection():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+    if request.method == "GET":
+        try:
+            memories = rag_engine.list_user_memories()
+            return jsonify({"success": True, "memories": memories, "count": len(memories)})
+        except Exception as e:
+            return jsonify({"success": False, "error": str(e)}), 500
+
+    data = request.get_json(silent=True) or {}
+    text = str(data.get("text") or "").strip()
+    if len(text) < 3:
+        return jsonify({"success": False, "error": "Memory text must be at least 3 characters"}), 400
+    category = str(data.get("category") or "custom").strip() or "custom"
+    source = str(data.get("source") or "user-stated").strip()
+    raw_conf = data.get("confidence")
+    confidence = float(raw_conf) if raw_conf is not None else None
+    try:
+        fid = rag_engine.add_user_fact(text, category=category, confidence=confidence, source=source)
+        return jsonify({"success": True, "id": fid, "memories": rag_engine.list_user_memories()})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/memories/<path:memory_id>", methods=["PUT", "PATCH", "DELETE", "OPTIONS"])
+def api_memory_item(memory_id: str):
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+    if request.method == "DELETE":
+        try:
+            ok = rag_engine.delete_user_memory(memory_id)
+            if not ok:
+                return jsonify({"success": False, "error": "Memory not found"}), 404
+            return jsonify({"success": True, "id": memory_id})
+        except Exception as e:
+            return jsonify({"success": False, "error": str(e)}), 500
+
+    data = request.get_json(silent=True) or {}
+    try:
+        updated = rag_engine.update_user_memory(
+            memory_id,
+            text=data.get("text"),
+            category=data.get("category"),
+            confidence=data.get("confidence"),
+            source=data.get("source"),
+            importance=data.get("importance"),
+        )
+        if not updated:
+            return jsonify({"success": False, "error": "Memory not found"}), 404
+        return jsonify({"success": True, "memory": updated})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 

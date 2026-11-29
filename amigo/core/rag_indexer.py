@@ -50,6 +50,12 @@ class RAGIndexer:
         self._is_indexing = False
         self._index_lock = threading.Lock()
         self._daemon_thread: threading.Thread | None = None
+        self._watcher_threads: list[threading.Thread] = []
+        self._watcher_observer = None
+        self._win32_handles: list[int] = []
+        self._watcher_backend: str = "polling"
+        self._watch_lock = threading.Lock()
+        self._watch_pending: dict[str, tuple[str, float]] = {}
         self._stop_event = threading.Event()
         self._stats = {
             "files_indexed": 0,
@@ -333,14 +339,220 @@ class RAGIndexer:
                     pass
         return ok
 
+    def _should_watch_path(self, filepath: str) -> bool:
+        if not filepath:
+            return False
+        name = os.path.basename(filepath)
+        if not name or name.startswith("~$") or name.startswith("."):
+            return False
+        ext = os.path.splitext(name)[1].lower()
+        supported_exts = (
+            getattr(self._rag, "SUPPORTED_EXTENSIONS", None)
+            or {".pdf", ".docx", ".txt", ".xlsx", ".csv", ".pptx", ".md"}
+        )
+        if ext not in supported_exts:
+            return False
+        try:
+            canonical = os.path.realpath(os.path.abspath(filepath))
+        except Exception:
+            return False
+        if canonical.lower().startswith(_PROJECT_ROOT_REAL):
+            return False
+        parts = {p.lower() for p in canonical.split(os.sep) if p}
+        if parts & SKIP_DIRS:
+            return False
+        return True
+
+    def _enqueue_watch_event(self, op: str, filepath: str, debounce_seconds: float = 1.5) -> None:
+        if not self._should_watch_path(filepath):
+            return
+        try:
+            canonical = os.path.realpath(os.path.abspath(filepath))
+        except Exception:
+            return
+        with self._watch_lock:
+            self._watch_pending[canonical] = (op, time.monotonic() + debounce_seconds)
+
+    def _process_watch_queue_once(self) -> int:
+        now = time.monotonic()
+        ready: list[tuple[str, str]] = []
+        with self._watch_lock:
+            for path, (op, due) in list(self._watch_pending.items()):
+                if now >= due:
+                    ready.append((path, op))
+                    del self._watch_pending[path]
+
+        processed = 0
+        for path, op in ready:
+            if not self._rag:
+                continue
+            try:
+                if op == "delete" or not os.path.exists(path):
+                    if path in self._file_hashes:
+                        self._rag.remove_document(path, commit_changes=True)
+                        self._file_hashes.pop(path, None)
+                        self._save_hashes()
+                        if hasattr(self._rag, "clear_search_cache"):
+                            self._rag.clear_search_cache()
+                        processed += 1
+                elif os.path.isfile(path) and os.path.getsize(path) <= 50 * 1024 * 1024:
+                    if self._file_changed(path):
+                        if self.index_single_file(path):
+                            logger.info("[Indexer:Watch] Real-time indexed: %s", os.path.basename(path))
+                            processed += 1
+            except Exception as e:
+                logger.debug("[Indexer:Watch] Event handling error for %s: %s", path, e)
+        return processed
+
+    def _start_realtime_watcher(self) -> None:
+        dirs = self.get_scan_directories()
+        if not dirs:
+            return
+
+        # 1. Worker thread draining debounced file events
+        def _debounce_worker():
+            while not self._stop_event.is_set():
+                try:
+                    self._process_watch_queue_once()
+                except Exception as e:
+                    logger.debug("[Indexer:Watch] Debounce worker note: %s", e)
+                self._stop_event.wait(timeout=0.5)
+
+        worker = threading.Thread(target=_debounce_worker, daemon=True, name="rag-watch-worker")
+        worker.start()
+        self._watcher_threads.append(worker)
+
+        # 2. Prefer watchdog when installed
+        try:
+            from watchdog.events import FileSystemEventHandler
+            from watchdog.observers import Observer
+
+            indexer_ref = self
+
+            class _Handler(FileSystemEventHandler):
+                def on_created(self, event):
+                    if not event.is_directory:
+                        indexer_ref._enqueue_watch_event("upsert", event.src_path)
+
+                def on_modified(self, event):
+                    if not event.is_directory:
+                        indexer_ref._enqueue_watch_event("upsert", event.src_path)
+
+                def on_deleted(self, event):
+                    if not event.is_directory:
+                        indexer_ref._enqueue_watch_event("delete", event.src_path)
+
+                def on_moved(self, event):
+                    if not event.is_directory:
+                        indexer_ref._enqueue_watch_event("delete", event.src_path)
+                        indexer_ref._enqueue_watch_event("upsert", event.dest_path)
+
+            observer = Observer()
+            handler = _Handler()
+            for d in dirs:
+                observer.schedule(handler, d, recursive=True)
+            observer.start()
+            self._watcher_observer = observer
+            self._watcher_backend = "watchdog"
+            logger.info("[Indexer:Watch] Started watchdog real-time watcher on %d directories.", len(dirs))
+            return
+        except ImportError:
+            pass
+        except Exception as e:
+            logger.debug("[Indexer:Watch] Watchdog init failed (%s); falling back.", e)
+
+        # 3. Native Windows ReadDirectoryChangesW fallback (zero external dependencies)
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                FILE_LIST_DIRECTORY = 0x0001
+                FILE_SHARE_READ = 0x00000001
+                FILE_SHARE_WRITE = 0x00000002
+                FILE_SHARE_DELETE = 0x00000004
+                OPEN_EXISTING = 3
+                FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+                INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+                NOTIFY_FLAGS = 0x00000001 | 0x00000008 | 0x00000010  # FILE_NAME | SIZE | LAST_WRITE
+
+                class _FILE_NOTIFY_INFO(ctypes.Structure):
+                    _fields_ = [
+                        ("NextEntryOffset", wintypes.DWORD),
+                        ("Action", wintypes.DWORD),
+                        ("FileNameLength", wintypes.DWORD),
+                        ("FileName", wintypes.WCHAR * 1),
+                    ]
+
+                def _watch_win32_dir(directory: str):
+                    handle = kernel32.CreateFileW(
+                        directory,
+                        FILE_LIST_DIRECTORY,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                        None,
+                    )
+                    if handle == INVALID_HANDLE_VALUE or not handle:
+                        return
+                    self._win32_handles.append(handle)
+                    buf = ctypes.create_string_buffer(32768)
+                    bytes_ret = wintypes.DWORD(0)
+                    try:
+                        while not self._stop_event.is_set():
+                            ok = kernel32.ReadDirectoryChangesW(
+                                handle,
+                                buf,
+                                len(buf),
+                                True,
+                                NOTIFY_FLAGS,
+                                ctypes.byref(bytes_ret),
+                                None,
+                                None,
+                            )
+                            if not ok or bytes_ret.value == 0:
+                                break
+                            offset = 0
+                            while True:
+                                info = _FILE_NOTIFY_INFO.from_buffer(buf, offset)
+                                name_len = info.FileNameLength // 2
+                                name_addr = ctypes.addressof(info) + _FILE_NOTIFY_INFO.FileName.offset
+                                rel_path = ctypes.wstring_at(name_addr, name_len)
+                                full_path = os.path.join(directory, rel_path)
+                                if info.Action in (2, 4):  # REMOVED, RENAMED_OLD_NAME
+                                    self._enqueue_watch_event("delete", full_path)
+                                else:  # ADDED, MODIFIED, RENAMED_NEW_NAME
+                                    self._enqueue_watch_event("upsert", full_path)
+                                if info.NextEntryOffset == 0:
+                                    break
+                                offset += info.NextEntryOffset
+                    finally:
+                        try:
+                            kernel32.CloseHandle(handle)
+                        except Exception:
+                            pass
+
+                for d in dirs:
+                    t = threading.Thread(target=_watch_win32_dir, args=(d,), daemon=True, name=f"rag-win32-watch")
+                    t.start()
+                    self._watcher_threads.append(t)
+                self._watcher_backend = "win32"
+                logger.info("[Indexer:Watch] Started Win32 real-time watcher on %d directories.", len(dirs))
+                return
+            except Exception as e:
+                logger.debug("[Indexer:Watch] Win32 watcher unavailable: %s", e)
+
     def start_background_daemon(self, interval_minutes: int = 30, initial_delay: int = 120) -> None:
         if self._daemon_thread and self._daemon_thread.is_alive():
             return
 
         self._stop_event.clear()
+        self._start_realtime_watcher()
 
         def _daemon():
-            logger.info("[Indexer] Background daemon started (interval=%dm).", interval_minutes)
+            logger.info("[Indexer] Background daemon started (interval=%dm, watcher=%s).", interval_minutes, self._watcher_backend)
             time.sleep(initial_delay)
 
             while not self._stop_event.is_set():
@@ -358,11 +570,39 @@ class RAGIndexer:
 
     def stop_daemon(self) -> None:
         self._stop_event.set()
+        if self._watcher_observer is not None:
+            try:
+                self._watcher_observer.stop()
+                self._watcher_observer.join(timeout=3)
+            except Exception:
+                pass
+            self._watcher_observer = None
+        if os.name == "nt" and self._win32_handles:
+            try:
+                import ctypes
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                for h in self._win32_handles:
+                    try:
+                        kernel32.CancelIoEx(h, None)
+                        kernel32.CloseHandle(h)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            self._win32_handles.clear()
+        for t in self._watcher_threads:
+            t.join(timeout=2)
+        self._watcher_threads.clear()
         if self._daemon_thread:
             self._daemon_thread.join(timeout=5)
 
     def get_status(self) -> dict:
-        return {**self._stats, "is_indexing": self._is_indexing}
+        return {
+            **self._stats,
+            "is_indexing": self._is_indexing,
+            "watcher_active": self._watcher_backend in ("watchdog", "win32"),
+            "watcher_backend": self._watcher_backend,
+        }
 
 
 _indexer_instance: RAGIndexer | None = None

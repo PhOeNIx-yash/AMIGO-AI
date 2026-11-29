@@ -186,6 +186,64 @@ def _invalidate_user_facts_cache() -> None:
         _user_facts_cache = None
 
 
+_VALID_MEMORY_SOURCES = {"user-stated", "inferred", "correction"}
+
+
+def _normalize_memory_source(source: str | None, category: str = "") -> str:
+    raw = str(source or "").strip().lower().replace("_", "-")
+    if raw in _VALID_MEMORY_SOURCES:
+        return raw
+    cat_low = str(category or "").strip().lower()
+    if "correction" in cat_low:
+        return "correction"
+    if cat_low in ("inferred", "auto", "user_preference"):
+        return "inferred"
+    return "user-stated"
+
+
+def _default_confidence_for_source(source: str) -> float:
+    if source == "correction":
+        return 1.0
+    if source == "inferred":
+        return 0.7
+    return 0.95
+
+
+def _compute_memory_decay(
+    timestamp: str | None,
+    confidence: float = 0.95,
+    importance: float = 1.0,
+    source: str = "user-stated",
+    now: datetime.datetime | None = None,
+) -> float:
+    """Compute effective episodic memory weight in [0.05, 1.0] with source-aware time decay."""
+    src = _normalize_memory_source(source)
+    conf = max(0.05, min(1.0, float(confidence)))
+    imp = max(0.1, min(1.0, float(importance)))
+
+    if src == "correction":
+        half_life_days, floor = 365.0, 0.65
+    elif src == "inferred":
+        half_life_days, floor = 45.0, 0.25
+    else:
+        half_life_days, floor = 180.0, 0.45
+
+    recency_factor = 1.0
+    if timestamp:
+        try:
+            ts_str = str(timestamp).strip().replace("Z", "+00:00")
+            parsed = datetime.datetime.fromisoformat(ts_str)
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone().replace(tzinfo=None)
+            ref_now = now or datetime.datetime.now()
+            age_days = max(0.0, (ref_now - parsed).total_seconds() / 86400.0)
+            recency_factor = max(floor, 0.5 ** (age_days / half_life_days))
+        except Exception:
+            recency_factor = 1.0
+
+    return round(max(0.05, min(1.0, conf * imp * recency_factor)), 4)
+
+
 def _get_user_facts_records() -> list[dict[str, Any]]:
     global _user_facts_cache
     with _user_facts_lock:
@@ -197,14 +255,28 @@ def _get_user_facts_records() -> list[dict[str, Any]]:
 
         try:
             p = load_profile()
-            for f in p.get("user_profile", {}).get("custom_facts", []):
+            for idx, f in enumerate(p.get("user_profile", {}).get("custom_facts", [])):
                 txt = f.get("text", "") if isinstance(f, dict) else str(f)
                 cat = f.get("category", "custom") if isinstance(f, dict) else "custom"
                 imp = float(f.get("importance", 1.0)) if isinstance(f, dict) else 1.0
+                src = _normalize_memory_source(
+                    f.get("source") if isinstance(f, dict) else None,
+                    cat,
+                )
+                conf = float(f.get("confidence", _default_confidence_for_source(src))) if isinstance(f, dict) else _default_confidence_for_source(src)
+                ts = str(f.get("timestamp") or "") if isinstance(f, dict) else ""
                 clean = txt.strip().strip('"')
                 if clean and clean.lower() not in seen:
                     seen.add(clean.lower())
-                    records.append({"text": clean, "category": cat, "importance": imp})
+                    records.append({
+                        "id": f"profile:{idx}",
+                        "text": clean,
+                        "category": cat,
+                        "importance": imp,
+                        "confidence": max(0.0, min(1.0, conf)),
+                        "source": src,
+                        "timestamp": ts,
+                    })
         except Exception:
             pass
 
@@ -235,7 +307,20 @@ def _get_user_facts_records() -> list[dict[str, Any]]:
                                     seen.add(clean.lower())
                                     cat = meta.get("category", "user_profile")
                                     imp = float(meta.get("importance", 1.0))
-                                    records.append({"text": clean, "category": cat, "importance": imp})
+                                    src = _normalize_memory_source(meta.get("source"), cat)
+                                    raw_conf = meta.get("confidence")
+                                    conf = float(raw_conf) if raw_conf is not None else _default_confidence_for_source(src)
+                                    ts = str(meta.get("timestamp") or frame_data.get("created_at") or "")
+                                    fid = item.get("frame_id") or frame_data.get("frame_id") or uri
+                                    records.append({
+                                        "id": str(fid),
+                                        "text": clean,
+                                        "category": cat,
+                                        "importance": imp,
+                                        "confidence": max(0.0, min(1.0, conf)),
+                                        "source": src,
+                                        "timestamp": ts,
+                                    })
         except Exception as e:
             logger.debug("[Memvid] Error loading user facts: %s", e)
 
@@ -250,6 +335,7 @@ def _search_user_facts_in_memory(query: str, effective_query: str = "", top_k: i
 
     scored: list[tuple[float, dict[str, Any]]] = []
     eff_q = (effective_query or query).strip()
+    now = datetime.datetime.now()
 
     for r in records:
         text = r["text"]
@@ -268,7 +354,16 @@ def _search_user_facts_in_memory(query: str, effective_query: str = "", top_k: i
         combined = 0.45 * lex_overlap + 0.35 * salient_cov + 0.20 * phrase_bonus
         if salient_cov < 0.35:
             combined *= 0.65
-        calibrated_score = round(min(1.0, max(0.0, combined)), 4)
+
+        eff_weight = _compute_memory_decay(
+            timestamp=r.get("timestamp"),
+            confidence=r.get("confidence", 0.95),
+            importance=r.get("importance", 1.0),
+            source=r.get("source", "user-stated"),
+            now=now,
+        )
+        decay_mult = 0.70 + 0.30 * eff_weight
+        calibrated_score = round(min(1.0, max(0.0, combined * decay_mult)), 4)
 
         candidate = {
             "text": text,
@@ -278,7 +373,15 @@ def _search_user_facts_in_memory(query: str, effective_query: str = "", top_k: i
             "lexical_overlap": lex_overlap,
             "salient_coverage": salient_cov,
             "phrase_bonus": phrase_bonus,
-            "metadata": {"category": r.get("category", "user_profile"), "importance": r.get("importance", 1.0)},
+            "metadata": {
+                "id": r.get("id", ""),
+                "category": r.get("category", "user_profile"),
+                "importance": r.get("importance", 1.0),
+                "confidence": r.get("confidence", 0.95),
+                "memory_source": r.get("source", "user-stated"),
+                "timestamp": r.get("timestamp", ""),
+                "effective_weight": eff_weight,
+            },
         }
         scored.append((calibrated_score, candidate))
 
@@ -358,6 +461,36 @@ def _delete_file_hashes() -> None:
         pass
 
 
+_LAST_TEMP_CLEANUP = 0.0
+
+
+def cleanup_stale_memvid_temps(max_age_seconds: float = 300.0) -> int:
+    """Remove leftover `.amigo_memory.mv2.*` atomic-write temp files older than `max_age_seconds`."""
+    global _LAST_TEMP_CLEANUP
+    removed = 0
+    try:
+        if not os.path.isdir(RAG_DATA_DIR):
+            return 0
+        prefix = f".{os.path.basename(MEMVID_PATH)}."
+        now = time.time()
+        for entry in os.scandir(RAG_DATA_DIR):
+            if not entry.is_file() or not entry.name.startswith(prefix):
+                continue
+            try:
+                age = now - entry.stat().st_mtime
+                if age >= max_age_seconds:
+                    os.remove(entry.path)
+                    removed += 1
+            except OSError:
+                pass
+        _LAST_TEMP_CLEANUP = now
+        if removed:
+            logger.info("[Memvid] Cleaned up %d stale temp file(s) in %s", removed, RAG_DATA_DIR)
+    except Exception as e:
+        logger.debug("[Memvid] Temp cleanup skipped: %s", e)
+    return removed
+
+
 def init_memvid() -> memvid_sdk.Memvid:
     """Initialize or open the single-file Memvid memory capsule."""
     global _mv_instance, _initialized
@@ -366,6 +499,7 @@ def init_memvid() -> memvid_sdk.Memvid:
             return _mv_instance
         try:
             os.makedirs(RAG_DATA_DIR, exist_ok=True)
+            cleanup_stale_memvid_temps(max_age_seconds=300.0)
             if os.path.exists(MEMVID_PATH) and os.path.getsize(MEMVID_PATH) > 0:
                 mv = None
                 for attempt in range(6):
@@ -417,6 +551,8 @@ def commit() -> None:
         for attempt in range(5):
             try:
                 mv.commit()
+                if time.time() - _LAST_TEMP_CLEANUP >= 300.0:
+                    cleanup_stale_memvid_temps(max_age_seconds=300.0)
                 return
             except Exception as e:
                 err_msg = str(e).lower()
@@ -1525,10 +1661,22 @@ def clear_conversations() -> None:
         logger.error("[Memvid] Error clearing conversations: %s", e)
 
 
-def add_user_fact(fact: str, category: str = "user_profile", importance: float = 1.0) -> str | None:
+def add_user_fact(
+    fact: str,
+    category: str = "user_profile",
+    importance: float = 1.0,
+    confidence: float | None = None,
+    source: str | None = None,
+) -> str | None:
     if not fact or len(fact.strip()) < 3:
         return None
     clean_fact = fact.strip()
+    norm_source = _normalize_memory_source(source, category)
+    eff_conf = max(
+        0.05,
+        min(1.0, float(confidence if confidence is not None else _default_confidence_for_source(norm_source))),
+    )
+    now_iso = datetime.datetime.now().isoformat()
 
     records = _get_user_facts_records()
     with _user_facts_lock:
@@ -1542,7 +1690,9 @@ def add_user_fact(fact: str, category: str = "user_profile", importance: float =
             "category": category,
             "fact": clean_fact,
             "importance": importance,
-            "timestamp": datetime.datetime.now().isoformat(),
+            "confidence": eff_conf,
+            "source": norm_source,
+            "timestamp": now_iso,
         }
         with _mv_lock:
             frame_id = mv.put(
@@ -1555,7 +1705,15 @@ def add_user_fact(fact: str, category: str = "user_profile", importance: float =
         _record_frame_tokens(clean_fact)
         with _user_facts_lock:
             if _user_facts_cache is not None:
-                _user_facts_cache.append({"text": clean_fact, "category": category, "importance": importance})
+                _user_facts_cache.append({
+                    "id": str(frame_id),
+                    "text": clean_fact,
+                    "category": category,
+                    "importance": importance,
+                    "confidence": eff_conf,
+                    "source": norm_source,
+                    "timestamp": now_iso,
+                })
         _invalidate_stats_cache()
         clear_search_cache()
         return str(frame_id)
@@ -1567,6 +1725,201 @@ def add_user_fact(fact: str, category: str = "user_profile", importance: float =
 def get_all_user_facts(min_importance: float = 0.0) -> list[str]:
     records = _get_user_facts_records()
     return [r["text"] for r in records if r.get("importance", 1.0) >= min_importance]
+
+
+def list_user_memories() -> list[dict[str, Any]]:
+    """Return all episodic user memories with timestamp, confidence, source, and decayed weight."""
+    records = _get_user_facts_records()
+    now = datetime.datetime.now()
+    items: list[dict[str, Any]] = []
+    for r in records:
+        ts = r.get("timestamp") or ""
+        conf = float(r.get("confidence", 0.95))
+        imp = float(r.get("importance", 1.0))
+        src = _normalize_memory_source(r.get("source"), r.get("category", ""))
+        eff_weight = _compute_memory_decay(ts, conf, imp, src, now=now)
+        items.append({
+            "id": str(r.get("id") or ""),
+            "text": r.get("text", ""),
+            "category": r.get("category", "user_profile"),
+            "importance": imp,
+            "confidence": round(conf, 2),
+            "source": src,
+            "timestamp": ts,
+            "effective_weight": eff_weight,
+        })
+    items.sort(key=lambda x: (x.get("timestamp") or "", x.get("effective_weight", 0.0)), reverse=True)
+    return items
+
+
+def update_user_memory(
+    memory_id: str,
+    text: str | None = None,
+    category: str | None = None,
+    confidence: float | None = None,
+    source: str | None = None,
+    importance: float | None = None,
+) -> dict[str, Any] | None:
+    """Edit an existing user memory (in profile JSON or Memvid capsule) and return the updated record."""
+    mid = str(memory_id or "").strip()
+    if not mid:
+        return None
+
+    if mid.startswith("profile:"):
+        try:
+            idx = int(mid.split(":", 1)[1])
+        except ValueError:
+            return None
+        profile = load_profile()
+        custom_facts = profile.setdefault("user_profile", {}).setdefault("custom_facts", [])
+        if idx < 0 or idx >= len(custom_facts):
+            return None
+        entry = custom_facts[idx]
+        if not isinstance(entry, dict):
+            entry = {"text": str(entry), "category": "custom", "importance": 1.0}
+        if text is not None and text.strip():
+            entry["text"] = text.strip()
+        if category is not None and category.strip():
+            entry["category"] = category.strip()
+        if source is not None:
+            entry["source"] = _normalize_memory_source(source, entry.get("category", ""))
+        if confidence is not None:
+            entry["confidence"] = round(max(0.05, min(1.0, float(confidence))), 2)
+        if importance is not None:
+            entry["importance"] = round(max(0.1, min(1.0, float(importance))), 2)
+        entry.setdefault("timestamp", datetime.datetime.now().isoformat())
+        custom_facts[idx] = entry
+        save_profile(profile)
+        _invalidate_user_facts_cache()
+        clear_search_cache()
+        src = _normalize_memory_source(entry.get("source"), entry.get("category", ""))
+        conf_val = float(entry.get("confidence", _default_confidence_for_source(src)))
+        imp_val = float(entry.get("importance", 1.0))
+        ts_val = str(entry.get("timestamp") or "")
+        return {
+            "id": mid,
+            "text": entry.get("text", ""),
+            "category": entry.get("category", "custom"),
+            "importance": imp_val,
+            "confidence": conf_val,
+            "source": src,
+            "timestamp": ts_val,
+            "effective_weight": _compute_memory_decay(ts_val, conf_val, imp_val, src),
+        }
+
+    records = _get_user_facts_records()
+    target = next((r for r in records if str(r.get("id")) == mid), None)
+    if target is None:
+        return None
+
+    new_text = (text.strip() if text is not None and text.strip() else target["text"])
+    new_cat = (category.strip() if category is not None and category.strip() else target.get("category", "user_profile"))
+    new_src = _normalize_memory_source(source if source is not None else target.get("source"), new_cat)
+    new_conf = round(
+        max(0.05, min(1.0, float(confidence if confidence is not None else target.get("confidence", 0.95)))),
+        2,
+    )
+    new_imp = round(
+        max(0.1, min(1.0, float(importance if importance is not None else target.get("importance", 1.0)))),
+        2,
+    )
+    ts_val = target.get("timestamp") or datetime.datetime.now().isoformat()
+
+    try:
+        mv = init_memvid()
+        with _mv_lock:
+            try:
+                mv.remove(int(mid))
+            except Exception:
+                # Fallback: locate frame_id by URI/text if mid wasn't numeric
+                st = mv.stats() if hasattr(mv, "stats") else {}
+                total = int(st.get("active_frame_count") or st.get("frame_count") or 100)
+                for item in (mv.timeline(limit=total) or []):
+                    if str(item.get("frame_id")) == mid or str(item.get("uri")) == mid:
+                        if item.get("frame_id") is not None:
+                            mv.remove(item["frame_id"])
+                        break
+            new_fid = mv.put(
+                title=f"Fact: {new_cat}",
+                text=new_text,
+                tags=["user_fact", new_cat],
+                metadata={
+                    "category": new_cat,
+                    "fact": new_text,
+                    "importance": new_imp,
+                    "confidence": new_conf,
+                    "source": new_src,
+                    "timestamp": ts_val,
+                },
+            )
+            commit()
+        _invalidate_user_facts_cache()
+        _clear_frame_cache()
+        _invalidate_stats_cache()
+        clear_search_cache()
+        return {
+            "id": str(new_fid),
+            "text": new_text,
+            "category": new_cat,
+            "importance": new_imp,
+            "confidence": new_conf,
+            "source": new_src,
+            "timestamp": ts_val,
+            "effective_weight": _compute_memory_decay(ts_val, new_conf, new_imp, new_src),
+        }
+    except Exception as e:
+        logger.error("[Memvid] Error updating user memory %s: %s", mid, e)
+        return None
+
+
+def delete_user_memory(memory_id: str) -> bool:
+    """Delete a single user memory by id from profile JSON or Memvid capsule."""
+    mid = str(memory_id or "").strip()
+    if not mid:
+        return False
+
+    if mid.startswith("profile:"):
+        try:
+            idx = int(mid.split(":", 1)[1])
+        except ValueError:
+            return False
+        profile = load_profile()
+        custom_facts = profile.get("user_profile", {}).get("custom_facts", [])
+        if idx < 0 or idx >= len(custom_facts):
+            return False
+        custom_facts.pop(idx)
+        save_profile(profile)
+        _invalidate_user_facts_cache()
+        clear_search_cache()
+        return True
+
+    try:
+        mv = init_memvid()
+        removed = False
+        with _mv_lock:
+            try:
+                mv.remove(int(mid))
+                removed = True
+            except Exception:
+                st = mv.stats() if hasattr(mv, "stats") else {}
+                total = int(st.get("active_frame_count") or st.get("frame_count") or 100)
+                for item in (mv.timeline(limit=total) or []):
+                    if str(item.get("frame_id")) == mid or str(item.get("uri")) == mid:
+                        if item.get("frame_id") is not None:
+                            mv.remove(item["frame_id"])
+                            removed = True
+                        break
+            if removed:
+                commit()
+        if removed:
+            _invalidate_user_facts_cache()
+            _clear_frame_cache()
+            _invalidate_stats_cache()
+            clear_search_cache()
+        return removed
+    except Exception as e:
+        logger.error("[Memvid] Error deleting user memory %s: %s", mid, e)
+        return False
 
 
 def clear_user_facts() -> None:
@@ -2118,15 +2471,15 @@ def extract_user_profile_updates(user_query: str, remember: str = "", profile_up
     if isinstance(profile_updates, dict):
         if name := str(profile_updates.get("name") or "").strip():
             identity["name"] = name
-            add_user_fact(f"User's name is {name}", category="identity", importance=0.95)
+            add_user_fact(f"User's name is {name}", category="identity", importance=0.95, source="user-stated")
             updated = True
         if role := str(profile_updates.get("role") or "").strip():
             identity["role"] = role
-            add_user_fact(f"User's role is {role}", category="identity", importance=0.90)
+            add_user_fact(f"User's role is {role}", category="identity", importance=0.90, source="user-stated")
             updated = True
         if city := str(profile_updates.get("city") or profile_updates.get("favorite_city") or "").strip():
             preferences["favorite_city"] = city
-            add_user_fact(f"User lives in {city}", category="preference", importance=0.80)
+            add_user_fact(f"User lives in {city}", category="preference", importance=0.80, source="user-stated")
             updated = True
         for k, v in (profile_updates.get("preferences") or {}).items():
             if k and v is not None:
@@ -2134,7 +2487,7 @@ def extract_user_profile_updates(user_query: str, remember: str = "", profile_up
                 updated = True
 
     if remember and len(remember.strip()) >= 3:
-        add_user_fact(remember.strip(), category="custom", importance=0.85)
+        add_user_fact(remember.strip(), category="custom", importance=0.85, source="user-stated")
         updated = True
 
     if updated:

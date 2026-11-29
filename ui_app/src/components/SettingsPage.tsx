@@ -27,6 +27,10 @@ import {
   Layers,
   Brain,
   Volume2,
+  Pencil,
+  Trash2,
+  Plus,
+  X,
 } from "lucide-react";
 import {
   BackendConfig,
@@ -37,7 +41,18 @@ import {
 } from "../types";
 import { KineticHeading, TextAnimationStyle } from "./KineticText";
 import { COLOR_THEMES, GREETING_PRESETS } from "../data/presets";
-import { testBackendConnection, fetchRagStatus, triggerRagReindex, fetchAssistantSettings, RagStatusData } from "../services/assistantApi";
+import {
+  testBackendConnection,
+  fetchRagStatus,
+  triggerRagReindex,
+  fetchAssistantSettings,
+  RagStatusData,
+  UserMemoryItem,
+  fetchUserMemories,
+  addUserMemory,
+  updateUserMemory,
+  deleteUserMemory,
+} from "../services/assistantApi";
 import { VoiceSettingsTab } from "./VoiceSettingsTab";
 import { AMIGO_ORB_PRESETS, WEB_SEARCH_ORB_PRESETS } from "./OrbVisualizer";
 import { DeleteButton } from "./HistoryPanel";
@@ -298,9 +313,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const isBusyRef = useRef(false);
   isBusyRef.current = Boolean(isReindexing || ragStatus?.is_indexing || ragStatus?.indexer?.is_indexing || indexingProgress?.is_indexing);
 
+  const [memories, setMemories] = useState<UserMemoryItem[]>([]);
+  const [memoriesLoading, setMemoriesLoading] = useState(false);
+  const [newMemoryText, setNewMemoryText] = useState("");
+  const [editingMemoryId, setEditingMemoryId] = useState<string | null>(null);
+  const [editingMemoryText, setEditingMemoryText] = useState("");
+  const [editingMemorySource, setEditingMemorySource] = useState<"user-stated" | "inferred" | "correction">("user-stated");
+
+  const loadMemories = async () => {
+    setMemoriesLoading(true);
+    try {
+      const list = await fetchUserMemories();
+      setMemories(list);
+    } finally {
+      setMemoriesLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (!isOpen || activeTab !== "data") return;
     loadRagStatus();
+    loadMemories();
 
     // Poll every 3s if actively indexing, or 6s when monitoring idle status
     const pollInterval = isBusyRef.current ? 3000 : 6000;
@@ -309,6 +342,31 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }, pollInterval);
     return () => clearInterval(interval);
   }, [isOpen, activeTab]);
+
+  const handleAddMemory = async () => {
+    const clean = newMemoryText.trim();
+    if (clean.length < 3) return;
+    const updated = await addUserMemory({ text: clean, category: "custom", source: "user-stated", confidence: 0.95 });
+    setMemories(updated);
+    setNewMemoryText("");
+  };
+
+  const handleSaveMemoryEdit = async (id: string) => {
+    const clean = editingMemoryText.trim();
+    if (clean.length < 3) return;
+    const updated = await updateUserMemory(id, { text: clean, source: editingMemorySource });
+    if (updated) {
+      setMemories((prev) => prev.map((m) => (m.id === id ? updated : m)));
+    }
+    setEditingMemoryId(null);
+  };
+
+  const handleDeleteMemory = async (id: string) => {
+    const ok = await deleteUserMemory(id);
+    if (ok) {
+      setMemories((prev) => prev.filter((m) => m.id !== id));
+    }
+  };
 
   const handleTriggerReindex = async () => {
     setIsReindexing(true);
@@ -1496,6 +1554,180 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <span>{reindexMsg.text}</span>
                   </div>
                 )}
+
+                <div className="h-px bg-white/5" />
+
+                {/* Episodic Memory Manager */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-xs font-semibold flex items-center space-x-1.5">
+                        <Brain className="w-3.5 h-3.5" style={{ color: theme.accent || theme.primary }} />
+                        <span>Episodic Memories</span>
+                      </div>
+                      <div className="text-[11px] opacity-60">
+                        {memories.length} stored facts &amp; corrections (auto-weighted by source &amp; recency)
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={loadMemories}
+                      disabled={memoriesLoading}
+                      className={`p-1.5 rounded-lg border text-[11px] transition-colors ${
+                        isDark ? "border-white/10 hover:bg-white/5 text-slate-300" : "border-black/10 hover:bg-black/5 text-slate-700"
+                      }`}
+                      title="Refresh memories"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${memoriesLoading ? "animate-spin" : ""}`} />
+                    </button>
+                  </div>
+
+                  {/* Add new memory */}
+                  <div className="flex items-center space-x-2">
+                    <input
+                      type="text"
+                      value={newMemoryText}
+                      onChange={(e) => setNewMemoryText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleAddMemory();
+                      }}
+                      placeholder="Add a fact to remember (e.g. I prefer concise Python answers)..."
+                      className={`flex-1 px-3 py-1.5 rounded-lg text-xs border outline-none ${
+                        isDark
+                          ? "bg-white/[0.04] border-white/10 text-white placeholder:text-slate-500"
+                          : "bg-white border-black/10 text-slate-900 placeholder:text-slate-400"
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddMemory}
+                      disabled={newMemoryText.trim().length < 3}
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-white flex items-center space-x-1 disabled:opacity-40 transition-opacity"
+                      style={{ backgroundColor: theme.primary }}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
+
+                  {/* Memory list */}
+                  <div className={`max-h-56 overflow-y-auto space-y-1.5 pr-1 ${memories.length === 0 ? "py-2" : ""}`}>
+                    {memories.length === 0 ? (
+                      <div className="text-[11px] opacity-50 text-center py-2">
+                        {memoriesLoading ? "Loading memories..." : "No episodic memories stored yet."}
+                      </div>
+                    ) : (
+                      memories.map((mem) => {
+                        const isEditing = editingMemoryId === mem.id;
+                        const sourceColors: Record<string, string> = {
+                          correction: "bg-amber-500/15 text-amber-400 border-amber-500/30",
+                          "user-stated": "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
+                          inferred: "bg-sky-500/15 text-sky-400 border-sky-500/30",
+                        };
+                        return (
+                          <div
+                            key={mem.id}
+                            className={`p-2.5 rounded-lg border text-xs ${
+                              isDark ? "bg-white/[0.03] border-white/10" : "bg-white border-black/10"
+                            }`}
+                          >
+                            {isEditing ? (
+                              <div className="space-y-2">
+                                <input
+                                  type="text"
+                                  value={editingMemoryText}
+                                  onChange={(e) => setEditingMemoryText(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") handleSaveMemoryEdit(mem.id);
+                                    if (e.key === "Escape") setEditingMemoryId(null);
+                                  }}
+                                  autoFocus
+                                  className={`w-full px-2.5 py-1 rounded border text-xs outline-none ${
+                                    isDark ? "bg-black/40 border-white/20 text-white" : "bg-slate-50 border-black/20 text-slate-900"
+                                  }`}
+                                />
+                                <div className="flex items-center justify-between">
+                                  <select
+                                    value={editingMemorySource}
+                                    onChange={(e) => setEditingMemorySource(e.target.value as any)}
+                                    className={`px-2 py-1 rounded border text-[11px] outline-none ${
+                                      isDark ? "bg-black/40 border-white/15 text-slate-200" : "bg-slate-50 border-black/15 text-slate-800"
+                                    }`}
+                                  >
+                                    <option value="user-stated">user-stated</option>
+                                    <option value="correction">correction</option>
+                                    <option value="inferred">inferred</option>
+                                  </select>
+                                  <div className="flex items-center space-x-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingMemoryId(null)}
+                                      className="p-1 rounded hover:bg-white/10 opacity-70"
+                                      title="Cancel"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSaveMemoryEdit(mem.id)}
+                                      className="px-2 py-1 rounded text-[11px] font-medium text-white flex items-center space-x-1"
+                                      style={{ backgroundColor: theme.primary }}
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      <span>Save</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="text-[12px] leading-snug break-words">{mem.text}</div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] opacity-70">
+                                    <span className={`px-1.5 py-0.5 rounded border text-[9px] font-medium ${sourceColors[mem.source] || sourceColors["user-stated"]}`}>
+                                      {mem.source}
+                                    </span>
+                                    <span>conf {Math.round((mem.confidence ?? 1) * 100)}%</span>
+                                    <span>·</span>
+                                    <span>weight {Math.round((mem.effective_weight ?? 1) * 100)}%</span>
+                                    {mem.timestamp && (
+                                      <>
+                                        <span>·</span>
+                                        <span>{new Date(mem.timestamp).toLocaleDateString()}</span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center space-x-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingMemoryId(mem.id);
+                                      setEditingMemoryText(mem.text);
+                                      setEditingMemorySource(mem.source || "user-stated");
+                                    }}
+                                    className="p-1 rounded hover:bg-white/10 opacity-70 hover:opacity-100"
+                                    title="Edit memory"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteMemory(mem.id)}
+                                    className="p-1 rounded hover:bg-rose-500/15 text-rose-400 opacity-70 hover:opacity-100"
+                                    title="Delete memory"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
 
                 <div className="h-px bg-white/5" />
 

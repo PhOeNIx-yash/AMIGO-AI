@@ -279,12 +279,61 @@ export default function App() {
 
   const overlayRef = useRef<HTMLIFrameElement | null>(null);
   const [overlayHot, setOverlayHot] = useState(false);
+  const [isMainUiFocused, setIsMainUiFocused] = useState<boolean>(() => {
+    if (typeof document === "undefined") return true;
+    return !document.hidden && document.hasFocus();
+  });
+
+  useEffect(() => {
+    const syncFocus = () => {
+      if (document.hidden) {
+        setIsMainUiFocused(false);
+        setOverlayHot(false);
+        return;
+      }
+      if (document.activeElement === overlayRef.current) {
+        return;
+      }
+      const focused = document.hasFocus();
+      setIsMainUiFocused(focused);
+      if (focused) {
+        setOverlayHot(false);
+      }
+    };
+
+    const onFocus = () => {
+      syncFocus();
+    };
+
+    const onBlur = () => {
+      // Defer one tick so document.activeElement reflects iframe focus if user clicked inside Roamies
+      window.setTimeout(() => {
+        if (document.activeElement === overlayRef.current) return;
+        if (document.hidden || !document.hasFocus()) {
+          setIsMainUiFocused(false);
+        }
+      }, 0);
+    };
+
+    syncFocus();
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", syncFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", syncFocus);
+    };
+  }, []);
 
   useEffect(() => {
     const onMsg = (ev: MessageEvent) => {
-      if (ev.data?.type === "amg_hot") setOverlayHot(Boolean(ev.data.hot));
+      if (ev.data?.type === "amg_hot") {
+        setOverlayHot(!isMainUiFocused && Boolean(ev.data.hot));
+      }
     };
     const onMove = (e: PointerEvent) => {
+      if (isMainUiFocused) return;
       overlayRef.current?.contentWindow?.postMessage(
         { type: "amg_ptr", x: e.clientX, y: e.clientY },
         "*"
@@ -296,7 +345,7 @@ export default function App() {
       window.removeEventListener("message", onMsg);
       window.removeEventListener("pointermove", onMove);
     };
-  }, []);
+  }, [isMainUiFocused]);
 
   // Dynamic iOS / Mobile Virtual Viewport synchronization
   useEffect(() => {
@@ -1780,7 +1829,13 @@ export default function App() {
         ref={overlayRef}
         src="/overlay/"
         title="Roamies Ink Overlay"
-        className={`fixed inset-0 w-full h-full border-0 z-50 bg-transparent ${overlayHot ? "pointer-events-auto" : "pointer-events-none"}`}
+        aria-hidden={isMainUiFocused}
+        tabIndex={isMainUiFocused ? -1 : 0}
+        className={`fixed inset-0 w-full h-full border-0 z-50 bg-transparent transition-opacity duration-150 ${
+          isMainUiFocused
+            ? "opacity-0 invisible pointer-events-none"
+            : `opacity-100 visible ${overlayHot ? "pointer-events-auto" : "pointer-events-none"}`
+        }`}
         style={{ backgroundColor: "transparent", colorScheme: "dark" }}
       />
     </div>

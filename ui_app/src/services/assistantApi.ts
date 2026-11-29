@@ -657,3 +657,68 @@ export async function executeAssistantAction(payload: Record<string, any>): Prom
   });
 }
 
+export interface UserMemoryItem {
+  id: string;
+  text: string;
+  category: string;
+  importance: number;
+  confidence: number;
+  source: "user-stated" | "inferred" | "correction";
+  timestamp: string;
+  effective_weight: number;
+}
+
+export async function fetchUserMemories(signal?: AbortSignal): Promise<UserMemoryItem[]> {
+  try {
+    const res = await apiFetch<{ success: boolean; memories?: UserMemoryItem[] }>("/api/memories", {
+      signal,
+      timeoutMs: 10000,
+    });
+    return Array.isArray(res?.memories) ? res.memories : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function addUserMemory(payload: {
+  text: string;
+  category?: string;
+  source?: "user-stated" | "inferred" | "correction";
+  confidence?: number;
+}): Promise<UserMemoryItem[]> {
+  const res = await apiFetch<{ success: boolean; memories?: UserMemoryItem[] }>("/api/memories", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    timeoutMs: 10000,
+  });
+  return Array.isArray(res?.memories) ? res.memories : [];
+}
+
+export async function updateUserMemory(
+  memoryId: string,
+  payload: Partial<Pick<UserMemoryItem, "text" | "category" | "source" | "confidence" | "importance">>
+): Promise<UserMemoryItem | null> {
+  const res = await apiFetch<{ success: boolean; memory?: UserMemoryItem }>(
+    `/api/memories/${encodeURIComponent(memoryId)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      timeoutMs: 10000,
+    }
+  );
+  return res?.memory ?? null;
+}
+
+export async function deleteUserMemory(memoryId: string): Promise<boolean> {
+  const res = await apiFetch<{ success: boolean }>(
+    `/api/memories/${encodeURIComponent(memoryId)}`,
+    {
+      method: "DELETE",
+      timeoutMs: 10000,
+    }
+  );
+  return Boolean(res?.success);
+}
+
