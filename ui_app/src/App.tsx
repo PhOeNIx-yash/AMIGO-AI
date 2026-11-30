@@ -279,43 +279,10 @@ export default function App() {
 
   const overlayRef = useRef<HTMLIFrameElement | null>(null);
   const [overlayHot, setOverlayHot] = useState(false);
-  const [nativeOverlayActive, setNativeOverlayActive] = useState(false);
   const [isMainUiFocused, setIsMainUiFocused] = useState<boolean>(() => {
     if (typeof document === "undefined") return true;
     return !document.hidden && document.hasFocus();
   });
-
-  useEffect(() => {
-    fetch("/api/ui/focus")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d && typeof d.native_overlay === "boolean") {
-          setNativeOverlayActive(d.native_overlay);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    fetch("/api/ui/focus", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ focused: isMainUiFocused }),
-    }).catch(() => {});
-  }, [isMainUiFocused]);
-
-  useEffect(() => {
-    const onBeforeUnload = () => {
-      try {
-        navigator.sendBeacon?.(
-          "/api/ui/focus",
-          new Blob([JSON.stringify({ focused: false })], { type: "application/json" })
-        );
-      } catch {}
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, []);
 
   useEffect(() => {
     const syncFocus = () => {
@@ -369,7 +336,7 @@ export default function App() {
     let lastX = 0;
     let lastY = 0;
     const onMove = (e: PointerEvent) => {
-      if (isMainUiFocused || nativeOverlayActive) return;
+      if (isMainUiFocused) return;
       lastX = e.clientX;
       lastY = e.clientY;
       if (ptrRaf) return;
@@ -388,7 +355,7 @@ export default function App() {
       window.removeEventListener("message", onMsg);
       window.removeEventListener("pointermove", onMove);
     };
-  }, [isMainUiFocused, nativeOverlayActive]);
+  }, [isMainUiFocused]);
 
   // Dynamic iOS / Mobile Virtual Viewport synchronization
   useEffect(() => {
@@ -1875,21 +1842,19 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
-      {!nativeOverlayActive && (
-        <iframe
-          ref={overlayRef}
-          src="/overlay/"
-          title="Roamies Ink Overlay"
-          aria-hidden={isMainUiFocused}
-          tabIndex={isMainUiFocused ? -1 : 0}
-          className={`fixed inset-0 w-full h-full border-0 z-50 bg-transparent transition-opacity duration-150 ${
-            isMainUiFocused
-              ? "opacity-0 invisible pointer-events-none"
-              : `opacity-100 visible ${overlayHot ? "pointer-events-auto" : "pointer-events-none"}`
-          }`}
-          style={{ backgroundColor: "transparent", colorScheme: "dark" }}
-        />
-      )}
+      <iframe
+        ref={overlayRef}
+        src="/overlay/"
+        title="Roamies Ink Overlay"
+        aria-hidden={isMainUiFocused}
+        tabIndex={isMainUiFocused ? -1 : 0}
+        className={`fixed inset-0 w-full h-full border-0 z-50 bg-transparent transition-opacity duration-150 ${
+          isMainUiFocused
+            ? "opacity-0 invisible pointer-events-none"
+            : `opacity-100 visible ${overlayHot ? "pointer-events-auto" : "pointer-events-none"}`
+        }`}
+        style={{ backgroundColor: "transparent", colorScheme: "dark" }}
+      />
     </div>
   );
 }

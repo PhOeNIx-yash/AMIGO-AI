@@ -4,6 +4,7 @@ import {
   Square,
   CheckCircle2,
   Check,
+  AudioLines,
 } from "lucide-react";
 import { sfx } from "../utils/audio";
 import { audioBus } from "../utils/audioBus";
@@ -20,8 +21,6 @@ export interface VoiceOption {
   avatarGradient: string;
   color?: string;
 }
-
-import FluidOrb from "../../components/ui/fluid-orb";
 
 export const VOICES_CATALOG: VoiceOption[] = [
   // Flagship Expressive Voices (Pocket TTS - Kyutai Labs 24kHz Offline)
@@ -283,12 +282,25 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center space-x-3.5">
-                <div className="relative flex items-center justify-center p-1 flex-shrink-0">
-                  <FluidOrb
-                    size={52}
-                    color={activeVoice.color || theme.primary}
-                    isSpeaking={isSpeakingActive}
-                  />
+                <div
+                  className="w-12 h-12 rounded-2xl border flex items-center justify-center flex-shrink-0 transition-all"
+                  style={{
+                    background: `radial-gradient(circle at 30% 30%, ${(activeVoice.color || theme.primary)}2e, ${(activeVoice.color || theme.primary)}0d)`,
+                    borderColor: `${activeVoice.color || theme.primary}45`,
+                    boxShadow: isSpeakingActive
+                      ? `0 0 22px ${activeVoice.color || theme.primary}40`
+                      : `0 0 12px ${activeVoice.color || theme.primary}18`,
+                  }}
+                >
+                  {isSpeakingActive ? (
+                    <div className="flex items-center justify-center space-x-1">
+                      <span className="w-1 h-3.5 rounded-full animate-pulse" style={{ backgroundColor: activeVoice.color || theme.primary }} />
+                      <span className="w-1 h-5 rounded-full animate-pulse [animation-delay:150ms]" style={{ backgroundColor: activeVoice.color || theme.primary }} />
+                      <span className="w-1 h-3 rounded-full animate-pulse [animation-delay:300ms]" style={{ backgroundColor: activeVoice.color || theme.primary }} />
+                    </div>
+                  ) : (
+                    <AudioLines className="w-5 h-5" style={{ color: activeVoice.color || theme.primary }} />
+                  )}
                 </div>
                 <div>
                   <div className="flex items-center space-x-2">
@@ -412,26 +424,27 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
               <div>
                 <div className="flex items-start justify-between mb-2.5">
                   <div className="flex items-center space-x-2.5">
-                    <div className="relative flex items-center justify-center p-0.5 flex-shrink-0">
-                      <div
-                        className={`w-9 h-9 rounded-full bg-gradient-to-tr ${voice.avatarGradient} flex items-center justify-center relative shadow-sm transition-all duration-300 ${isPlaying ? "scale-105 shadow-md ring-2 ring-white/40" : "group-hover:scale-105"
-                          }`}
-                        style={{
-                          boxShadow: isPlaying
-                            ? `0 0 16px ${voice.color || theme.primary}80`
-                            : `0 0 8px ${voice.color || theme.primary}25`,
-                        }}
-                      >
-                        {isPlaying ? (
-                          <div className="flex items-center justify-center space-x-0.5">
-                            <span className="w-0.5 h-3 bg-white rounded-full animate-pulse" />
-                            <span className="w-0.5 h-4 bg-white rounded-full animate-pulse [animation-delay:150ms]" />
-                            <span className="w-0.5 h-2.5 bg-white rounded-full animate-pulse [animation-delay:300ms]" />
-                          </div>
-                        ) : (
-                          <div className="w-2.5 h-2.5 rounded-full bg-white/80 shadow-sm transition-transform duration-300 group-hover:scale-110" />
-                        )}
-                      </div>
+                    <div
+                      className={`w-9 h-9 rounded-xl border flex items-center justify-center flex-shrink-0 transition-colors ${
+                        isPlaying ? "ring-1 ring-white/30" : ""
+                      }`}
+                      style={{
+                        backgroundColor: `${voice.color || theme.primary}1c`,
+                        borderColor: `${voice.color || theme.primary}40`,
+                      }}
+                    >
+                      {isPlaying ? (
+                        <div className="flex items-center justify-center space-x-0.5">
+                          <span className="w-0.5 h-3 rounded-full animate-pulse" style={{ backgroundColor: voice.color || theme.primary }} />
+                          <span className="w-0.5 h-4 rounded-full animate-pulse [animation-delay:150ms]" style={{ backgroundColor: voice.color || theme.primary }} />
+                          <span className="w-0.5 h-2.5 rounded-full animate-pulse [animation-delay:300ms]" style={{ backgroundColor: voice.color || theme.primary }} />
+                        </div>
+                      ) : (
+                        <AudioLines
+                          className="w-4 h-4 transition-transform duration-200 group-hover:scale-110"
+                          style={{ color: voice.color || theme.primary }}
+                        />
+                      )}
                     </div>
                     <div>
                       <div className="text-xs font-semibold tracking-tight flex items-center space-x-1.5">

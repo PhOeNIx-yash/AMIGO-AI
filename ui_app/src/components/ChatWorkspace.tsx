@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { StreamingResponse } from "@/components/ui/streaming-response";
 import { PromptBox, type PromptEffort } from "@/components/ui/prompt-box";
+import { AiStatus, type AiStatusState } from "@/components/ui/ai-status";
 import {
   HistoryEntry,
   ColorTheme,
@@ -325,7 +326,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   colorTheme = "beams",
   backendConfig,
   userName = "",
-  liveIntent,
+  assistantState,
   liveParams,
 }) => {
   const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
@@ -369,6 +370,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   }, []);
 
   useEffect(() => {
+    if (messages.length === 0) {
+      setShowScrollBottom(false);
+    }
     scrollToBottom(messages.length <= 1 ? "auto" : "smooth");
   }, [messages.length, pendingPrompt, isLoading, scrollToBottom]);
 
@@ -568,11 +572,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
   const greeting = useMemo(() => getTimeGreeting(userName), [userName]);
 
-  const statusLabel = useMemo(() => {
-    if (liveParams?.label) return String(liveParams.label);
-    if (liveIntent) return liveIntent.replace(/_/g, " ");
-    return "Thinking";
-  }, [liveIntent, liveParams]);
+  const aiStatusState: AiStatusState =
+    assistantState === "working" ? "analyzing" : "thinking";
+  const aiStatusLabel = liveParams?.label ? String(liveParams.label) : undefined;
+  const aiStatusDetail = liveParams?.detail ? String(liveParams.detail) : undefined;
 
   return (
     <div
@@ -678,11 +681,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     isDark ? "bg-white/[0.08]" : "bg-slate-100"
                   }`}
                 >
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: themeAccent }} />
+                  <Sparkles className="w-3.5 h-3.5" style={{ color: themeAccent }} />
                 </div>
-                <span className={`text-xs font-medium ${isDark ? "text-slate-400" : "text-slate-500"}`}>
-                  {statusLabel}...
-                </span>
+                <AiStatus
+                  state={aiStatusState}
+                  label={aiStatusLabel}
+                  detail={aiStatusDetail}
+                  timer
+                  shimmer
+                  className={isDark ? "text-slate-300" : "text-slate-600"}
+                />
               </div>
             </div>
           )}
@@ -692,7 +700,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       </div>
 
       {/* Scroll to Bottom Button */}
-      {showScrollBottom && (
+      {showScrollBottom && messages.length > 0 && (
         <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20">
           <button
             type="button"

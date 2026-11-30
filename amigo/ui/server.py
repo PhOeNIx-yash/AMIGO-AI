@@ -1410,75 +1410,9 @@ def api_hotkey_status():
 
 _llm_ready = threading.Event()
 _llm_load_error: Optional[Exception] = None
-_ui_focus_state: dict[str, object] = {"focused": False, "updated_at": 0.0}
-_ui_focus_lock = threading.Lock()
-_native_overlay_proc = None
-
-
-@app.route("/api/ui/focus", methods=["GET", "POST", "OPTIONS"])
-def api_ui_focus():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
-    if request.method == "POST":
-        data = request.get_json(silent=True) or {}
-        if not data and request.data:
-            try:
-                data = json.loads(request.data.decode("utf-8"))
-            except Exception:
-                data = {}
-        focused = bool(data.get("focused", False))
-        with _ui_focus_lock:
-            _ui_focus_state["focused"] = focused
-            _ui_focus_state["updated_at"] = time.time()
-        return jsonify({"status": "ok", "focused": focused})
-
-    with _ui_focus_lock:
-        native_running = _native_overlay_proc is not None and _native_overlay_proc.poll() is None
-        return jsonify({
-            "focused": bool(_ui_focus_state["focused"]),
-            "updated_at": _ui_focus_state["updated_at"],
-            "native_overlay": native_running,
-        })
-
-
-def launch_native_desktop_overlay(port: int = 5000) -> bool:
-    """Spawn the always-on-top transparent PySide6 Roamies overlay only when explicitly enabled."""
-    global _native_overlay_proc
-    if os.environ.get("AMIGO_ENABLE_NATIVE_OVERLAY") != "1":
-        return False
-    if _native_overlay_proc is not None and _native_overlay_proc.poll() is None:
-        return True
-    try:
-        import importlib.util
-        if importlib.util.find_spec("PySide6.QtWebEngineWidgets") is None:
-            return False
-        import subprocess
-        kwargs: dict[str, object] = {"cwd": _PROJECT_ROOT}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        _native_overlay_proc = subprocess.Popen(
-            [sys.executable, "-m", "amigo.ui.desktop_overlay", str(port)],
-            **kwargs,
-        )
-        logger.info("[ AMIGO ] Native Roamies desktop overlay launched (pid=%s)", _native_overlay_proc.pid)
-        return True
-    except Exception as exc:
-        logger.debug("[ AMIGO ] Native desktop overlay skipped: %s", exc)
-        return False
 
 
 def _cleanup_all():
-    global _native_overlay_proc
-    if _native_overlay_proc is not None:
-        try:
-            _native_overlay_proc.terminate()
-            _native_overlay_proc.wait(timeout=2)
-        except Exception:
-            try:
-                _native_overlay_proc.kill()
-            except Exception:
-                pass
-        _native_overlay_proc = None
     try:
         shutdown_proactive_intelligence()
     except Exception:
@@ -1897,8 +1831,6 @@ def launch_server(port: int = 5000, open_browser: bool = True) -> None:
 
     if open_browser:
         threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
-
-    threading.Timer(2.0, lambda: launch_native_desktop_overlay(port)).start()
 
     init_reminders(speak_callback=speak, broadcast_callback=broadcaster.broadcast)
 

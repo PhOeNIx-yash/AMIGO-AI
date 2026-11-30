@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1796032517.5500336,
-  "last_calendar_check": 1796032138.920103,
-  "last_system_check": 1796032896.8475802,
+  "last_weather_check": 1796034334.5523798,
+  "last_calendar_check": 1796034083.8180132,
+  "last_system_check": 1796034976.4250224,
   "last_notification_time": 1795956366.5096862,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
   "last_hour_reset": 1796032517.5500336,
-  "active_window_start": 1796032834.401158,
-  "current_window_title": "amigo-main - Antigravity IDE - SKILL.md",
+  "active_window_start": 1796034976.4250224,
+  "current_window_title": "amigo-main - Antigravity IDE - Diff: App.tsx (App.tsx)",
   "recent_suggestions": [
     {
       "id": "work_stretch",
