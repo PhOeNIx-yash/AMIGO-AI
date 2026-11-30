@@ -365,20 +365,30 @@ export default function App() {
         setOverlayHot(!isMainUiFocused && Boolean(ev.data.hot));
       }
     };
+    let ptrRaf = 0;
+    let lastX = 0;
+    let lastY = 0;
     const onMove = (e: PointerEvent) => {
-      if (isMainUiFocused) return;
-      overlayRef.current?.contentWindow?.postMessage(
-        { type: "amg_ptr", x: e.clientX, y: e.clientY },
-        "*"
-      );
+      if (isMainUiFocused || nativeOverlayActive) return;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      if (ptrRaf) return;
+      ptrRaf = requestAnimationFrame(() => {
+        ptrRaf = 0;
+        overlayRef.current?.contentWindow?.postMessage(
+          { type: "amg_ptr", x: lastX, y: lastY },
+          "*"
+        );
+      });
     };
     window.addEventListener("message", onMsg);
     window.addEventListener("pointermove", onMove, { passive: true });
     return () => {
+      if (ptrRaf) cancelAnimationFrame(ptrRaf);
       window.removeEventListener("message", onMsg);
       window.removeEventListener("pointermove", onMove);
     };
-  }, [isMainUiFocused]);
+  }, [isMainUiFocused, nativeOverlayActive]);
 
   // Dynamic iOS / Mobile Virtual Viewport synchronization
   useEffect(() => {
@@ -812,7 +822,6 @@ export default function App() {
                   },
                 };
                 setHistory((prev) => [optimisticEntry, ...prev.filter((p) => p.prompt !== cleanUser || Math.abs(p.timestamp - optimisticEntry.timestamp) > 5000)]);
-                fetchBackendHistory();
               }
             } else if (data.type === "intent_detected") {
               const detected = data.intent || data.tool;
@@ -860,7 +869,6 @@ export default function App() {
                   },
                 };
                 setHistory((prev) => [entry, ...prev]);
-                fetchBackendHistory();
               }
             } else if (data.type === "history_cleared") {
               setHistory([]);
@@ -1276,11 +1284,11 @@ export default function App() {
 
     switch (pluginMode) {
       case "docked_right":
-        return "fixed top-0 right-0 h-screen w-full sm:w-[460px] shadow-2xl z-50 border-l border-black/10 dark:border-white/10 bg-white/70 dark:bg-black/40 backdrop-blur-2xl";
+        return "fixed top-0 right-0 h-screen w-full sm:w-[460px] shadow-2xl z-50 border-l border-black/10 dark:border-white/10 bg-white/80 dark:bg-black/60 backdrop-blur-lg";
       case "docked_bottom":
-        return "fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-4xl h-[560px] rounded-t-3xl shadow-2xl z-50 border-t border-x border-black/10 dark:border-white/10 bg-white/70 dark:bg-black/40 backdrop-blur-2xl";
+        return "fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-4xl h-[560px] rounded-t-3xl shadow-2xl z-50 border-t border-x border-black/10 dark:border-white/10 bg-white/80 dark:bg-black/60 backdrop-blur-lg";
       case "floating":
-        return "fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[94vw] max-w-4xl h-[86vh] max-h-[820px] rounded-3xl shadow-2xl z-50 border border-black/10 dark:border-white/15 bg-white/75 dark:bg-black/45 backdrop-blur-2xl overflow-hidden";
+        return "fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[94vw] max-w-4xl h-[86vh] max-h-[820px] rounded-3xl shadow-2xl z-50 border border-black/10 dark:border-white/15 bg-white/85 dark:bg-black/65 backdrop-blur-lg overflow-hidden";
       case "fullscreen":
       default:
         return "fixed inset-0 w-full h-[var(--visual-viewport-height,100dvh)] z-50";
@@ -1290,7 +1298,7 @@ export default function App() {
   return (
     <div className={cn(
       "relative w-full h-[var(--visual-viewport-height,100dvh)] min-h-0 flex items-center justify-center overflow-hidden transition-colors duration-500",
-      isDark ? "bg-neutral-950 text-white" : "bg-neutral-100 text-slate-900"
+      isDark ? "bg-[#050507] text-white" : "bg-white text-slate-900"
     )}>
       {/* Floating Trigger Button when Plugin is Minimized */}
       {!isOpen && (
@@ -1437,7 +1445,16 @@ export default function App() {
                     animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
                     exit={{ opacity: 0, scale: 0.98, filter: "blur(4px)" }}
                     transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-                    className="relative flex-1 w-full min-h-0 flex flex-col justify-between items-center overflow-hidden"
+                    className={`relative flex-1 w-full min-h-0 flex flex-col justify-between items-center overflow-hidden ${
+                      isDark ? "bg-[#050507]" : "bg-white"
+                    }`}
+                    style={
+                      isDark
+                        ? {
+                            backgroundImage: `radial-gradient(ellipse 70% 45% at 50% 0%, ${activeThemeObj.accent || activeThemeObj.primary || "#38bdf8"}16 0%, transparent 70%)`,
+                          }
+                        : undefined
+                    }
                   >
                     {/* State-driven Thinking Orb & Central Display layer */}
                     {(() => {
@@ -1463,7 +1480,7 @@ export default function App() {
                                   colorTheme={colorTheme}
                                   isDark={isDark}
                                   compact={isCompact}
-                                  isPaused={showBackendModal}
+                                  isPaused={showBackendModal || showSettings || showHistory || !isMainUiFocused}
                                   thinkingOrbStyle={thinkingOrbStyle}
                                   webSearchOrbStyle={webSearchOrbStyle}
                                   activeIntent={liveIntent || assistantData?.intent}
@@ -1833,7 +1850,7 @@ export default function App() {
                     animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
                     exit={{ opacity: 0, y: -16, filter: "blur(4px)" }}
                     transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-                    className={`relative flex-1 w-full min-h-0 flex flex-col overflow-hidden text-slate-100 ${isDark ? "bg-[#212121]" : "bg-white"
+                    className={`relative flex-1 w-full min-h-0 flex flex-col overflow-hidden text-slate-100 ${isDark ? "bg-[#050507]" : "bg-white"
                       }`}
                   >
                     <ChatWorkspace

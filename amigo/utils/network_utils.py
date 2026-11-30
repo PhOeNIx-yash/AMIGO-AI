@@ -12,7 +12,7 @@ _is_online_cache: bool = True
 _last_online_check: float = 0.0
 
 
-def is_internet_connected(timeout: float = 0.8, cache_ttl: float = 2.0) -> bool:
+def is_internet_connected(timeout: float = 0.4, cache_ttl: float = 15.0) -> bool:
     """Fast, non-blocking check to determine if PC has active internet connectivity.
     Cached for cache_ttl seconds to avoid repeated socket handshakes.
     """
@@ -23,7 +23,7 @@ def is_internet_connected(timeout: float = 0.8, cache_ttl: float = 2.0) -> bool:
 
     _is_online_cache = False
     probe_errors = []
-    for host, port in (("1.1.1.1", 443), ("8.8.8.8", 443), ("8.8.8.8", 53), ("1.1.1.1", 53)):
+    for host, port in (("1.1.1.1", 443), ("8.8.8.8", 53)):
         try:
             with socket.create_connection((host, port), timeout=timeout):
                 _is_online_cache = True

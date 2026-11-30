@@ -450,7 +450,7 @@ export const IntentBridgeHUD: React.FC<IntentBridgeHUDProps> = ({
 
       {/* Main Glass HUD Capsule */}
       <div
-        className={`relative flex items-center gap-2.5 sm:gap-3 px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-full border backdrop-blur-2xl shadow-2xl transition-colors duration-300 ${
+        className={`relative flex items-center gap-2.5 sm:gap-3 px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-full border backdrop-blur-lg shadow-2xl transition-colors duration-300 ${
           isDark
             ? "bg-slate-950/85 border-white/12 text-slate-100 shadow-black/60"
             : "bg-white/85 border-slate-200/90 text-slate-800 shadow-slate-300/40"

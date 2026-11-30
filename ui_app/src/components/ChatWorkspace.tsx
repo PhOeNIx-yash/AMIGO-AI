@@ -1,8 +1,6 @@
-import React, { useState, useEffect, useRef, useMemo } from "react";
-import { motion, AnimatePresence } from "motion/react";
+import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import {
   Sparkles,
-  Send,
   Mic,
   Square,
   Loader2,
@@ -15,15 +13,11 @@ import {
   X,
   FileText,
   Image as ImageIcon,
-  Bot,
-  User,
   ArrowDown,
   Trash2,
 } from "lucide-react";
 import { StreamingResponse } from "@/components/ui/streaming-response";
 import { PromptBox, type PromptEffort } from "@/components/ui/prompt-box";
-import { ErrorState } from "@/components/ui/error-state";
-import { AiStatus, AiStatusState } from "@/components/ui/ai-status";
 import {
   HistoryEntry,
   ColorTheme,
@@ -32,7 +26,7 @@ import {
 } from "../types";
 import { COLOR_THEMES, ColorThemeDefinition } from "../data/presets";
 import { speakText, sfx } from "../utils/audio";
-import { uploadFileToBackend } from "../services/assistantApi";
+import { uploadFileToBackend, transcribeAudio } from "../services/assistantApi";
 import {
   DataVisualizationCard,
   ParsedTableData,
@@ -52,8 +46,97 @@ interface ChatTurnItemProps {
   theme: ColorTheme | ColorThemeDefinition;
   onToggleSpeak: (id: string, text: string) => void;
   onRetry: (prompt: string, entryId: string) => void;
-  extractTables: (markdown: string) => { segments: ChatContentSegment[] };
-  normalizeMarkdown: (raw: string) => string;
+}
+
+export function normalizeMarkdown(raw: string): string {
+  if (!raw) return "";
+  let s = raw.replace(/\r\n/g, "\n");
+  s = s.replace(/([^\n])\n(\s*(?:[-*+]|\d+\.)\s+)/g, "$1\n\n$2");
+  s = s.replace(/([^\n])\n(#{1,6}\s)/g, "$1\n\n$2");
+  return s.trim();
+}
+
+export function extractTables(markdown: string): {
+  segments: ChatContentSegment[];
+  hasTable: boolean;
+} {
+  const normalized = normalizeMarkdown(markdown);
+  const lines = normalized.split("\n");
+  const segments: ChatContentSegment[] = [];
+
+  let currentTextLines: string[] = [];
+  let tableLines: string[] = [];
+  let inTable = false;
+
+  const flushText = () => {
+    const txt = currentTextLines.join("\n").trim();
+    if (txt) segments.push({ type: "text", text: txt });
+    currentTextLines = [];
+  };
+
+  const parsePipeRow = (row: string): string[] => {
+    const trimmed = row.trim().replace(/^\|/, "").replace(/\|$/, "");
+    return trimmed.split("|").map((c) => c.trim());
+  };
+
+  const flushTable = () => {
+    if (tableLines.length >= 2) {
+      const sepIdx = tableLines.findIndex((ln) =>
+        /^\s*\|?[\s\-:|]{3,}\|[\s\-:|]*$/.test(ln)
+      );
+      if (sepIdx >= 1 && sepIdx < tableLines.length - 1) {
+        const headers = parsePipeRow(tableLines[sepIdx - 1]);
+        const rows = tableLines
+          .slice(sepIdx + 1)
+          .filter((ln) => ln.includes("|"))
+          .map(parsePipeRow);
+        if (headers.length >= 2 && rows.length > 0) {
+          const pre = tableLines.slice(0, sepIdx - 1).join("\n").trim();
+          if (pre) currentTextLines.push(pre);
+          flushText();
+          const rawMarkdown = tableLines.join("\n");
+          segments.push({ type: "table", table: { headers, rows, rawMarkdown } });
+          tableLines = [];
+          inTable = false;
+          return;
+        }
+      }
+    }
+    if (tableLines.length > 0) {
+      currentTextLines.push(...tableLines);
+      tableLines = [];
+    }
+    inTable = false;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const isPipeLine =
+      line.trim().startsWith("|") ||
+      (line.includes("|") && line.trim().endsWith("|")) ||
+      line.split("|").length >= 3;
+    const isDividerLine = /^\s*\|?[\s\-:|]{3,}\|[\s\-:|]*$/.test(line);
+
+    if (isPipeLine || isDividerLine) {
+      if (!inTable) {
+        flushText();
+        inTable = true;
+      }
+      tableLines.push(line);
+    } else {
+      if (inTable) flushTable();
+      currentTextLines.push(line);
+    }
+  }
+
+  if (inTable) flushTable();
+  flushText();
+
+  const hasTable = segments.some((s) => s.type === "table");
+  return {
+    segments: segments.length ? segments : [{ type: "text", text: normalized }],
+    hasTable,
+  };
 }
 
 export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(({
@@ -66,149 +149,75 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(({
   theme,
   onToggleSpeak,
   onRetry,
-  extractTables,
-  normalizeMarkdown,
 }) => {
-  const isError =
-    entry.status === "error" ||
-    entry.response.intent === "error" ||
-    entry.response.executionSummary?.status === "error" ||
-    entry.response.executionSummary?.status === "failed" ||
-    Boolean(entry.response.metadata?.error);
+  const [copiedTurn, setCopiedTurn] = useState(false);
 
-  const errorTitle =
-    entry.response.executionSummary?.headline ||
-    (entry.response.intent === "error" ? "Execution Error" : "Command Error");
-
-  const errorDetail =
-    entry.response.metadata?.error ||
-    entry.response.executionSummary?.details ||
-    entry.response.speechReply ||
-    "An error occurred while processing this command.";
-
-  const replyText =
-    entry.response.speechReply ||
-    entry.response.executionSummary?.details ||
-    entry.response.displayTitle ||
+  const rawReply =
+    entry.response?.speechReply ||
+    entry.response?.executionSummary?.details ||
     "";
+  const isError =
+    entry.status === "error" || entry.response?.executionSummary?.status === "error";
+  const isSpeaking = speakingId === entry.id;
+  const isRetrying = retryingId === entry.id;
 
-  const { segments, hasTable } = useMemo(() => {
-    if (!replyText) return { segments: [], hasTable: false };
-    const res = extractTables(replyText);
-    return {
-      segments: res.segments,
-      hasTable: res.segments.some((s) => s.type === "table"),
-    };
-  }, [replyText, extractTables]);
+  const { segments, hasTable } = useMemo(() => extractTables(rawReply), [rawReply]);
+  const normalizedText = useMemo(() => normalizeMarkdown(rawReply), [rawReply]);
 
-  const normalizedText = useMemo(() => {
-    return normalizeMarkdown(replyText);
-  }, [replyText, normalizeMarkdown]);
+  const themeAccent =
+    typeof theme === "string" ? "#38bdf8" : theme.accent || theme.primary || "#38bdf8";
+  const themeNameForCard: ColorTheme =
+    typeof theme === "string" ? (theme as ColorTheme) : "violet";
 
-  const themeGradient = typeof theme === "object" && theme !== null && "gradient" in theme ? theme.gradient : undefined;
-  const themeAccent = typeof theme === "object" && theme !== null && "accent" in theme ? theme.accent : "#00F0FF";
-  const themeNameForCard = typeof theme === "string" ? theme : undefined;
+  const handleCopyTurn = () => {
+    if (!rawReply) return;
+    navigator.clipboard?.writeText(rawReply).catch(() => {});
+    setCopiedTurn(true);
+    sfx.playClick?.();
+    setTimeout(() => setCopiedTurn(false), 1800);
+  };
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 12 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -8 }}
-      transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-      className="space-y-4"
-    >
-      {/* User Message Bubble - Right-aligned */}
-      <div className="flex justify-end">
-        <div
-          className={`px-5 py-3 rounded-3xl max-w-[85%] sm:max-w-[75%] text-[15px] leading-relaxed shadow-sm ${
-            isDark
-              ? "bg-[#2f2f2f] text-slate-100"
-              : "bg-[#f4f4f4] text-slate-900 border border-slate-200/60"
-          }`}
-        >
-          <p className="whitespace-pre-wrap">{entry.prompt}</p>
-          <div className="mt-1 flex items-center justify-end text-[10px] opacity-40 font-mono">
-            {new Date(entry.timestamp).toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-            })}
-          </div>
-        </div>
-      </div>
-
-      {/* Assistant Message or Error State */}
-      {isError ? (
-        <div className="flex items-start space-x-3.5 py-1">
-          <div className="w-7 h-7 rounded-full flex items-center justify-center text-white shrink-0 mt-1 shadow-sm bg-red-500/80">
-            <Bot className="w-3.5 h-3.5" />
-          </div>
-
-          <div className="flex-1 min-w-0 space-y-2">
-            <ErrorState
-              title={errorTitle}
-              detail={errorDetail}
-              retrying={Boolean(isLoading && retryingId === entry.id)}
-              onRetry={() => onRetry(entry.prompt, entry.id)}
-              className="max-w-lg border border-red-500/20 shadow-md backdrop-blur-sm"
-            />
-            <div className="flex items-center space-x-1.5 pt-1 text-xs opacity-60">
-              <span className="text-[10px] font-mono opacity-50 mr-2">
-                {entry.response.intent || "error"} •{" "}
-                {new Date(entry.timestamp).toLocaleTimeString([], {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })}
-              </span>
-            </div>
-          </div>
-        </div>
-      ) : replyText ? (
-        <div className="flex items-start space-x-3.5 py-1">
+    <div className="group space-y-4">
+      {/* User Turn */}
+      {entry.prompt && (
+        <div className="flex justify-end">
           <div
-            className="w-7 h-7 rounded-full flex items-center justify-center text-white shrink-0 mt-1 shadow-sm"
-            style={themeGradient ? { background: themeGradient } : undefined}
+            className={`max-w-[82%] sm:max-w-[75%] rounded-2xl px-4 py-2.5 text-[14.5px] leading-relaxed break-words border ${
+              isDark
+                ? "bg-white/[0.07] border-white/[0.08] text-slate-100"
+                : "bg-slate-100 border-slate-200/70 text-slate-900"
+            }`}
           >
-            <Bot className="w-3.5 h-3.5" />
+            {entry.prompt}
+          </div>
+        </div>
+      )}
+
+      {/* Assistant Turn */}
+      {rawReply ? (
+        <div className="flex items-start gap-3">
+          <div
+            className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
+              isDark ? "bg-white/[0.08] text-slate-200" : "bg-slate-100 text-slate-700"
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" style={{ color: themeAccent }} />
           </div>
 
-          <div className="flex-1 min-w-0 space-y-2">
-            {/* Message Header Bar */}
-            <div className="flex items-center justify-between pb-1 text-xs opacity-60">
-              <div className="flex items-center space-x-2">
-                <AiStatus
-                  state="done"
-                  label={entry.response.intent ? entry.response.intent.replace(/_/g, " ") : "Done"}
-                  timer={false}
-                  className="scale-90 origin-left text-xs opacity-75"
-                />
-                <span className="text-[10px] font-mono opacity-50">
-                  •{" "}
-                  {new Date(entry.timestamp).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}
-                </span>
+          <div className="min-w-0 flex-1 space-y-2">
+            {isError ? (
+              <div
+                className={`rounded-xl px-4 py-3 text-sm border ${
+                  isDark
+                    ? "bg-rose-500/10 border-rose-500/20 text-rose-200"
+                    : "bg-rose-50 border-rose-200 text-rose-800"
+                }`}
+              >
+                {rawReply}
               </div>
-
-              <div className="flex items-center space-x-1.5">
-                <button
-                  type="button"
-                  onClick={() => onToggleSpeak(entry.id, replyText)}
-                  className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition-colors"
-                  title={speakingId === entry.id ? "Stop voice" : "Read aloud"}
-                >
-                  {speakingId === entry.id ? (
-                    <VolumeX className="w-3.5 h-3.5 text-rose-400 animate-pulse" />
-                  ) : (
-                    <Volume2 className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            {/* Streaming Markdown Response & Data Visualizations */}
-            {hasTable ? (
-              <div className="space-y-4">
+            ) : hasTable ? (
+              <div className="space-y-3">
                 {segments.map((seg, sIdx) =>
                   seg.type === "table" ? (
                     <DataVisualizationCard
@@ -244,10 +253,36 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(({
                 onCopy={() => sfx.playClick?.()}
               />
             )}
+
+            {/* Read-aloud toggle (Copy & Regenerate are already in StreamingResponse) */}
+            <div className="flex items-center gap-1 opacity-60 group-hover:opacity-100 transition-opacity">
+              <button
+                type="button"
+                onClick={() => onToggleSpeak(entry.id, rawReply)}
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] transition-colors ${
+                  isDark
+                    ? "text-slate-400 hover:text-slate-100 hover:bg-white/[0.06]"
+                    : "text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+                }`}
+                title={isSpeaking ? "Stop speaking" : "Read aloud"}
+              >
+                {isSpeaking ? (
+                  <>
+                    <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Stop</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-3.5 h-3.5" />
+                    <span>Listen</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       ) : null}
-    </motion.div>
+    </div>
   );
 });
 
@@ -269,163 +304,16 @@ interface ChatWorkspaceProps {
   activePrompt?: string;
 }
 
-// Time-of-day greeting generator with user name
 export function getTimeGreeting(userName?: string): { headline: string; subtitle: string } {
   const hour = new Date().getHours();
   let salutation = "Good morning";
-  if (hour >= 12 && hour < 17) {
-    salutation = "Good afternoon";
-  } else if (hour >= 17) {
-    salutation = "Good evening";
-  } else {
-    salutation = "Good morning";
-  }
-
-  const cleanName = userName?.trim();
-  const headline = cleanName ? `${salutation}, ${cleanName}` : salutation;
+  if (hour >= 12 && hour < 17) salutation = "Good afternoon";
+  else if (hour >= 17) salutation = "Good evening";
+  const namePart = userName?.trim() ? `, ${userName.trim()}` : "";
   return {
-    headline,
-    subtitle: "How can I help you today?",
+    headline: `${salutation}${namePart}`,
+    subtitle: "What would you like to work on?",
   };
-}
-
-// Helper to normalize collapsed LLM markdown (e.g. '| |' row breaks, collapsed bullets, merged headers)
-export function normalizeMarkdownText(raw: string): string {
-  if (!raw) return "";
-  let text = raw.replace(/\r\n/g, "\n");
-
-  // Only treat '|' blocks as a Markdown table when there is an actual multi-line table structure
-  // (i.e. a header row followed by a separator row like '| --- | --- |').
-  const hasTableStructure = /(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)/.test(text);
-
-  if (hasTableStructure) {
-    // 1. Expand collapsed table rows: '| |' or '||' -> '|\n|'
-    text = text.replace(/\|\s*\|+/g, "|\n|");
-
-    // 2. Separate leading intro title from table header on the same line:
-    // e.g. "GPU Comparison: RTX 4090 | Feature | RTX 4080 |" -> "GPU Comparison: RTX 4090\n\n| Feature | RTX 4080 |"
-    text = text.replace(/^([^|\n]+?)\s*(\|\s*[^|\n]+\|)/gm, "$1\n\n$2");
-
-    // 3. Separate markdown header attached immediately after a table row:
-    // e.g. "| 270 W | ## Key Takeaways" -> "| 270 W |\n\n## Key Takeaways"
-    text = text.replace(/(\|\s*)(#{1,6}\s+)/g, "$1\n\n$2");
-
-    // 4. Separate trailing non-pipe commentary at end of table row:
-    // e.g. "| 270 W | Summary: The..." -> "| 270 W |\n\nSummary: The..."
-    text = text.replace(/(\|)\s*([A-Za-z*#][^|\n]*)$/gm, "$1\n\n$2");
-  }
-
-  // 5. Expand collapsed inline bullet points:
-  text = text.replace(/^[•*–—]\s*/gm, "- ");
-  text = text.replace(/([.!?;:\)\]])\s+[-*•–—]\s+([A-Za-z0-9*])/g, "$1\n- $2");
-  text = text.replace(/([0-9A-Za-z_\]\)\$])\s+[-*•–—]\s+([A-Z][a-z])/g, "$1\n- $2");
-
-  // 6. Expand collapsed numbered list items:
-  // e.g. "done 1. First step" -> "done\n1. First step"
-  text = text.replace(/([^\n])\s+(\d+\.)\s+([A-Za-z0-9*])/g, "$1\n$2 $3");
-
-  return text;
-}
-
-// Helper to extract markdown tables and separate text
-function extractTablesFromMarkdown(content: string): {
-  segments: Array<
-    | { type: "text"; text: string }
-    | { type: "table"; table: ParsedTableData }
-  >;
-} {
-  const normalized = normalizeMarkdownText(content || "");
-  const hasTableStructure = /(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)/.test(normalized);
-  if (!normalized || !hasTableStructure) {
-    return { segments: [{ type: "text", text: normalized || "" }] };
-  }
-
-  const lines = normalized.split("\n");
-  const segments: Array<
-    | { type: "text"; text: string }
-    | { type: "table"; table: ParsedTableData }
-  > = [];
-
-  let currentTextLines: string[] = [];
-  let tableLines: string[] = [];
-  let inTable = false;
-
-  const flushText = () => {
-    if (currentTextLines.length > 0) {
-      const text = currentTextLines.join("\n").trim();
-      if (text) {
-        segments.push({ type: "text", text });
-      }
-      currentTextLines = [];
-    }
-  };
-
-  const flushTable = () => {
-    if (tableLines.length >= 2) {
-      const rawMarkdown = tableLines.join("\n");
-      const cleanLines = tableLines
-        .filter((l) => !/^\s*\|?[\s\-:|]{3,}\|[\s\-:|]*$/.test(l))
-        .map((l) =>
-          l
-            .split("|")
-            .map((c) => c.trim())
-            .filter((c, i, arr) => (i === 0 || i === arr.length - 1 ? c !== "" : true))
-        )
-        .filter((row) => row.length > 0);
-
-      if (cleanLines.length >= 2) {
-        const headers = cleanLines[0];
-        const rows = cleanLines.slice(1);
-        segments.push({
-          type: "table",
-          table: {
-            headers,
-            rows,
-            rawMarkdown,
-          },
-        });
-        tableLines = [];
-        inTable = false;
-        return;
-      }
-    }
-
-    // Fallback: wasn't a valid table, return as text
-    if (tableLines.length > 0) {
-      currentTextLines.push(...tableLines);
-      tableLines = [];
-    }
-    inTable = false;
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const isPipeLine =
-      line.trim().startsWith("|") ||
-      (line.includes("|") && line.trim().endsWith("|")) ||
-      line.split("|").length >= 3;
-    const isDividerLine = /^\s*\|?[\s\-:|]{3,}\|[\s\-:|]*$/.test(line);
-
-    if (isPipeLine || isDividerLine) {
-      if (!inTable) {
-        flushText();
-        inTable = true;
-      }
-      tableLines.push(line);
-    } else {
-      if (inTable) {
-        flushTable();
-      }
-      currentTextLines.push(line);
-    }
-  }
-
-  if (inTable) {
-    flushTable();
-  }
-  flushText();
-
-  return { segments: segments.length ? segments : [{ type: "text", text: normalized }] };
 }
 
 export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
@@ -435,309 +323,162 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   isLoading,
   isDark,
   colorTheme = "beams",
-  onSwitchToAssistant,
+  backendConfig,
   userName = "",
-  assistantState,
   liveIntent,
   liveParams,
-  activePrompt,
 }) => {
   const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+  const themeAccent = theme.accent || theme.primary || "#38bdf8";
+
   const [inputText, setInputText] = useState("");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [attachment, setAttachment] = useState<AttachmentItem | null>(null);
   const [isUploading, setIsUploading] = useState(false);
-  const [isListening, setIsListening] = useState(false);
-  const [liveTranscript, setLiveTranscript] = useState("");
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<string>("");
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  // Faster-Whisper multilingual mic recording state
+  const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<BlobPart[]>([]);
+  const discardRecordingRef = useRef(false);
+
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const speechRecognitionRef = useRef<any>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const prevHistoryLenRef = useRef(history.length);
 
-  // Dynamically compute AI status: state, dynamic action label, and specific detail
-  const statusInfo = useMemo(() => {
-    if (!isLoading) {
-      return {
-        state: "done" as AiStatusState,
-        label: "Done",
-        detail: undefined,
-      };
-    }
+  // History comes newest-first from App.tsx; reverse for chronological chat thread
+  const messages = useMemo(() => [...history].reverse(), [history]);
 
-    const intent = (liveIntent || "").trim().toLowerCase();
-    const serverLabel = liveParams?.label;
-    const serverDetail = liveParams?.detail;
-
-    // 1. If server explicitly supplied label/detail via SSE intent_detected:
-    if (serverLabel) {
-      let mappedState: AiStatusState = "thinking";
-      const sl = String(serverLabel).toLowerCase();
-      if (
-        intent.includes("open") ||
-        sl.includes("browsing") ||
-        intent.includes("website")
-      ) {
-        mappedState = "browsing";
-      } else if (
-        intent.includes("search") ||
-        sl.includes("search") ||
-        intent.includes("weather") ||
-        intent.includes("youtube")
-      ) {
-        mappedState = "researching";
-      } else if (
-        intent.includes("doc") ||
-        intent.includes("file") ||
-        intent.includes("screen") ||
-        intent.includes("stock") ||
-        sl.includes("analyz") ||
-        sl.includes("quote")
-      ) {
-        mappedState = "analyzing";
-      } else if (
-        intent.includes("content") ||
-        intent.includes("email") ||
-        sl.includes("draft") ||
-        sl.includes("writ")
-      ) {
-        mappedState = "writing";
-      }
-
-      return {
-        state: mappedState,
-        label: String(serverLabel),
-        detail:
-          serverDetail ||
-          (activePrompt
-            ? activePrompt.length > 38
-              ? activePrompt.slice(0, 38) + "..."
-              : activePrompt
-            : undefined),
-      };
-    }
-
-    // 2. Direct tool intent mapping:
-    if (intent === "web_search") {
-      return {
-        state: "researching" as AiStatusState,
-        label: "Searching Web",
-        detail:
-          (liveParams?.query as string) ||
-          (activePrompt
-            ? activePrompt.length > 38
-              ? activePrompt.slice(0, 38) + "..."
-              : activePrompt
-            : undefined),
-      };
-    }
-    if (intent === "open_website") {
-      return {
-        state: "browsing" as AiStatusState,
-        label: "Browsing",
-        detail:
-          (liveParams?.title as string) ||
-          (liveParams?.url as string) ||
-          "Opening link",
-      };
-    }
-    if (
-      intent === "document_qa" ||
-      intent === "ask_document" ||
-      intent === "summarize_document"
-    ) {
-      return {
-        state: "analyzing" as AiStatusState,
-        label: "Analyzing Documents",
-        detail:
-          (liveParams?.filepath as string) ||
-          (liveParams?.query as string) ||
-          "Searching indexed notes",
-      };
-    }
-    if (
-      intent === "generate_content" ||
-      intent === "regenerate_content" ||
-      intent === "draft_email"
-    ) {
-      return {
-        state: "writing" as AiStatusState,
-        label: "Drafting",
-        detail:
-          (liveParams?.topic as string) ||
-          (liveParams?.type as string) ||
-          "Formulating draft",
-      };
-    }
-    if (intent === "stock_quote") {
-      return {
-        state: "analyzing" as AiStatusState,
-        label: "Market Quote",
-        detail: liveParams?.symbol
-          ? `Quote: ${String(liveParams.symbol).toUpperCase()}`
-          : "Fetching live price",
-      };
-    }
-    if (intent === "get_weather") {
-      return {
-        state: "researching" as AiStatusState,
-        label: "Checking Weather",
-        detail: (liveParams?.city as string) || "Local forecast",
-      };
-    }
-    if (intent === "play_youtube") {
-      return {
-        state: "researching" as AiStatusState,
-        label: "Streaming Media",
-        detail: (liveParams?.query as string) || "YouTube",
-      };
-    }
-    if (intent === "read_screen" || intent === "screen_vision") {
-      return {
-        state: "analyzing" as AiStatusState,
-        label: "Vision Analysis",
-        detail: "Inspecting active screen",
-      };
-    }
-    if (intent === "find_file" || intent === "open_file") {
-      return {
-        state: "analyzing" as AiStatusState,
-        label: "Finding File",
-        detail: (liveParams?.query as string) || "Scanning file system",
-      };
-    }
-
-    // 3. Fallback heuristic from prompt text:
-    const promptText = `${activePrompt || ""} ${inputText || ""}`.toLowerCase();
-    if (
-      promptText.includes("search") ||
-      promptText.includes("google") ||
-      promptText.includes("flight") ||
-      promptText.includes("amazon") ||
-      promptText.includes("buy") ||
-      promptText.includes("weather")
-    ) {
-      return {
-        state: "researching" as AiStatusState,
-        label: "Researching",
-        detail: activePrompt
-          ? activePrompt.length > 38
-            ? activePrompt.slice(0, 38) + "..."
-            : activePrompt
-          : undefined,
-      };
-    }
-    if (
-      promptText.includes("analyze") ||
-      promptText.includes("pdf") ||
-      promptText.includes("file") ||
-      promptText.includes("doc") ||
-      promptText.includes("calculate") ||
-      promptText.includes("table")
-    ) {
-      return {
-        state: "analyzing" as AiStatusState,
-        label: "Analyzing",
-        detail: activePrompt
-          ? activePrompt.length > 38
-            ? activePrompt.slice(0, 38) + "..."
-            : activePrompt
-          : undefined,
-      };
-    }
-    if (
-      promptText.includes("write") ||
-      promptText.includes("draft") ||
-      promptText.includes("code") ||
-      promptText.includes("compose") ||
-      promptText.includes("email")
-    ) {
-      return {
-        state: "writing" as AiStatusState,
-        label: "Writing",
-        detail: activePrompt
-          ? activePrompt.length > 38
-            ? activePrompt.slice(0, 38) + "..."
-            : activePrompt
-          : undefined,
-      };
-    }
-
-    return {
-      state: "thinking" as AiStatusState,
-      label: "Thinking",
-      detail: (pendingPrompt || activePrompt)
-        ? (pendingPrompt || activePrompt).length > 38
-          ? (pendingPrompt || activePrompt).slice(0, 38) + "..."
-          : (pendingPrompt || activePrompt)
-        : undefined,
-    };
-  }, [isLoading, liveIntent, liveParams, activePrompt, pendingPrompt, inputText]);
-
+  // Clear pendingPrompt once backend finishes or a new turn arrives
   useEffect(() => {
-    if (!isLoading) {
+    if (!isLoading || history.length > prevHistoryLenRef.current) {
       setPendingPrompt("");
       setRetryingId(null);
     }
-  }, [isLoading]);
+    prevHistoryLenRef.current = history.length;
+  }, [isLoading, history.length]);
 
-  // Auto-scroll to bottom on new messages or loading change
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    messagesEndRef.current?.scrollIntoView({ behavior, block: "end" });
+  }, []);
+
   useEffect(() => {
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTo({
-        top: scrollContainerRef.current.scrollHeight,
-        behavior: "smooth",
-      });
-    }
-  }, [history, isLoading, statusInfo, pendingPrompt]);
+    scrollToBottom(messages.length <= 1 ? "auto" : "smooth");
+  }, [messages.length, pendingPrompt, isLoading, scrollToBottom]);
 
-  // Handle command submit
-  const handleSubmit = (promptText?: string | React.FormEvent, effort?: PromptEffort) => {
-    if (promptText && typeof promptText !== "string" && "preventDefault" in promptText) {
-      promptText.preventDefault();
-      promptText = undefined;
-    }
-    const rawPrompt = (typeof promptText === "string" ? promptText : inputText).trim();
-    if (!rawPrompt && !attachment) return;
+  const handleScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollBottom(distFromBottom > 180);
+  }, []);
 
-    let finalPrompt = rawPrompt;
-    if (effort?.id === "think" || effort?.id === "deep") {
-      finalPrompt = `[Deep Reasoning] ${rawPrompt}`;
-    }
-
-    const currentTaskPrompt = finalPrompt || (attachment ? `Analyze ${attachment.filename}` : "");
-    setPendingPrompt(currentTaskPrompt);
-    sfx.playSubmit?.();
-    onProcessCommand(finalPrompt, attachment || undefined);
-    setInputText("");
-    setAttachment(null);
-  };
-
-  const handleCopyMessage = (id: string, text: string) => {
-    sfx.playClick?.();
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
-  };
-
-  const handleToggleSpeak = (id: string, text: string) => {
-    sfx.playClick?.();
-    if (speakingId === id) {
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
+  // Clean up any active microphone stream on unmount
+  const stopMicResources = useCallback(() => {
+    try {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
       }
-      setSpeakingId(null);
-    } else {
-      setSpeakingId(id);
-      speakText(text);
+    } catch {}
+    mediaRecorderRef.current = null;
+    try {
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    } catch {}
+    mediaStreamRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      discardRecordingRef.current = true;
+      stopMicResources();
+    };
+  }, [stopMicResources]);
+
+  const handleToggleMic = async () => {
+    sfx.playClick?.();
+    if (isListening) {
+      discardRecordingRef.current = false;
+      setIsListening(false);
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {}
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) return;
+
+    try {
+      discardRecordingRef.current = false;
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        try {
+          mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+        } catch {}
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+
+        if (discardRecordingRef.current) return;
+
+        const blob = new Blob(audioChunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        if (blob.size === 0) return;
+
+        setIsTranscribing(true);
+        try {
+          const transcript = await transcribeAudio(
+            blob,
+            backendConfig?.transcriptionUrl,
+            backendConfig?.apiKey
+          );
+          const clean = (transcript || "").trim();
+          if (clean) {
+            setInputText((prev) => (prev ? `${prev.trim()} ${clean}` : clean));
+          }
+        } catch (err) {
+          console.warn("Chat dictation transcription failed:", err);
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setIsListening(true);
+    } catch (err) {
+      console.warn("Microphone access denied:", err);
+      stopMicResources();
+      setIsListening(false);
     }
   };
 
-  // File upload handler
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
 
     sfx.playClick?.();
@@ -771,7 +512,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             : null
         );
       } else {
-        setAttachment((prev) => (prev ? { ...prev, uploadStatus: "error", error: res.error } : null));
+        setAttachment((prev) =>
+          prev ? { ...prev, uploadStatus: "error", error: res.error } : null
+        );
       }
     } catch {
       setAttachment((prev) => (prev ? { ...prev, uploadStatus: "error" } : null));
@@ -780,387 +523,290 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
     }
   };
 
-  // Voice dictation toggle in chat mode
-  const handleToggleMic = () => {
-    sfx.playClick?.();
-    if (isListening) {
+  const handleSend = useCallback(
+    (overrideText?: string, overrideEffort?: PromptEffort) => {
+      const raw = (overrideText ?? inputText).trim();
+      if (!raw && !attachment) return;
+      if (isLoading || isUploading) return;
+
+      const activeEffId = overrideEffort?.id ?? "quick";
+      let finalPrompt = raw || `Analyze attached file: ${attachment?.filename}`;
+      if (activeEffId === "think") finalPrompt = `[Reason deeply] ${finalPrompt}`;
+      else if (activeEffId === "deep") finalPrompt = `[Deep Research] ${finalPrompt}`;
+
+      sfx.playClick?.();
+      setPendingPrompt(raw || attachment?.filename || "Processing...");
+      setInputText("");
+      const sentAtt = attachment ?? undefined;
+      setAttachment(null);
+      onProcessCommand(finalPrompt, sentAtt);
+    },
+    [inputText, attachment, isLoading, isUploading, onProcessCommand]
+  );
+
+  const handleToggleSpeak = useCallback((id: string, text: string) => {
+    if (speakingId === id) {
       try {
-        speechRecognitionRef.current?.stop();
+        window.speechSynthesis?.cancel();
       } catch {}
-      setIsListening(false);
+      setSpeakingId(null);
       return;
     }
+    setSpeakingId(id);
+    speakText(text);
+  }, [speakingId]);
 
-    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRec) {
-      alert("Speech recognition is not supported in this browser.");
-      return;
-    }
+  const handleRetry = useCallback(
+    (prompt: string, entryId: string) => {
+      if (!prompt || isLoading) return;
+      setRetryingId(entryId);
+      setPendingPrompt(prompt);
+      onProcessCommand(prompt);
+    },
+    [isLoading, onProcessCommand]
+  );
 
-    try {
-      const rec = new SpeechRec();
-      rec.continuous = false;
-      rec.interimResults = true;
-      rec.lang = "en-US";
+  const greeting = useMemo(() => getTimeGreeting(userName), [userName]);
 
-      rec.onstart = () => {
-        setIsListening(true);
-        setLiveTranscript("");
-      };
-
-      rec.onresult = (evt: any) => {
-        let transcript = "";
-        for (let i = 0; i < evt.results.length; i++) {
-          transcript += evt.results[i][0].transcript;
-        }
-        setLiveTranscript(transcript);
-        setInputText(transcript);
-      };
-
-      rec.onerror = () => {
-        setIsListening(false);
-      };
-
-      rec.onend = () => {
-        setIsListening(false);
-      };
-
-      speechRecognitionRef.current = rec;
-      rec.start();
-    } catch {
-      setIsListening(false);
-    }
-  };
-
-  // Chronological messages list (oldest to newest)
-  const messages = useMemo(() => {
-    return [...history].reverse();
-  }, [history]);
+  const statusLabel = useMemo(() => {
+    if (liveParams?.label) return String(liveParams.label);
+    if (liveIntent) return liveIntent.replace(/_/g, " ");
+    return "Thinking";
+  }, [liveIntent, liveParams]);
 
   return (
     <div
-      className={`relative flex-1 flex flex-col w-full h-full min-h-0 overflow-hidden select-text transition-colors duration-300 ${
-        isDark ? "bg-[#212121] text-slate-100" : "bg-white text-slate-900"
+      className={`relative flex-1 w-full min-h-0 flex flex-col ${
+        isDark ? "bg-[#050507] text-slate-100" : "bg-white text-slate-900"
       }`}
+      style={
+        isDark
+          ? {
+              backgroundImage: `radial-gradient(ellipse 70% 45% at 50% 0%, ${themeAccent}16 0%, transparent 70%)`,
+            }
+          : undefined
+      }
     >
-      {/* Hidden file input */}
+      {/* Hidden File Input */}
       <input
         ref={fileInputRef}
         type="file"
-        onChange={handleFileChange}
+        onChange={handleFileSelect}
         className="hidden"
-        accept="*/*"
+        accept=".pdf,.txt,.md,.csv,.json,.docx,.xlsx,.pptx,.py,.ts,.tsx,.js,.png,.jpg,.jpeg,.webp"
       />
 
-      {/* Main Conversation Stream */}
+      {/* Scrollable Thread */}
       <div
         ref={scrollContainerRef}
-        className="flex-1 min-h-0 overflow-y-auto px-4 py-6 space-y-6 smooth-scroll-container bg-transparent"
+        onScroll={handleScroll}
+        className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6"
       >
-        <div className="max-w-4xl lg:max-w-5xl mx-auto w-full space-y-6">
-          {/* Top Bar: Clear Conversation Button */}
+        <div className="max-w-3xl mx-auto space-y-6 pb-6">
           {messages.length > 0 && (
-            <div className="flex justify-end pb-1 px-1">
+            <div className="flex justify-end">
               <button
                 type="button"
-                onClick={() => {
-                  sfx.playClick();
-                  onClearHistory();
-                }}
-                className={`text-[11px] opacity-40 hover:opacity-100 flex items-center space-x-1.5 transition-opacity px-2 py-1 rounded-md ${
-                  isDark ? "text-slate-400 hover:text-white" : "text-slate-500 hover:text-black"
+                onClick={onClearHistory}
+                className={`text-[11px] flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition-colors ${
+                  isDark
+                    ? "text-slate-500 hover:text-slate-200 hover:bg-white/[0.06]"
+                    : "text-slate-400 hover:text-slate-800 hover:bg-slate-100"
                 }`}
-                title="Clear conversation"
               >
                 <Trash2 className="w-3 h-3" />
                 <span>Clear chat</span>
               </button>
             </div>
           )}
-          {/* Empty State / Welcome Screen */}
-          {messages.length === 0 && !isLoading && !pendingPrompt && (
-            <div className="py-8 flex flex-col items-center justify-center text-center space-y-6">
-              <div
-                className="w-16 h-16 rounded-2xl flex items-center justify-center text-white shadow-xl relative"
-                style={{
-                  background: theme.gradient,
-                  boxShadow: `0 0 35px ${theme.glow}`,
-                }}
-              >
-                <Sparkles className="w-8 h-8 animate-pulse" />
-              </div>
 
-              {/* Time of Day Greeting with User Name */}
-              {(() => {
-                const greeting = getTimeGreeting(userName);
-                return (
-                  <div className="space-y-1.5 max-w-md">
-                    <h2
-                      className={`text-2xl sm:text-3xl font-bold tracking-tight ${
-                        isDark ? "text-slate-100" : "text-slate-900"
-                      }`}
-                    >
-                      {greeting.headline}
-                    </h2>
-                    <p
-                      className={`text-sm sm:text-base font-medium ${
-                        isDark ? "text-slate-400" : "text-slate-600"
-                      }`}
-                    >
-                      {greeting.subtitle}
-                    </p>
-                  </div>
-                );
-              })()}
+          {/* Minimalist Empty State */}
+          {messages.length === 0 && !isLoading && !pendingPrompt && (
+            <div className="py-16 flex flex-col items-center justify-center text-center space-y-4">
+              <div
+                className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
+                  isDark ? "bg-white/[0.06]" : "bg-slate-100"
+                }`}
+              >
+                <Sparkles className="w-6 h-6" style={{ color: themeAccent }} />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight">
+                  {greeting.headline}
+                </h2>
+                <p className={`text-sm ${isDark ? "text-slate-400" : "text-slate-500"}`}>
+                  {greeting.subtitle}
+                </p>
+              </div>
             </div>
           )}
 
-          {/* Chat Messages */}
-          {messages.map((entry) => {
-            const isLatest = entry.id === messages[messages.length - 1]?.id;
-            return (
-              <ChatTurnItem
-                key={entry.id}
-                entry={entry}
-                isLatest={isLatest}
-                isLoading={isLoading}
-                speakingId={speakingId}
-                retryingId={retryingId}
-                isDark={isDark}
-                theme={theme}
-                onToggleSpeak={handleToggleSpeak}
-                onRetry={(prompt, entryId) => {
-                  setRetryingId(entryId);
-                  onProcessCommand(prompt);
-                }}
-                extractTables={extractTablesFromMarkdown}
-                normalizeMarkdown={normalizeMarkdownText}
-              />
-            );
-          })}
+          {/* Thread Messages */}
+          {messages.map((entry, idx) => (
+            <ChatTurnItem
+              key={entry.id}
+              entry={entry}
+              isLatest={idx === messages.length - 1}
+              isLoading={isLoading}
+              speakingId={speakingId}
+              retryingId={retryingId}
+              isDark={isDark}
+              theme={theme}
+              onToggleSpeak={handleToggleSpeak}
+              onRetry={handleRetry}
+            />
+          ))}
 
-          {/* Optimistic Pending User Message during loading */}
-          {isLoading && (pendingPrompt || activePrompt) && (
-            <motion.div
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.2 }}
-              className="space-y-4"
-            >
-              <div className="flex justify-end">
-                <div
-                  className="max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-2.5 shadow-sm text-sm text-white"
-                  style={{ background: theme.gradient }}
-                >
-                  <p className="whitespace-pre-wrap leading-relaxed select-text font-normal">
-                    {pendingPrompt || activePrompt}
-                  </p>
+          {/* Optimistic Pending Turn */}
+          {(pendingPrompt || isLoading) && (
+            <div className="space-y-4">
+              {pendingPrompt && (
+                <div className="flex justify-end">
+                  <div
+                    className={`max-w-[82%] sm:max-w-[75%] rounded-2xl px-4 py-2.5 text-[14.5px] leading-relaxed border ${
+                      isDark ? "bg-white/[0.07] border-white/[0.08] text-slate-100" : "bg-slate-100 border-slate-200/70 text-slate-900"
+                    }`}
+                  >
+                    {pendingPrompt}
+                  </div>
                 </div>
+              )}
+
+              <div className="flex items-center gap-3">
+                <div
+                  className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
+                    isDark ? "bg-white/[0.08]" : "bg-slate-100"
+                  }`}
+                >
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: themeAccent }} />
+                </div>
+                <span className={`text-xs font-medium ${isDark ? "text-slate-400" : "text-slate-500"}`}>
+                  {statusLabel}...
+                </span>
               </div>
-            </motion.div>
+            </div>
           )}
 
-          {/* Thinking / Searching / AI Status Indicator (Inline in Chat Stream) */}
-          {isLoading && (
-            <motion.div
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.25 }}
-              className="flex items-start space-x-3 py-2 text-sm"
-            >
-              <div
-                className="w-7 h-7 rounded-full flex items-center justify-center text-white shrink-0 shadow-sm animate-pulse transform-gpu mt-0.5"
-                style={{ background: theme.gradient }}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-              </div>
-              <div
-                className={`inline-flex items-center px-3.5 py-1.5 rounded-2xl border backdrop-blur-md shadow-sm transition-all duration-300 ${
-                  isDark
-                    ? "bg-slate-900/90 border-slate-800 text-slate-100 shadow-cyan-950/20"
-                    : "bg-white/95 border-slate-200 text-slate-800 shadow-slate-200/50"
-                }`}
-              >
-                <AiStatus
-                  state={statusInfo.state}
-                  label={statusInfo.label}
-                  detail={statusInfo.detail}
-                  timer={true}
-                  shimmer={true}
-                />
-              </div>
-            </motion.div>
-          )}
+          <div ref={messagesEndRef} />
         </div>
       </div>
 
-      {/* Floating Bottom Input Zone */}
-      <div className="px-4 pb-4 sm:pb-6 pt-2 z-20 shrink-0 bg-transparent">
-        <div className="max-w-4xl lg:max-w-5xl mx-auto w-full space-y-2">
-          {/* Attachment Preview Chip */}
-          <AnimatePresence>
-            {attachment && (
-              attachment.uploadStatus === "error" ? (
-                <motion.div
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 6 }}
-                  className="w-full flex items-center justify-between pb-1"
-                >
-                  <ErrorState
-                    title="Upload Failed"
-                    detail={attachment.error || `Could not upload ${attachment.filename}`}
-                    retrying={isUploading}
-                    onRetry={() => {
-                      if (attachment.file) {
-                        const file = attachment.file;
-                        setIsUploading(true);
-                        setAttachment((prev) => (prev ? { ...prev, uploadStatus: "uploading", error: undefined } : null));
-                        uploadFileToBackend(file)
-                          .then((res) => {
-                            if (res.success) {
-                              setAttachment((prev) =>
-                                prev
-                                  ? {
-                                      ...prev,
-                                      uploadStatus: "success",
-                                      filepath: res.filepath,
-                                      extractedPreview: res.extractedPreview,
-                                      fileType: res.fileType || prev.fileType,
-                                    }
-                                  : null
-                              );
-                            } else {
-                              setAttachment((prev) => (prev ? { ...prev, uploadStatus: "error", error: res.error } : null));
-                            }
-                          })
-                          .catch((err) => {
-                            setAttachment((prev) => (prev ? { ...prev, uploadStatus: "error", error: String(err) } : null));
-                          })
-                          .finally(() => setIsUploading(false));
-                      } else {
-                        fileInputRef.current?.click();
-                      }
-                    }}
-                    className="max-w-md border border-red-500/20"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setAttachment(null)}
-                    className="p-1 rounded-full text-slate-400 hover:text-white ml-2"
-                    title="Dismiss"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </motion.div>
-              ) : (
-                <motion.div
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 6 }}
-                  className={`inline-flex items-center space-x-2 px-3 py-1 rounded-xl text-xs border ${
-                    isDark
-                      ? "bg-slate-800 border-white/10 text-slate-200"
-                      : "bg-white border-black/10 text-slate-800 shadow-sm"
-                  }`}
-                >
-                  {attachment.fileType === "image" ? (
-                    <ImageIcon className="w-3.5 h-3.5 text-sky-400" />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 text-rose-400" />
-                  )}
-                  <span className="truncate max-w-[200px] font-medium">
-                    {attachment.filename}
-                  </span>
-                  {isUploading ? (
-                    <Loader2 className="w-3 h-3 animate-spin text-indigo-400" />
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setAttachment(null)}
-                      className="p-0.5 hover:opacity-70"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  )}
-                </motion.div>
-              )
-            )}
-          </AnimatePresence>
+      {/* Scroll to Bottom Button */}
+      {showScrollBottom && (
+        <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20">
+          <button
+            type="button"
+            onClick={() => scrollToBottom("smooth")}
+            className={`w-8 h-8 rounded-full shadow-lg border flex items-center justify-center transition-colors ${
+              isDark
+                ? "bg-[#2f2f2f] border-white/10 text-slate-200 hover:bg-[#3a3a3a]"
+                : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+            }`}
+            title="Scroll to bottom"
+          >
+            <ArrowDown className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
-          {/* Rare UI PromptBox with Hold-to-Charge Reasoning Efforts */}
-          <div className="w-full flex justify-center">
-            <PromptBox
-              value={inputText}
-              onValueChange={setInputText}
-              onSubmit={(prompt, effort) => handleSubmit(prompt, effort)}
-              status={isLoading ? "streaming" : "idle"}
-              placeholder={
-                attachment
-                  ? `Ask Amigo about ${attachment.filename}...`
-                  : [
-                      "Ask Amigo anything...",
-                      "Compare tech specs and create interactive tables...",
-                      "Analyze documents, spreadsheets, or images...",
-                      "Draft emails, brainstorm ideas, or research answers...",
-                      "Hold Send or Enter to reason deeply...",
-                    ]
-              }
-              efforts={[
-                { id: "quick", label: "Quick" },
-                { id: "think", label: "Reason", color: "#38bdf8" },
-                { id: "deep", label: "Deep Research", color: "#818cf8" },
-              ]}
-              hint="Hold to reason deeply"
-              disabled={isLoading}
-              className={`w-full max-w-4xl shadow-xl backdrop-blur-xl border transition-all ${
+      {/* Minimalist Bottom Composer */}
+      <div className="shrink-0 px-4 sm:px-6 pb-4 pt-2">
+        <div className="max-w-3xl mx-auto space-y-2">
+          {attachment && (
+            <div
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs ${
                 isDark
-                  ? "bg-[#18181b]/95 border-white/10 text-white shadow-black/40"
-                  : "bg-white/95 border-black/10 text-slate-900 shadow-slate-200/50"
+                  ? "bg-[#2f2f2f] border-white/10 text-slate-200"
+                  : "bg-slate-100 border-slate-200 text-slate-800"
               }`}
-              actions={
-                <div className="flex items-center space-x-1.5">
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors border ${
-                      isDark
-                        ? "border-white/10 text-slate-300 hover:text-white hover:bg-white/10"
-                        : "border-black/10 text-slate-600 hover:text-black hover:bg-black/5"
-                    }`}
-                    title="Attach file, image, or document"
-                  >
-                    <Paperclip className="w-4 h-4" />
-                  </button>
+            >
+              {attachment.fileType === "image" ? (
+                <ImageIcon className="w-3.5 h-3.5 shrink-0" style={{ color: themeAccent }} />
+              ) : (
+                <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: themeAccent }} />
+              )}
+              <span className="truncate max-w-[200px]">{attachment.filename}</span>
+              {attachment.uploadStatus === "uploading" && (
+                <Loader2 className="w-3 h-3 animate-spin opacity-70" />
+              )}
+              <button
+                type="button"
+                onClick={() => setAttachment(null)}
+                className="opacity-60 hover:opacity-100"
+                title="Remove attachment"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
-                  <button
-                    type="button"
-                    onClick={handleToggleMic}
-                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-all ${
-                      isListening
-                        ? "bg-rose-500 text-white shadow-lg animate-pulse"
-                        : isDark
-                        ? "hover:bg-white/10 text-slate-300 hover:text-white"
-                        : "hover:bg-black/5 text-slate-600 hover:text-black"
-                    }`}
-                    title={isListening ? "Stop listening" : "Voice dictation"}
-                  >
-                    {isListening ? (
-                      <Square className="w-3.5 h-3.5 fill-white" />
-                    ) : (
-                      <Mic className="w-4 h-4" />
-                    )}
-                  </button>
+          <PromptBox
+            value={inputText}
+            onValueChange={setInputText}
+            onSubmit={(val, eff) => handleSend(val, eff)}
+            status={isLoading ? "streaming" : "idle"}
+            placeholder={
+              attachment
+                ? `Ask Amigo about ${attachment.filename}...`
+                : "Message Amigo..."
+            }
+            efforts={[
+              { id: "quick", label: "Quick" },
+              { id: "think", label: "Reason", color: "#38bdf8" },
+              { id: "deep", label: "Deep Research", color: "#818cf8" },
+            ]}
+            hint="Enter to send"
+            disabled={isLoading}
+            className={`w-full border transition-colors shadow-2xl ${
+              isDark
+                ? "bg-[#0e0e12] border-white/[0.11] text-white"
+                : "bg-slate-50 border-slate-200 text-slate-900"
+            }`}
+            actions={
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                    isDark
+                      ? "text-slate-300 hover:text-white hover:bg-white/10"
+                      : "text-slate-600 hover:text-black hover:bg-black/5"
+                  }`}
+                  title="Attach file or image"
+                >
+                  <Paperclip className="w-4 h-4" />
+                </button>
 
-                  {isListening && liveTranscript && (
-                    <span className="text-xs text-rose-400 font-medium truncate max-w-[200px] animate-pulse px-2.5 py-0.5 rounded-full bg-rose-500/10 border border-rose-500/20">
-                      {liveTranscript}
-                    </span>
+                <button
+                  type="button"
+                  onClick={handleToggleMic}
+                  disabled={isTranscribing}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                    isListening
+                      ? "bg-rose-500 text-white"
+                      : isDark
+                      ? "text-slate-300 hover:text-white hover:bg-white/10"
+                      : "text-slate-600 hover:text-black hover:bg-black/5"
+                  }`}
+                  title={
+                    isTranscribing
+                      ? "Transcribing with Faster-Whisper..."
+                      : isListening
+                      ? "Stop recording"
+                      : "Voice dictation (Faster-Whisper)"
+                  }
+                >
+                  {isTranscribing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : isListening ? (
+                    <Square className="w-3.5 h-3.5 fill-white" />
+                  ) : (
+                    <Mic className="w-4 h-4" />
                   )}
-                </div>
-              }
-            />
-          </div>
+                </button>
+              </div>
+            }
+          />
         </div>
       </div>
     </div>

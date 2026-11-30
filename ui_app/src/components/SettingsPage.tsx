@@ -503,14 +503,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           exit={{ opacity: 0, y: 12 }}
           transition={{ duration: 0.18, ease: "easeOut" }}
           className={`fixed inset-0 z-[100] h-[var(--visual-viewport-height,100dvh)] flex flex-col shadow-2xl overflow-hidden ${
-            isDark ? "text-white" : "text-slate-900"
+            isDark ? "bg-[#050507] text-white" : "bg-[#f8f9fc] text-slate-900"
           }`}
           style={{
             willChange: "transform, opacity",
             transform: "translate3d(0, 0, 0)",
-            background: isDark
-              ? `radial-gradient(ellipse 120% 70% at 50% 0%, ${theme.primary}15 0%, #0b0a17 70%)`
-              : `radial-gradient(ellipse 120% 70% at 50% 0%, ${theme.primary}08 0%, #f8f9fc 70%)`,
+            backgroundColor: isDark ? "#050507" : "#f8f9fc",
+            backgroundImage: isDark
+              ? `radial-gradient(ellipse 120% 70% at 50% 0%, ${theme.primary}18 0%, #050507 70%)`
+              : `radial-gradient(ellipse 120% 70% at 50% 0%, ${theme.primary}10 0%, #f8f9fc 70%)`,
           }}
         >
           {/* Header - Fixed layout with grid to prevent overlap */}

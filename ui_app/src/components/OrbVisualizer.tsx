@@ -450,10 +450,26 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
   }, []);
 
   useEffect(() => {
+    if (isPaused || compact) return;
     let raf = 0;
     let lastTime = performance.now();
+    let lastDraw = 0;
+
     const updateAudio = (now: number) => {
-      const dt = Math.min((now - lastTime) / 1000, 0.04);
+      if (typeof document !== "undefined" && document.hidden) {
+        raf = requestAnimationFrame(updateAudio);
+        return;
+      }
+
+      // Throttle idle breathing to ~20fps; keep full framerate only while actively listening
+      const minInterval = state === "listening" ? 0 : 50;
+      if (minInterval > 0 && now - lastDraw < minInterval) {
+        raf = requestAnimationFrame(updateAudio);
+        return;
+      }
+      lastDraw = now;
+
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
       const targetAudio = state === "listening" ? audioTargetRef.current : 0;
       const timeConst = targetAudio > audioSmoothRef.current ? 0.024 : 0.06;
@@ -475,7 +491,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
     };
     raf = requestAnimationFrame(updateAudio);
     return () => cancelAnimationFrame(raf);
-  }, [state]);
+  }, [state, isPaused, compact]);
 
   const ariaLabel =
     isWebSearch && (state === "processing" || state === "working")
@@ -494,12 +510,12 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
       {/* Ambient Radiant Glow Backdrop */}
       <div
         ref={glowRef}
-        className="absolute w-[18rem] h-[18rem] sm:w-[22rem] sm:h-[22rem] rounded-full pointer-events-none transition-all duration-700 ease-out overflow-visible"
+        className="absolute w-[18rem] h-[18rem] sm:w-[22rem] sm:h-[22rem] rounded-full pointer-events-none transition-opacity duration-500 overflow-visible will-change-transform"
         style={{
           background: isDark
             ? `radial-gradient(circle, ${orbColor}55 0%, ${orbColor}28 35%, ${orbColor}0a 60%, transparent 75%)`
             : `radial-gradient(circle, ${orbColor}38 0%, ${orbColor}18 35%, ${orbColor}05 60%, transparent 75%)`,
-          filter: "blur(36px)",
+          filter: "blur(32px)",
           opacity: state === "listening" ? 1.0 : 0.85,
         }}
       />

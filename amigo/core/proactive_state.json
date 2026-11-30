@@ -1,19 +1,14 @@
 {
-  "last_weather_check": 1795967951.1217778,
-  "last_calendar_check": 1795967951.1217778,
-  "last_system_check": 1795967951.1217778,
+  "last_weather_check": 1796032517.5500336,
+  "last_calendar_check": 1796032138.920103,
+  "last_system_check": 1796032896.8475802,
   "last_notification_time": 1795956366.5096862,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1795967951.1217778,
-  "active_window_start": 1795967952.4415927,
-  "current_window_title": "amigo-main - Antigravity IDE - agent-panel.js (Working Tree) (agent-panel.js)",
+  "last_hour_reset": 1796032517.5500336,
+  "active_window_start": 1796032834.401158,
+  "current_window_title": "amigo-main - Antigravity IDE - SKILL.md",
   "recent_suggestions": [
-    {
-      "id": "wellness_break",
-      "text": "Hey Yash, you've been deep in this for hours maybe take a quick stretch?",
-      "time": 1795942964.0883882
-    },
     {
       "id": "work_stretch",
       "text": "Your session is long; take a quick stretch now.",

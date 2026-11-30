@@ -133,8 +133,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({
         viewMode === "chat"
           ? "bg-black border-white/[0.08] text-slate-100"
           : isDark
-          ? "bg-black/25 border-white/[0.06] text-slate-200 backdrop-blur-xl"
-          : "bg-white/60 border-black/[0.05] text-slate-800 backdrop-blur-xl"
+          ? "bg-black/25 border-white/[0.06] text-slate-200 backdrop-blur-md"
+          : "bg-white/60 border-black/[0.05] text-slate-800 backdrop-blur-md"
       }`}
     >
       {/* Left: Brand Identity & Subsystem Live Radar */}
@@ -161,7 +161,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                     : "bg-rose-500/15 text-rose-400 border-rose-500/30 hover:bg-rose-500/25"
                 }`}
               >
-                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? "bg-emerald-400 animate-pulse" : "bg-rose-400 animate-pulse"}`} />
+                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? "bg-emerald-400" : "bg-rose-400"}`} />
                 <span>{isOnline ? "Online" : "Offline"}</span>
                 {isBackendCustom && (
                   <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" title="Custom Endpoint" />
@@ -175,7 +175,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                     : "bg-rose-500/15 text-rose-400 border-rose-500/30"
                 }`}
               >
-                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? "bg-emerald-400 animate-pulse" : "bg-rose-400 animate-pulse"}`} />
+                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? "bg-emerald-400" : "bg-rose-400"}`} />
                 <span>{isOnline ? "Online" : "Offline"}</span>
               </span>
             )}

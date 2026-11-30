@@ -719,7 +719,7 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     exit={{ opacity: 0, y: -6, scale: 0.97 }}
                     transition={{ duration: 0.15, ease: "easeOut" }}
-                    className={`absolute left-0 right-0 top-full mt-1.5 z-50 rounded-xl p-1.5 shadow-2xl border backdrop-blur-2xl max-h-56 overflow-y-auto ${
+                    className={`absolute left-0 right-0 top-full mt-1.5 z-50 rounded-xl p-1.5 shadow-2xl border backdrop-blur-lg max-h-56 overflow-y-auto ${
                       isDark
                         ? "bg-[#111022]/98 text-slate-200 shadow-black/80 ring-1 ring-white/10"
                         : "bg-white/98 text-slate-800 shadow-slate-400/40 ring-1 ring-black/5"

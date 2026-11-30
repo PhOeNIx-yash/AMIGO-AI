@@ -561,9 +561,10 @@ def is_rag_ready() -> bool:
 
 def commit() -> None:
     """Commit pending Memvid frames and Tantivy lexical index changes to disk."""
-    mv = init_memvid()
-    with _mv_lock:
-        for attempt in range(5):
+    for attempt in range(2):
+        mv = init_memvid()
+        retry = False
+        with _mv_lock:
             try:
                 mv.commit()
                 if time.time() - _LAST_TEMP_CLEANUP >= 300.0:
@@ -571,13 +572,15 @@ def commit() -> None:
                 return
             except Exception as e:
                 err_msg = str(e).lower()
-                if any(k in err_msg for k in ("unavailable", "access is denied", "os error 5", "locked", "sharing")) and attempt < 4:
+                cleanup_stale_memvid_temps(max_age_seconds=5.0)
+                if any(k in err_msg for k in ("unavailable", "access is denied", "os error 5", "locked", "sharing")) and attempt == 0:
                     _reset_memvid()
-                    time.sleep(0.12 * (attempt + 1))
-                    mv = init_memvid()
-                    continue
-                logger.debug("[Memvid] Commit note: %s", e)
-                break
+                    retry = True
+                else:
+                    logger.debug("[Memvid] Commit note: %s", e)
+                    return
+        if retry:
+            time.sleep(0.15)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -980,13 +983,18 @@ def search(
                 if col in _COLLECTION_TO_TAG
             } or set(_TAG_TO_COLLECTION.keys())
 
-            with _mv_lock:
+            if _mv_lock.acquire(timeout=1.0):
                 try:
                     res = mv.find(tantivy_q, k=min(100, max(top_k * 10, 50)))
                     hits = res.get("hits") or []
                 except Exception as e:
                     logger.debug("[Memvid] Search note on '%s': %s", tantivy_q, e)
                     hits = []
+                finally:
+                    _mv_lock.release()
+            else:
+                logger.debug("[Memvid] Search skipped Memvid lock wait (background commit in progress)")
+                hits = []
         except Exception as e:
             logger.error("[Memvid] Cannot search, init failed: %s", e)
             if USER_FACTS not in target_collections:
