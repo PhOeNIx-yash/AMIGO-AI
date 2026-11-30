@@ -42,7 +42,7 @@ ui_app/npm-debug.log*
 skills.md
 
 # ── Rust Source & Build Artifacts ──────────────────────────────
-roamies-win-extract/**/target/
+**/target/
 roamies-win-extract/hands-win/
 roamies-win-extract/voice-win/
 roamies-win-extract/tauri-win-ref/

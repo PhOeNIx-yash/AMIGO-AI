@@ -13,9 +13,9 @@ import { saveAssistantSettings } from "../services/assistantApi";
 export interface VoiceOption {
   id: string;
   name: string;
-  engine: "Pocket TTS" | string;
+  engine: "Supertonic 3" | string;
   gender: "Female" | "Male" | "Robot";
-  accent: "US" | "GB" | "IN" | "AU";
+  accent: "US" | "GB" | "IN" | "AU" | string;
   desc: string;
   previewText: string;
   avatarGradient: string;
@@ -23,94 +23,94 @@ export interface VoiceOption {
 }
 
 export const VOICES_CATALOG: VoiceOption[] = [
-  // Flagship Expressive Voices (Pocket TTS - Kyutai Labs 24kHz Offline)
+  // Flagship Multilingual Voices (Supertonic 3 44.1kHz Offline ONNX)
   {
-    id: "alba",
-    name: "Alba",
-    engine: "Pocket TTS",
+    id: "f1",
+    name: "Aria",
+    engine: "Supertonic 3",
     gender: "Female",
     accent: "US",
-    desc: "Flagship studio female — natural human cadence & warm expression (Recommended / Default)",
-    previewText: "Hello! I am Alba, speaking with natural human cadence and clear expression.",
+    desc: "Flagship warm conversational female — crisp 44.1kHz clarity (Recommended / Default)",
+    previewText: "Hello! I am Aria, speaking with crisp clarity and fast response.",
     avatarGradient: "from-rose-500 to-pink-600",
     color: "#f43f5e",
   },
   {
-    id: "marius",
-    name: "Marius",
-    engine: "Pocket TTS",
+    id: "m1",
+    name: "Atlas",
+    engine: "Supertonic 3",
     gender: "Male",
     accent: "US",
-    desc: "Crisp, warm & relatable conversational male companion (Amigo Default)",
-    previewText: "Hey there! I am Marius, your personal conversational voice assistant.",
+    desc: "Crisp, steady & relatable conversational male companion",
+    previewText: "Hey there! I am Atlas, your personal conversational voice assistant.",
     avatarGradient: "from-blue-600 to-indigo-700",
     color: "#3b82f6",
   },
   {
-    id: "cosette",
-    name: "Cosette",
-    engine: "Pocket TTS",
+    id: "f2",
+    name: "Luna",
+    engine: "Supertonic 3",
     gender: "Female",
-    accent: "GB",
-    desc: "Refined, articulate & elegant British studio female",
-    previewText: "Good day! I am Cosette, speaking refined and articulate British English.",
+    accent: "US",
+    desc: "Bright, expressive & clear conversational female",
+    previewText: "Hi! I am Luna, bright, clear and ready to help.",
     avatarGradient: "from-sky-400 to-blue-500",
     color: "#0ea5e9",
   },
   {
-    id: "george",
-    name: "George",
-    engine: "Pocket TTS",
-    gender: "Male",
-    accent: "GB",
-    desc: "Polished & distinguished British gentleman",
-    previewText: "Good day! I am George, a polished and distinguished British speaker.",
-    avatarGradient: "from-amber-600 to-orange-700",
-    color: "#ea580c",
-  },
-  {
-    id: "javert",
-    name: "Javert",
-    engine: "Pocket TTS",
+    id: "m2",
+    name: "Orion",
+    engine: "Supertonic 3",
     gender: "Male",
     accent: "US",
-    desc: "Confident, authoritative & deep narrative male",
-    previewText: "Greetings. I am Javert, with a confident and authoritative tone.",
+    desc: "Deep, calm & authoritative male voice",
+    previewText: "Greetings. I am Orion, with a calm and authoritative tone.",
     avatarGradient: "from-slate-700 to-zinc-900",
     color: "#475569",
   },
   {
-    id: "anna",
-    name: "Anna",
-    engine: "Pocket TTS",
+    id: "f3",
+    name: "Nora",
+    engine: "Supertonic 3",
     gender: "Female",
     accent: "US",
-    desc: "Bright, clear & articulate conversational female",
-    previewText: "Hi! I am Anna, bright, clear and ready to help.",
+    desc: "Gentle, soft & natural conversational female",
+    previewText: "Hello! I am Nora, gentle, soft and easy to listen to.",
     avatarGradient: "from-fuchsia-500 to-purple-600",
     color: "#d946ef",
   },
   {
-    id: "michael",
-    name: "Michael",
-    engine: "Pocket TTS",
+    id: "m3",
+    name: "Leo",
+    engine: "Supertonic 3",
     gender: "Male",
     accent: "US",
-    desc: "Relaxed & natural conversational male",
-    previewText: "Hey there! I am Michael, relaxed and easy going.",
+    desc: "Energetic, friendly & articulate male voice",
+    previewText: "Hey! I am Leo, energetic, friendly and ready whenever you are.",
     avatarGradient: "from-emerald-500 to-teal-600",
     color: "#10b981",
   },
   {
-    id: "eve",
-    name: "Eve",
-    engine: "Pocket TTS",
+    id: "f4",
+    name: "Moka",
+    engine: "Supertonic 3",
     gender: "Female",
     accent: "US",
-    desc: "Soft, calm & pleasant conversational female",
-    previewText: "Hello! I am Eve, calm, pleasant and easy to listen to.",
+    desc: "Warm, smooth & pleasant conversational female",
+    previewText: "Hi there! I am Moka, warm, smooth and happy to help.",
     avatarGradient: "from-violet-500 to-purple-600",
     color: "#8b5cf6",
+  },
+  {
+    id: "m4",
+    name: "Felix",
+    engine: "Supertonic 3",
+    gender: "Male",
+    accent: "US",
+    desc: "Relaxed, natural & easy-going male voice",
+    previewText: "Hey there! I am Felix, relaxed and easy going.",
+    avatarGradient: "from-amber-600 to-orange-700",
+    color: "#ea580c",
   },
 ];
 
@@ -308,7 +308,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                     <span
                       className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/20"
                     >
-                      {activeVoice.engine} 24kHz
+                      {activeVoice.engine} 44.1kHz
                     </span>
                     <span
                       className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-mono border"
@@ -463,7 +463,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                   </div>
 
                   <span className="text-[9px] font-mono px-2 py-0.5 rounded-full font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/20">
-                    Pocket TTS 24kHz
+                    Supertonic 3 44.1kHz
                   </span>
                 </div>
 

@@ -468,6 +468,8 @@ def _build_ai_messages(
     is_voice: bool = True,
 ) -> list[dict]:
     messages: list[dict] = [{"role": "system", "content": get_static_system_prompt()}]
+    if doc_context and doc_context.lstrip().startswith("[Attached "):
+        use_memory = False
     if use_memory:
         history_count = 3 if is_voice else 5
         messages.extend(build_unified_history_messages(conversation_history=conversation_history, max_turns=history_count))
@@ -1461,7 +1463,7 @@ if __name__ == "__main__":
     port = _env_int("AMIGO_SERVER_PORT", 5000)
     print("==================================================")
     print("   AMIGO VOICE ASSISTANT - UI DASHBOARD SERVER   ")
-    print(f"   [ {_info['name'].upper()} | {_info.get('tts_engine', 'POCKET TTS (KYUTAI 24KHZ)').upper()} | RAG + AGENTIC ]")
+    print(f"   [ {_info['name'].upper()} | {_info.get('tts_engine', 'SUPERTONIC 3 (44.1KHZ)').upper()} | RAG + AGENTIC ]")
     print("==================================================")
     initialize_amigo_async()
     launch_server(port=port, open_browser=True)

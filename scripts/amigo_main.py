@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """
 Amigo Voice Assistant - Main Entry Point
-Coordinates voice/type input, LLM agent action dispatching, and Pocket TTS (Kyutai 24kHz) / Faster-Whisper Offline STT.
+Coordinates voice/type input, LLM agent action dispatching, and Supertonic 3 (44.1kHz) / Faster-Whisper Offline STT.
 """
 
 import os

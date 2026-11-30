@@ -1410,9 +1410,83 @@ def api_hotkey_status():
 
 _llm_ready = threading.Event()
 _llm_load_error: Optional[Exception] = None
+_ui_focus_state: dict[str, object] = {"focused": False, "updated_at": 0.0}
+_ui_focus_lock = threading.Lock()
+_native_overlay_proc = None
+
+
+@app.route("/api/ui/focus", methods=["GET", "POST", "OPTIONS"])
+def api_ui_focus():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        if not data and request.data:
+            try:
+                data = json.loads(request.data.decode("utf-8"))
+            except Exception:
+                data = {}
+        focused = bool(data.get("focused", False))
+        with _ui_focus_lock:
+            _ui_focus_state["focused"] = focused
+            _ui_focus_state["updated_at"] = time.time()
+        return jsonify({"status": "ok", "focused": focused})
+
+    with _ui_focus_lock:
+        native_running = _native_overlay_proc is not None and _native_overlay_proc.poll() is None
+        return jsonify({
+            "focused": bool(_ui_focus_state["focused"]),
+            "updated_at": _ui_focus_state["updated_at"],
+            "native_overlay": native_running,
+        })
+
+
+def _find_tauri_overlay_bin() -> Optional[str]:
+    candidates = [
+        os.path.join(_PROJECT_ROOT, "amigo", "ui", "tauri_overlay", "target", "release", "amigo-roamies-overlay.exe"),
+        os.path.join(_PROJECT_ROOT, "amigo", "lib", "amigo-roamies-overlay.exe"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def launch_native_desktop_overlay(port: int = 5000) -> bool:
+    """Spawn the Tauri (Edge WebView2) transparent click-through Roamies overlay."""
+    global _native_overlay_proc
+    if os.environ.get("AMIGO_DISABLE_NATIVE_OVERLAY") == "1":
+        return False
+    if _native_overlay_proc is not None and _native_overlay_proc.poll() is None:
+        return True
+    exe_path = _find_tauri_overlay_bin()
+    if not exe_path:
+        return False
+    try:
+        import subprocess
+        kwargs: dict[str, object] = {"cwd": _PROJECT_ROOT}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        _native_overlay_proc = subprocess.Popen([exe_path, str(port)], **kwargs)
+        logger.info("[ AMIGO ] Tauri WebView2 desktop overlay launched (pid=%s)", _native_overlay_proc.pid)
+        return True
+    except Exception as exc:
+        logger.debug("[ AMIGO ] Tauri overlay launch skipped: %s", exc)
+        return False
 
 
 def _cleanup_all():
+    global _native_overlay_proc
+    if _native_overlay_proc is not None:
+        try:
+            _native_overlay_proc.terminate()
+            _native_overlay_proc.wait(timeout=2)
+        except Exception:
+            try:
+                _native_overlay_proc.kill()
+            except Exception:
+                pass
+        _native_overlay_proc = None
     try:
         shutdown_proactive_intelligence()
     except Exception:

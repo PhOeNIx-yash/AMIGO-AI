@@ -1,6 +1,6 @@
 """
 Unified Speech Engine Module for Amigo Voice Assistant.
-Handles high-fidelity Neural Text-to-Speech (TTS via Pocket TTS / Kyutai 24kHz Offline Mimi neural engine)
+Handles high-fidelity Neural Text-to-Speech (TTS via Supertonic 3 / 44.1kHz Offline ONNX neural engine)
 and Offline Multilingual Speech-to-Text (STT via Faster-Whisper + Silero VAD).
 """
 
@@ -43,35 +43,41 @@ try:
 except ImportError:
     _sd = None
 
-# ── Pocket TTS (Kyutai Labs 24kHz Offline Mimi Neural Engine) ───────────────
+# ── Supertonic 3 (44.1kHz 31-Language Fast ONNX Neural Engine) ──────────────
+_SUPERTONIC_MODEL_DIR = os.path.join(_PROJECT_ROOT, "models", "supertonic_3")
 try:
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    import pocket_tts
-    _USE_POCKET = True
-    logger.info("[TTS] Pocket TTS (Kyutai Labs 24kHz Offline) engine available.")
-except ImportError:
-    pocket_tts = None
-    _USE_POCKET = False
+    from supertonic import TTS as _SupertonicTTS
+    _USE_SUPERTONIC = os.path.isfile(os.path.join(_SUPERTONIC_MODEL_DIR, "onnx", "tts.json"))
+    if _USE_SUPERTONIC:
+        logger.info("[TTS] Supertonic 3 (44.1kHz ONNX Multilingual) engine available.")
+    else:
+        logger.warning("[TTS] Supertonic 3 model directory not found at %s", _SUPERTONIC_MODEL_DIR)
+except ImportError as _sup_err:
+    _SupertonicTTS = None
+    _USE_SUPERTONIC = False
+    logger.warning("[TTS] Supertonic 3 unavailable: %s", _sup_err)
 
-_USE_TTS = _USE_POCKET
+_USE_TTS = _USE_SUPERTONIC
 
 # ── Curated Voice Catalog ───────────────────────────────────────────────────
 CURATED_VOICES = {
-    "alba":        {"engine": "pocket_tts", "id": "alba",        "name": "Alba",     "gender": "Female", "accent": "US", "desc": "Flagship conversational female — natural cadence & warm expression (Recommended / Default)"},
-    "marius":      {"engine": "pocket_tts", "id": "marius",      "name": "Marius",   "gender": "Male",   "accent": "US", "desc": "Warm, crisp & relatable conversational male companion (Amigo Default)"},
-    "javert":      {"engine": "pocket_tts", "id": "javert",      "name": "Javert",   "gender": "Male",   "accent": "US", "desc": "Confident, authoritative & deep narrative male"},
-    "cosette":     {"engine": "pocket_tts", "id": "cosette",     "name": "Cosette",  "gender": "Female", "accent": "GB", "desc": "Refined, articulate & melodic British studio female"},
-    "george":      {"engine": "pocket_tts", "id": "george",      "name": "George",   "gender": "Male",   "accent": "GB", "desc": "Polished & distinguished British gentleman"},
-    "anna":        {"engine": "pocket_tts", "id": "anna",        "name": "Anna",     "gender": "Female", "accent": "US", "desc": "Bright, articulate & clear conversational female"},
-    "michael":     {"engine": "pocket_tts", "id": "michael",     "name": "Michael",  "gender": "Male",   "accent": "US", "desc": "Relaxed & natural conversational male"},
-    "eve":         {"engine": "pocket_tts", "id": "eve",         "name": "Eve",      "gender": "Female", "accent": "US", "desc": "Soft, calm & gentle conversational female"},
+    "f1":      {"engine": "supertonic", "id": "F1", "name": "Aria",   "gender": "Female", "accent": "US", "desc": "Flagship warm conversational female — crisp 44.1kHz clarity (Recommended / Default)"},
+    "m1":      {"engine": "supertonic", "id": "M1", "name": "Atlas",  "gender": "Male",   "accent": "US", "desc": "Crisp, steady & relatable conversational male companion"},
+    "f2":      {"engine": "supertonic", "id": "F2", "name": "Luna",   "gender": "Female", "accent": "US", "desc": "Bright, expressive & clear conversational female"},
+    "m2":      {"engine": "supertonic", "id": "M2", "name": "Orion",  "gender": "Male",   "accent": "US", "desc": "Deep, calm & authoritative male voice"},
+    "f3":      {"engine": "supertonic", "id": "F3", "name": "Nora",   "gender": "Female", "accent": "US", "desc": "Gentle, soft & natural conversational female"},
+    "m3":      {"engine": "supertonic", "id": "M3", "name": "Leo",    "gender": "Male",   "accent": "US", "desc": "Energetic, friendly & articulate male voice"},
+    "f4":      {"engine": "supertonic", "id": "F4", "name": "Moka",   "gender": "Female", "accent": "US", "desc": "Warm, smooth & pleasant conversational female"},
+    "m4":      {"engine": "supertonic", "id": "M4", "name": "Felix",  "gender": "Male",   "accent": "US", "desc": "Relaxed, natural & easy-going male voice"},
+    "f5":      {"engine": "supertonic", "id": "F5", "name": "Clara",  "gender": "Female", "accent": "US", "desc": "Polished, articulate & studio-clear female"},
+    "m5":      {"engine": "supertonic", "id": "M5", "name": "Arthur", "gender": "Male",   "accent": "US", "desc": "Rich, narrative & composed male voice"},
 
     # Direct aliases for Amigo
-    "default":     {"engine": "pocket_tts", "id": "alba",        "name": "Alba",     "gender": "Female", "accent": "US", "desc": "Default Assistant Voice"},
-    "amigo":       {"engine": "pocket_tts", "id": "marius",      "name": "Marius",   "gender": "Male",   "accent": "US", "desc": "Warm companion male"},
+    "default": {"engine": "supertonic", "id": "F1", "name": "Aria",   "gender": "Female", "accent": "US", "desc": "Default Assistant Voice"},
+    "amigo":   {"engine": "supertonic", "id": "M1", "name": "Atlas",  "gender": "Male",   "accent": "US", "desc": "Warm companion male"},
 }
 
-_VALID_POCKET_VOICES = frozenset({"alba", "marius", "javert", "cosette", "george", "anna", "michael", "eve"})
+_VALID_SUPERTONIC_VOICES = frozenset({"F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"})
 
 _PROFILE_PATH = os.path.join(_PROJECT_ROOT, "amigo_profile.json")
 if not os.path.exists(_PROFILE_PATH):
@@ -83,59 +89,58 @@ _active_stream = None
 _active_stream_lock = threading.Lock()
 _profile_mtime_tts = 0.0
 
-_pocket_model = None
-_pocket_lock = threading.Lock()
-_voice_states: dict[str, Any] = {}
+_supertonic_engine = None
+_supertonic_lock = threading.Lock()
+_supertonic_styles: dict[str, Any] = {}
 
 
-def _get_pocket_model():
-    """Loads and caches Pocket TTS (Kyutai) 24kHz offline model."""
-    global _pocket_model
-    if _pocket_model is not None:
-        return _pocket_model
-    if not _USE_POCKET:
+def _get_supertonic_engine():
+    """Loads and caches Supertonic 3 44.1kHz offline ONNX engine."""
+    global _supertonic_engine
+    if _supertonic_engine is not None:
+        return _supertonic_engine
+    if not _USE_SUPERTONIC or _SupertonicTTS is None:
         return None
 
-    with _pocket_lock:
-        if _pocket_model is not None:
-            return _pocket_model
+    with _supertonic_lock:
+        if _supertonic_engine is not None:
+            return _supertonic_engine
         try:
-            os.environ["HF_HUB_OFFLINE"] = "1"
-            from pocket_tts import TTSModel
-            _pocket_model = TTSModel.load_model()
-            logger.info("[PocketTTS] Kyutai 24kHz offline engine loaded successfully.")
-            return _pocket_model
+            _supertonic_engine = _SupertonicTTS(
+                model="supertonic-3",
+                model_dir=_SUPERTONIC_MODEL_DIR,
+                auto_download=False,
+            )
+            logger.info("[Supertonic] 44.1kHz offline ONNX engine loaded successfully.")
+            return _supertonic_engine
         except Exception as e:
-            logger.error("[PocketTTS] Failed to initialize engine: %s", e)
+            logger.error("[Supertonic] Failed to initialize engine: %s", e)
             return None
 
 
-def _resolve_pocket_voice_id(voice_name: str | None) -> str:
-    v = (voice_name or "alba").lower().strip()
-    clean_v = CURATED_VOICES.get(v, {}).get("id", v)
-    return clean_v if clean_v in _VALID_POCKET_VOICES else "alba"
+def _resolve_supertonic_voice_id(voice_name: str | None) -> str:
+    v = (voice_name or "f1").lower().strip()
+    clean_v = str(CURATED_VOICES.get(v, {}).get("id", v)).upper()
+    return clean_v if clean_v in _VALID_SUPERTONIC_VOICES else "F1"
 
 
-def _get_pocket_voice_state(voice_name: str):
-    """Retrieves or computes cached voice conditioning state."""
-    clean_v = _resolve_pocket_voice_id(voice_name)
-    cached = _voice_states.get(clean_v)
+def _get_supertonic_style(voice_id: str):
+    clean_v = _resolve_supertonic_voice_id(voice_id)
+    cached = _supertonic_styles.get(clean_v)
     if cached is not None:
         return cached
-
-    model = _get_pocket_model()
-    if model is None:
+    eng = _get_supertonic_engine()
+    if eng is None:
         return None
-
-    with _pocket_lock:
-        if clean_v in _voice_states:
-            return _voice_states[clean_v]
+    with _supertonic_lock:
+        if clean_v in _supertonic_styles:
+            return _supertonic_styles[clean_v]
         try:
-            state = model.get_state_for_audio_prompt(clean_v)
-            _voice_states[clean_v] = state
-            return state
+            style = eng.get_voice_style(clean_v)
+            _supertonic_styles[clean_v] = style
+            return style
         except Exception as e:
-            logger.error("[PocketTTS] Failed to get voice state for %s: %s", clean_v, e)
+            logger.error("[Supertonic] Failed to load voice style %s: %s", clean_v, e)
             return None
 
 
@@ -148,7 +153,7 @@ def get_available_voices() -> list[str]:
 
 
 def _get_default_voice() -> str:
-    return "alba" if _USE_POCKET else "none"
+    return "f1" if _USE_SUPERTONIC else "none"
 
 
 ACTIVE_VOICE = _get_default_voice()
@@ -245,12 +250,12 @@ def set_tts_callbacks(state_cb=None, broadcast_cb=None):
 
 
 def get_tts_engine_name() -> str:
-    if _USE_POCKET:
-        return "Pocket TTS (Kyutai 24kHz)"
+    if _USE_SUPERTONIC:
+        return "Supertonic 3 (44.1kHz)"
     return "TTS Disabled"
 
 
-def _trim_silence(samples: np.ndarray, threshold: float = 0.008, pad_samples: int = 480) -> np.ndarray:
+def _trim_silence(samples: np.ndarray, threshold: float = 0.008, pad_samples: int = 880) -> np.ndarray:
     """Trims excessive leading/trailing silence padding so consecutive chunks flow seamlessly."""
     if samples is None or len(samples) == 0:
         return samples
@@ -262,49 +267,54 @@ def _trim_silence(samples: np.ndarray, threshold: float = 0.008, pad_samples: in
     return samples[start:end]
 
 
-def _fetch_pocket_audio(
+def _fetch_supertonic_audio(
     text: str,
-    voice_id: str = "alba",
+    voice_id: str = "F1",
     stop_evt: threading.Event | None = None,
-    cached_state: Any = None,
 ) -> tuple[np.ndarray | None, int]:
-    """Generates ultra-expressive 24kHz studio audio via Pocket TTS (Kyutai Labs) with zero cloud latency."""
+    """Generates fast 44.1kHz multilingual neural speech via Supertonic 3 ONNX runtime."""
     if stop_evt and stop_evt.is_set():
-        return None, 24000
-    model = _get_pocket_model()
-    if model is None:
-        return None, 24000
-    state = cached_state if cached_state is not None else _get_pocket_voice_state(voice_id)
-    if state is None:
-        state = _get_pocket_voice_state("alba")
-    if state is None:
-        return None, 24000
+        return None, 44100
+    eng = _get_supertonic_engine()
+    if eng is None:
+        return None, 44100
+    style = _get_supertonic_style(voice_id) or _get_supertonic_style("F1")
+    if style is None:
+        return None, 44100
 
     try:
         with _tts_lock:
             if stop_evt and stop_evt.is_set():
-                return None, 24000
-            audio_tensor = model.generate_audio(state, text)
-            if audio_tensor is None or audio_tensor.numel() == 0:
-                return None, 24000
-            audio = audio_tensor.detach().cpu().numpy().astype(np.float32)
-            audio = _trim_silence(audio, pad_samples=int(0.02 * 24000))
-            return audio, 24000
+                return None, 44100
+            wav, _dur = eng.synthesize(
+                text,
+                voice_style=style,
+                lang="na",
+                silence_duration=0.12,
+            )
+            sr = int(eng.sample_rate)
+            if wav is None or wav.size == 0:
+                return None, sr
+            audio = np.asarray(wav, dtype=np.float32).squeeze()
+            if audio.ndim > 1:
+                audio = np.mean(audio, axis=0).astype(np.float32)
+            audio = _trim_silence(audio, pad_samples=int(0.02 * sr))
+            return audio, sr
     except Exception as e:
-        logger.warning("[PocketTTS] Synthesis error: %s", e)
-        return None, 24000
+        logger.warning("[Supertonic] Synthesis error: %s", e)
+        return None, 44100
 
 
 def _warmup_tts():
     def _warm():
         try:
-            if _USE_POCKET:
-                m = _get_pocket_model()
-                if m:
-                    _get_pocket_voice_state("alba")
-                    _get_pocket_voice_state("marius")
-                    _get_mastering_sos(24000)
-                    logger.info("[TTS] Pocket TTS (Kyutai 24kHz) primed and ready.")
+            if _USE_SUPERTONIC:
+                eng = _get_supertonic_engine()
+                if eng is not None:
+                    _get_supertonic_style("F1")
+                    _get_supertonic_style("M1")
+                    _get_mastering_sos(int(eng.sample_rate))
+                    logger.info("[TTS] Supertonic 3 (44.1kHz) primed and ready.")
         except Exception as e:
             logger.debug("[TTS Warmup] %s", e)
 
@@ -931,15 +941,13 @@ def _speech_worker():
             target_voice = voice_override.lower().strip() if voice_override else sync_voice_from_profile()
             default_voice = _get_default_voice()
             v_info = CURATED_VOICES.get(target_voice) or CURATED_VOICES.get(default_voice) or {}
-            voice_id = _resolve_pocket_voice_id(v_info.get("id", "alba"))
-            voice_state = _get_pocket_voice_state(voice_id) or _get_pocket_voice_state("alba")
-            fallback_state = _get_pocket_voice_state("alba") if voice_id != "alba" else voice_state
+            voice_id = _resolve_supertonic_voice_id(v_info.get("id", "F1"))
 
             clean_text = _compact_tts_text(text)
             if not clean_text:
                 continue
 
-            chunks = _split_into_safe_tts_chunks(clean_text)
+            chunks = _split_into_safe_tts_chunks(clean_text, max_chunk_len=140)
             if not chunks:
                 chunks = [clean_text]
 
@@ -951,11 +959,11 @@ def _speech_worker():
 
                 try:
                     samples = None
-                    sr = 24000
-                    if _USE_POCKET:
-                        samples, sr = _fetch_pocket_audio(chunk, voice_id, stop_evt, cached_state=voice_state)
-                        if (samples is None or len(samples) == 0) and not stop_evt.is_set() and voice_id != "alba":
-                            samples, sr = _fetch_pocket_audio(chunk, "alba", stop_evt, cached_state=fallback_state)
+                    sr = 44100
+                    if _USE_SUPERTONIC:
+                        samples, sr = _fetch_supertonic_audio(chunk, voice_id, stop_evt)
+                        if (samples is None or len(samples) == 0) and not stop_evt.is_set() and voice_id != "F1":
+                            samples, sr = _fetch_supertonic_audio(chunk, "F1", stop_evt)
 
                     if samples is not None and len(samples) > 0 and _speech_is_current(generation) and not stop_evt.is_set():
                         is_last = (idx == total_chunks - 1)

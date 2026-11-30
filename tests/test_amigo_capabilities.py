@@ -176,7 +176,7 @@ class TestToolRegistry(SafeOSTestCase):
         lower = prompt.lower()
 
         self.assertIn("open an application", lower)
-        self.assertIn("search google", lower)
+        self.assertIn("search the web", lower)
 
 
 
