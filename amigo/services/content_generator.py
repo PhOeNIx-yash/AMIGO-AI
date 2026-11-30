@@ -126,16 +126,8 @@ def _is_code_type(content_type: str) -> bool:
     return any(word in _CODE_TYPES for word in re.findall(r"[a-z]+", (content_type or "").lower()))
 
 
-_LEADING_FILLER_RE = re.compile(r"^(?:(?:into|in|inside|the|my|your|a|an)\s+)+", re.IGNORECASE)
-_TRAILING_FILLER_RE = re.compile(r"\s+(?:app|application|program)$", re.IGNORECASE)
-
-
 def _normalize_destination(destination: Any) -> str:
-    """'into the Notepad app' -> 'Notepad'; 'my clipboard' -> 'clipboard'."""
-    text = re.sub(r"\s+", " ", _clean_str(destination))
-    text = _LEADING_FILLER_RE.sub("", text)
-    text = _TRAILING_FILLER_RE.sub("", text)
-    return text.strip()
+    return " ".join(_clean_str(destination).split())
 
 
 def _display_name(name: str) -> str:
@@ -186,13 +178,7 @@ _WRITER_SYSTEM_PROMPT = (
     "You are an expert writer and assistant. Output only the requested content directly "
     "without conversational preamble, greetings to the user, or internal thinking."
 )
-_LLM_FAILURE_PREFIXES = ("i'm having trouble",)
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_PREAMBLE_RE = re.compile(
-    r"^\s*(?:(?:sure|certainly|of course|okay|ok|absolutely)[,!.]?\s+)?"
-    r"here(?:'s|\s+is|\s+are)\b[^\n]{0,120}:\s*\n+",
-    re.IGNORECASE,
-)
 _FENCE_OPEN_RE = re.compile(r"^```[\w+#.-]*[ \t]*\r?\n")
 _FENCE_CLOSE_RE = re.compile(r"\r?\n```[ \t]*$")
 _FENCE_LINE_RE = re.compile(r"^```", re.MULTILINE)
@@ -213,7 +199,7 @@ def _clean_llm_output(raw: Any, agent: Any, expect_code: bool = False) -> str:
     if not isinstance(raw, str):
         return ""
     text = raw.strip()
-    if not text or text.lower().startswith(_LLM_FAILURE_PREFIXES):
+    if not text:
         return ""
 
     strip_reasoning = getattr(agent, "_strip_reasoning", None)
@@ -226,11 +212,7 @@ def _clean_llm_output(raw: Any, agent: Any, expect_code: bool = False) -> str:
     else:
         text = _THINK_RE.sub("", text)
 
-    speaker_re = getattr(agent, "_RE_SPEAKER_PREFIX", None)
-    if speaker_re is not None:
-        text = speaker_re.sub("", text)
-
-    text = _PREAMBLE_RE.sub("", text.strip(), count=1).strip()
+    text = text.strip()
 
     if expect_code:
         blocks = _FENCED_BLOCK_RE.findall(text)
@@ -560,8 +542,8 @@ _HANDLERS: List[Tuple[Callable[[str], bool], Callable[[_RouteContext], RouteResu
 
 
 def _matches_words(*words: str) -> Callable[[str], bool]:
-    pattern = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b", re.IGNORECASE)
-    return lambda dest: bool(pattern.search(dest))
+    lowered = tuple(w.lower() for w in words)
+    return lambda dest: any(w in dest.lower() for w in lowered)
 
 
 def _destination_handler(matcher: Callable[[str], bool]):
@@ -1020,48 +1002,11 @@ def insert_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[
 # Literal typing vs. drafting
 # --------------------------------------------------------------------------- #
 
-_DRAFT_NOUNS = (
-    r"email|e-mail|letter|message|note|essay|application|poem|code|script|function|story|"
-    r"post|proposal|report|article|speech|document|summary|draft"
-)
-_DRAFT_PREPS = r"about|to|for|on|regarding|that|which|saying|explaining|asking|requesting|telling|of|from"
-# "write/draft/compose an email ..."  or  "an email to/about ..."
-_DRAFT_VERB_FORM = re.compile(
-    rf"^(?:please\s+)?(?:write|draft|compose|create|generate|prepare)\s+(?:me\s+)?(?:(?:an?|the|some)\s+)?({_DRAFT_NOUNS})\b",
-    re.IGNORECASE,
-)
-_DRAFT_ARTICLE_FORM = re.compile(rf"^an?\s+({_DRAFT_NOUNS})\s+(?:{_DRAFT_PREPS})\b", re.IGNORECASE)
-
-
-def _detect_draft_request(text: str) -> Optional[str]:
-    """Return the content type if `text` is an instruction to compose something, else None.
-
-    Deliberately strict: 'Note to self: buy milk' or 'Message received' are literal text.
-    """
-    if len(text.split()) < 3:
-        return None
-    for pattern in (_DRAFT_VERB_FORM, _DRAFT_ARTICLE_FORM):
-        match = pattern.match(text)
-        if match:
-            return match.group(1).lower()
-    return None
-
-
 def type_text(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str], Optional[Dict[str, Any]]]:
-    """Type literal text into an app, or delegate to generate_content for compose requests.
-
-    Pass {"literal": True} to force typing exactly what was given.
-    """
+    """Type literal text into an app or active window."""
     p = _as_params(params)
     text = _clean_str(p.get("text"))
     app = _normalize_destination(p.get("app"))
-
-    if text and not p.get("literal"):
-        kind = _detect_draft_request(text)
-        if kind:
-            return generate_content(
-                {"type": kind, "topic": _first_text(query, text), "destination": app}, query, spoken
-            )
 
     in_active_window = not app or app.lower() in ACTIVE_WINDOW_DESTINATIONS
     name = _display_name(app) if app else "the active window"

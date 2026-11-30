@@ -1514,29 +1514,17 @@ def control_windows_system(
     cat = (category or "").lower().strip()
     aliases = _get_category_aliases()
     canon = aliases["map"].get(cat, cat)
-    if canon == "wifi":
-        if enabled is not None:
-            return WindowsSystemController.set_radio_state("wifi", bool(enabled))
-        return WindowsSystemController.get_wifi_status()
-    if canon == "bluetooth":
-        if enabled is not None:
-            return WindowsSystemController.set_radio_state("bluetooth", bool(enabled))
-        return WindowsSystemController.get_radio_state("bluetooth")
-    if canon == "theme":
-        target_mode = mode or ("dark" if enabled is False else "light" if enabled is True else "dark")
-        return WindowsSystemController.set_color_theme(target_mode)
-    if canon == "audio":
-        return WindowsSystemController.set_audio(level=level, mute_state=(not enabled if enabled is not None else None))
-    if canon == "brightness":
-        if level is not None:
-            return WindowsSystemController.set_brightness(level)
-        return WindowsSystemController.get_brightness()
-    if canon == "settings":
-        return WindowsSystemController.open_settings_page(mode or kwargs.get("uri", ""))
-    if canon == "power":
-        power_actions = aliases["power_actions"]
-        return WindowsSystemController.system_power(cat if cat in power_actions else (mode or "sleep"))
-    return {"status": "error", "message": f"Unknown category: {category}"}
+    handlers = {
+        "wifi": lambda: WindowsSystemController.set_radio_state("wifi", bool(enabled)) if enabled is not None else WindowsSystemController.get_wifi_status(),
+        "bluetooth": lambda: WindowsSystemController.set_radio_state("bluetooth", bool(enabled)) if enabled is not None else WindowsSystemController.get_radio_state("bluetooth"),
+        "theme": lambda: WindowsSystemController.set_color_theme(mode or ("dark" if enabled is False else "light" if enabled is True else "dark")),
+        "audio": lambda: WindowsSystemController.set_audio(level=level, mute_state=(not enabled if enabled is not None else None)),
+        "brightness": lambda: WindowsSystemController.set_brightness(level) if level is not None else WindowsSystemController.get_brightness(),
+        "settings": lambda: WindowsSystemController.open_settings_page(mode or kwargs.get("uri", "")),
+        "power": lambda: WindowsSystemController.system_power(cat if cat in aliases["power_actions"] else (mode or "sleep")),
+    }
+    handler = handlers.get(canon)
+    return handler() if handler else {"status": "error", "message": f"Unknown category: {category}"}
 
 
 # --------------------------------------------------------------------------- #

@@ -5,14 +5,11 @@ Uses safe AST arithmetic evaluation for instant numbers, and the offline Local A
 
 import ast
 import operator
-import re
 
 # Lazy import to avoid circular dependency
 def _get_query_local_llm():
     from amigo.core.llm_agent import query_local_llm
     return query_local_llm
-
-_RE_ALPHA = re.compile(r"[a-zA-Z_]")
 
 # Safe arithmetic operators supported for instant calculation
 _OPERATORS = {
@@ -46,41 +43,16 @@ def _eval_safe_arithmetic(node):
     raise ValueError("Not a simple arithmetic expression")
 
 
-# Normalization mapping for common spoken math terms to standard operators
-_SPOKEN_MATH_MAP = [
-    (re.compile(r"\b(?:what is|calculate|solve|evaluate|how much is|tell me)\b", re.I), ""),
-    (re.compile(r"\bmultiplied\s+by\b", re.I), "*"),
-    (re.compile(r"\bdivided\s+by\b", re.I), "/"),
-    (re.compile(r"\b(?:to\s+the\s+)?power\s+of\b", re.I), "**"),
-    (re.compile(r"\btimes\b", re.I), "*"),
-    (re.compile(r"\binto\b", re.I), "*"),
-    (re.compile(r"\bplus\b", re.I), "+"),
-    (re.compile(r"\bminus\b", re.I), "-"),
-    (re.compile(r"\bover\b", re.I), "/"),
-    (re.compile(r"\bmod\b", re.I), "%"),
-    (re.compile(r"(?<=\d)\s*[xX]\s*(?=\d)"), " * "),
-    (re.compile(r"\^"), "**"),
-]
-
-
 def Calc(query, speak=None):
     """
-    Calculates math queries using safe AST arithmetic evaluation for instant expressions,
-    and the local AI model only for complex word-based / advanced reasoning problems.
-    Zero API keys, zero hardcoding.
+    Calculates math queries using safe AST arithmetic evaluation for expressions,
+    and the local AI model for natural language & advanced reasoning problems.
     """
-    term = str(query).strip().replace("Amigo", "").replace("amigo", "").strip()
+    term = str(query).strip()
 
-    # Step 1 (Ponytail: Stdlib first): Normalize spoken operators to arithmetic symbols
-    clean_expr = term
-    for pattern, repl in _SPOKEN_MATH_MAP:
-        clean_expr = pattern.sub(repl, clean_expr)
-    clean_expr = clean_expr.strip()
-
-    # Step 2: Try fast-path AST evaluation if no alphabetic characters remain
     try:
-        if clean_expr and not _RE_ALPHA.search(clean_expr):
-            parsed = ast.parse(clean_expr, mode="eval")
+        if term:
+            parsed = ast.parse(term, mode="eval")
             res = _eval_safe_arithmetic(parsed.body)
             if isinstance(res, (int, float)):
                 if isinstance(res, float) and res.is_integer():
@@ -96,9 +68,8 @@ def Calc(query, speak=None):
                     speak(result_str)
                 return res_str
     except Exception:
-        pass  # Not a simple arithmetic expression — fall through to LLM reasoning
+        pass
 
-    # Step 3: LLM Fallback (Only reached for true natural-language reasoning / word problems)
     prompt = f"Calculate the exact numerical result for the mathematical problem: {term}. Provide a direct, concise spoken answer with the final result."
     ai_answer = _get_query_local_llm()(prompt)
 

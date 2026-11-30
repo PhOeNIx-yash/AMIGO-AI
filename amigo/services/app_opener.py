@@ -19,10 +19,6 @@ from typing import Dict, List, Optional, Tuple
 
 _USER_HOME = os.path.expanduser("~")
 
-_NOISE_WORDS = frozenset({
-    "app", "application", "program", "software", "the", "open", "launch", "start", "me", "a", "an",
-})
-
 _SKIP_EXE = frozenset({
     "uninstall", "uninst", "setup", "installer", "updater", "update",
     "crash", "report", "helper", "service", "agent", "squirrel",
@@ -33,12 +29,6 @@ _SKIP_DIRS = frozenset({
     "node_modules", ".git", "__pycache__", ".venv", "venv",
     "temp", "tmp", "cache", "logs", "appdata", "programdata",
     "scratch", "rag_data",
-})
-
-_CLEAN_WORDS = frozenset({
-    "can", "could", "would", "please", "find", "search", "locate", "look", "show", "get", "open", "where",
-    "file", "files", "document", "documents", "name", "named", "called", "me", "my", "your", "a", "an", "the",
-    "for", "in", "on", "at", "to", "from", "with", "about", "of", "by", "is", "was", "are",
 })
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -210,9 +200,6 @@ def _src_uninstall_registry() -> Dict[str, str]:
                             target_exe = icon_path.split(",")[0].strip('"').strip()
                             if target_exe.lower().endswith(".exe") and os.path.isfile(target_exe):
                                 out[clean_name] = target_exe
-                                simple = re.sub(r"\b(?:workplace|desktop|client|app|edition|community|professional)\b", "", clean_name).strip()
-                                if simple and simple != clean_name:
-                                    out[simple] = target_exe
                         elif install_loc and os.path.isdir(install_loc):
                             for exe in glob.glob(os.path.join(install_loc, "*.exe")) + glob.glob(os.path.join(install_loc, "bin", "*.exe")):
                                 stem = os.path.splitext(os.path.basename(exe))[0].lower()
@@ -444,7 +431,7 @@ def refresh_file_index() -> None:
 
 
 def _normalize(name: str) -> str:
-    return " ".join(t for t in name.lower().split() if t not in _NOISE_WORDS).strip()
+    return " ".join(name.lower().split()).strip()
 
 
 def _find_best_app(query: str) -> Tuple[Optional[str], Optional[str]]:
@@ -524,7 +511,7 @@ _RE_FILE_NON_WORD = re.compile(r"[^\w\s.-]")
 
 def _clean_file_keywords(query: str) -> List[str]:
     clean = _RE_FILE_NON_WORD.sub(" ", query.lower()).strip()
-    return [t for t in clean.split() if t not in _CLEAN_WORDS and len(t) >= 2]
+    return [t for t in clean.split() if len(t) >= 2]
 
 
 
@@ -628,11 +615,9 @@ def find_files(query: str, max_results: int = 5) -> Tuple[List[str], str]:
 
 def open_folder(folder_name: str) -> Tuple[bool, str]:
     """Opens a user folder or File Explorer in Windows with OneDrive path resolution."""
-    raw = (folder_name or "").lower().strip()
-    clean = re.sub(r"\b(?:folder|directory|my|open|show)\b", "", raw).strip()
+    clean = _normalize(folder_name or "")
 
-    # 1. File Explorer / Windows Explorer / This PC
-    if clean in ("windows explorer", "file explorer", "explorer", "this pc", "my computer", "pc", "") or "explorer" in raw:
+    if not clean or clean in ("explorer", "file explorer", "windows explorer"):
         try:
             subprocess.Popen(["explorer.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return True, "Opening File Explorer."
@@ -757,11 +742,6 @@ def open_windows_app(app_name: str) -> bool:
     if clean.startswith("http://") or clean.startswith("https://"):
         webbrowser.open(clean)
         return True
-
-    if "folder" in clean or any(f in clean for f in ("download", "desktop", "document", "picture", "music", "video")):
-        ok, _ = open_folder(app_name)
-        if ok:
-            return True
 
     clean_target = _normalize(clean) or clean
 

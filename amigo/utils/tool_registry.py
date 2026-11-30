@@ -103,22 +103,6 @@ _RAG_CONTEXT_SCORE_THRESHOLD = _env_float("AMIGO_RAG_SCORE_THRESHOLD", 0.35)
 _MEMORY_SCORE_THRESHOLD = _env_float("AMIGO_MEMORY_SCORE_THRESHOLD", 0.40)
 
 
-# ── Pydantic v2 Routing Models ─────────────────────────────────
-
-class ToolCallModel(BaseModel):
-    model_config = ConfigDict(extra="allow", populate_by_name=True)
-
-    tool: str = Field(min_length=1)
-    params: dict[str, Any] = Field(default_factory=dict)
-    speak: str = ""
-
-
-class ActionPlanModel(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    actions: list[ToolCallModel] = Field(default_factory=list)
-
-
 # ── Safe Lazy Forwarders (Prevents Circular Imports with llm_agent) ──────────
 
 def get_ai_response(*args, **kwargs):
@@ -738,8 +722,14 @@ def _tool_web_search(params, query, spoken):
     except Exception as exc:
         logger.debug("[Web Search] Tool anim start skipped: %s", exc)
 
+    detailed = bool(params.get("detailed"))
     try:
-        search_response = search_web(target, max_results=6, fetch_content=False, fast_mode=True)
+        search_response = search_web(
+            target,
+            max_results=4 if detailed else 6,
+            fetch_content=detailed,
+            fast_mode=not detailed,
+        )
     except Exception as exc:
         logger.debug("[Web Search] search_web failed: %s", exc)
         if tool_id:
@@ -2825,14 +2815,12 @@ TOOL_DEFINITIONS = [
         },
     ),
     _tool(
-        "chat",
-        "General knowledge, explanations, comparisons, reasoning, conversation, or clarifying questions.",
-        {"response": _p("string", "Direct spoken reply")},
-    ),
-    _tool(
         "web_search",
-        "Search the web for current news, live information, or online research.",
-        {"query": _p("string", "Search query")},
+        "Search the web for current news, recent release dates, live facts, song lyrics, exact quotes, or any specific external information.",
+        {
+            "query": _p("string", "Search query"),
+            "detailed": _p("boolean", "True when full page text is needed rather than brief search snippets"),
+        },
         ["query"],
     ),
     _tool(
@@ -2959,9 +2947,80 @@ _TOOL_ALIAS_MAP = {
     for td in TOOL_DEFINITIONS
     for alias, defaults in (td.get("tool_aliases") or {}).items()
 }
-_TOOLS_BLOCK_CACHE: str | None = None
-_MASTER_PROMPT_CACHE: str | None = None
+_CORE_OPENAI_TOOLS_CACHE: list[dict] | None = None
+_NATIVE_PROMPT_CACHE: str | None = None
 _TOOL_SCHEMA_MAP: dict[str, dict] = {}
+
+_CORE_TOOL_NAMES = (
+    "web_search",
+    "show_images",
+    "play_youtube",
+    "open_app",
+    "close_app",
+    "media_control",
+    "set_volume",
+    "time_date",
+    "get_weather",
+    "document_qa",
+    "find_file",
+    "open_file",
+    "take_screenshot",
+    "read_screen",
+    "set_timer",
+    "set_reminder",
+    "memory_recall",
+    "system_status",
+    "window_mgmt",
+)
+
+_TOOL_GROUPS: dict[str, tuple[str, ...]] = {
+    "system": (
+        "power_control", "open_settings", "control_windows_system",
+        "empty_recycle_bin", "set_brightness",
+    ),
+    "windows_ui": (
+        "act_in_app", "read_window", "screen_pen_annotate", "screen_pen_guide",
+        "type_text", "press_key",
+    ),
+    "email_calendar": ("get_calendar", "read_emails", "unread_emails", "draft_email"),
+    "writing": (
+        "summarize_document", "generate_content", "regenerate_content",
+        "revert_content", "insert_content", "get_clipboard",
+    ),
+    "reminders": (
+        "list_reminders", "cancel_reminder", "snooze_reminder",
+        "start_focus_mode", "morning_briefing",
+    ),
+    "settings_voice": (
+        "change_setting", "get_setting", "open_history", "manage_voices",
+        "stop", "exit", "confirm_action", "cancel_action",
+    ),
+    "finance": ("stock_quote", "open_website"),
+}
+
+_OPEN_MORE_TOOLS_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "open_more_tools",
+        "description": (
+            "Load specialized tools for a domain not in the core list: "
+            "system (power, brightness, windows, settings), windows_ui (click, type, shortcuts, read window, screen pen), "
+            "email_calendar (calendar, emails, draft), writing (summarize, generate, clipboard), "
+            "reminders (list/cancel/snooze, focus mode, briefing), settings_voice (voice, preferences, history), "
+            "or finance (stock quotes, open website)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "system | windows_ui | email_calendar | writing | reminders | settings_voice | finance",
+                }
+            },
+            "required": ["category"],
+        },
+    },
+}
 
 
 def register_tool(
@@ -2971,7 +3030,7 @@ def register_tool(
     parameters: dict | None = None,
     required: list | None = None,
 ) -> None:
-    global _TOOLS_BLOCK_CACHE, _MASTER_PROMPT_CACHE, _TOOL_SCHEMA_MAP
+    global _CORE_OPENAI_TOOLS_CACHE, _NATIVE_PROMPT_CACHE, _TOOL_SCHEMA_MAP
     entry = _tool(name, description, parameters or {}, required or [])
     with _state_lock:
         for idx, item in enumerate(TOOL_DEFINITIONS):
@@ -2982,49 +3041,60 @@ def register_tool(
             TOOL_DEFINITIONS.append(entry)
         UI_TOOL_HANDLERS[name] = handler
         VALID_TOOL_NAMES.add(name)
-        _TOOLS_BLOCK_CACHE = None
-        _MASTER_PROMPT_CACHE = None
+        _CORE_OPENAI_TOOLS_CACHE = None
+        _NATIVE_PROMPT_CACHE = None
         _TOOL_SCHEMA_MAP = {}
 
 
-def _tools_block() -> str:
-    global _TOOLS_BLOCK_CACHE
+def _to_openai_tool(td: dict) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": td["name"],
+            "description": td.get("description", ""),
+            "parameters": td.get("parameters", {"type": "object", "properties": {}}),
+        },
+    }
+
+
+def get_core_openai_tools() -> list[dict[str, Any]]:
+    global _CORE_OPENAI_TOOLS_CACHE
     with _state_lock:
-        if _TOOLS_BLOCK_CACHE is None:
-            rows = []
-            for t in TOOL_DEFINITIONS:
-                props = (t.get("parameters") or {}).get("properties") or {}
-                req = set((t.get("parameters") or {}).get("required") or [])
-                sig = ", ".join(f"{k}*" if k in req else k for k in props)
-                rows.append(f"- {t['name']}({sig}): {t['description']}")
-            _TOOLS_BLOCK_CACHE = "\n".join(rows)
-        return _TOOLS_BLOCK_CACHE
+        if _CORE_OPENAI_TOOLS_CACHE is None:
+            by_name = {t["name"]: t for t in TOOL_DEFINITIONS}
+            tools = [_to_openai_tool(by_name[n]) for n in _CORE_TOOL_NAMES if n in by_name]
+            tools.append(_OPEN_MORE_TOOLS_SCHEMA)
+            _CORE_OPENAI_TOOLS_CACHE = tools
+        return list(_CORE_OPENAI_TOOLS_CACHE)
 
 
-_MASTER_SYSTEM_PROMPT = """You are Amigo, a fast voice and desktop AI assistant on Windows.
+def _openai_tools_for_groups(categories: list[str]) -> list[dict[str, Any]]:
+    wanted: set[str] = set()
+    for cat in categories:
+        wanted.update(_TOOL_GROUPS.get(cat.strip().lower(), ()))
+    return [_to_openai_tool(t) for t in TOOL_DEFINITIONS if t["name"] in wanted]
 
-CORE PRINCIPLES:
-1. Map the user's intent to the best single tool or ordered sequence of tools in TOOLS AVAILABLE.
-2. Chain multi-step requests using "$prev" for prior step output when needed.
-3. Ground parameters strictly in the user's request, context, or conversation history; never fabricate targets.
-4. Use `document_qa` for questions about local/indexed files; use `summarize_document` for full-document summaries; use `chat` for explanations, comparisons, and general Q&A (never chain `chat` with `screen_pen_annotate`, and never expose internal tool names or JSON/schema terms in spoken replies).
-5. Output ONLY valid JSON: {"actions": [{"tool": "<tool_name>", "params": {...}}]}. When tool is "chat" (and no external document/web fetch is needed), ALWAYS write your complete, natural reply inside params.response so no second pass is needed.
 
-TOOLS AVAILABLE:
-<<TOOLS>>
+_NATIVE_AGENT_SYSTEM_PROMPT = """You are Amigo, a capable voice and desktop AI assistant on Windows.
+
+Rules:
+- Use native tool calls whenever an action, device control, local file lookup, or external/live information (news, release dates, song lyrics, exact quotes, weather) is needed.
+- If a specialized tool is not in your current tool list (system power/brightness, UI clicking/typing, email/calendar, writing/clipboard, reminders management, voice/settings, stocks/websites), call `open_more_tools` with the matching category first.
+- Never fabricate song lyrics, exact quotes, release dates, or unverified facts — call `web_search` instead, or state clearly that you cannot verify them.
+- Never mention internal tool names or schemas to the user; if no tool is needed, reply directly in natural plain text.
 """
 
 
-def get_static_master_prompt() -> str:
-    global _MASTER_PROMPT_CACHE
+def get_native_agent_prompt() -> str:
+    global _NATIVE_PROMPT_CACHE
     with _state_lock:
-        if _MASTER_PROMPT_CACHE is None:
-            _MASTER_PROMPT_CACHE = _MASTER_SYSTEM_PROMPT.replace("<<TOOLS>>", _tools_block())
-        return _MASTER_PROMPT_CACHE
+        if _NATIVE_PROMPT_CACHE is None:
+            _NATIVE_PROMPT_CACHE = _NATIVE_AGENT_SYSTEM_PROMPT
+        return _NATIVE_PROMPT_CACHE
 
 
 def build_agent_system_prompt(query: str = "", conversation_history: list | None = None) -> str:
-    prefix = get_static_master_prompt()
+    prefix = get_native_agent_prompt()
     state_lines = []
     if pending := _pending_confirmation_line():
         state_lines.append(pending)
@@ -3037,132 +3107,79 @@ def build_agent_system_prompt(query: str = "", conversation_history: list | None
     return f"{prefix}\n\nACTIVE STATE:\n" + "\n".join(state_lines) if state_lines else prefix
 
 
-def _build_router_messages(query: str, conversation_history: list | None = None) -> list[dict]:
-    messages: list[dict] = [{"role": "system", "content": get_static_master_prompt()}]
-    messages.extend(build_unified_history_messages(conversation_history=conversation_history, max_turns=3, for_router=True))
+def _build_native_agent_messages(query: str, conversation_history: list | None = None) -> list[dict]:
+    messages: list[dict] = [{"role": "system", "content": get_native_agent_prompt()}]
+    messages.extend(build_unified_history_messages(conversation_history=conversation_history, max_turns=4, for_router=True))
     pending = _pending_confirmation_line()
     runtime_ctx = build_turn_runtime_context(query, pending_confirmation=pending)
-    user_payload = (
-        f"{runtime_ctx}\n\nUser Question: {query}\n[Mode: Voice | Output: JSON]"
-        if runtime_ctx
-        else f"{query}\n[Mode: Voice | Output: JSON]"
-    )
+    user_payload = f"{runtime_ctx}\n\nUser Question: {query}" if runtime_ctx else query
     messages.append({"role": "user", "content": user_payload})
     return messages
 
 
-_JSON_DECODER = json.JSONDecoder()
-_ROUTER_STOP = ["<|endoftext|>", "<｜end of sentence｜>", "<|im_end|>", "<|im_start|>", "<eos>", "<turn|>", "<|turn|>"]
-
-
-def _clean_json_text(text: str) -> str:
-    from amigo.core.llm_agent import _strip_reasoning
-    clean, _ = _strip_reasoning(text)
-    clean = re.sub(r"```(?:json)?\s*", "", clean).replace("```", "").strip()
-    clean = re.sub(r",\s*([\]}])", r"\1", clean)
-    return clean
-
-
-def _iter_json_objects(text: str):
-    pos = 0
-    while True:
-        start = text.find("{", pos)
-        if start == -1:
-            return
+def _coerce_param_value(raw_val: str, prop_schema: dict | None) -> Any:
+    val = raw_val.strip()
+    if not prop_schema:
+        return val
+    ptype = prop_schema.get("type")
+    if ptype == "boolean":
+        return val.lower() in ("true", "1", "yes")
+    if ptype == "integer":
         try:
-            obj, end = _JSON_DECODER.raw_decode(text, start)
-        except json.JSONDecodeError:
-            pos = start + 1
-            continue
-        yield start, end, obj
-        pos = end
-
-
-def _coerce_params(raw: Any) -> dict:
-    if isinstance(raw, str):
+            return int(val)
+        except ValueError:
+            return val
+    if ptype == "number":
         try:
-            raw = json.loads(raw)
+            return float(val)
+        except ValueError:
+            return val
+    if ptype in ("array", "object") or val.startswith(("[", "{")):
+        try:
+            return json.loads(val)
         except Exception:
-            return {}
-    return {k: v for k, v in raw.items() if k != "confirmed"} if isinstance(raw, dict) else {}
+            return val
+    return val
 
 
-def _call_from_obj(obj: Any) -> list[dict]:
-    if not isinstance(obj, dict):
-        return []
-    if "actions" in obj:
-        try:
-            validated = ActionPlanModel.model_validate(obj)
-            calls: list[dict] = []
-            for item in validated.actions:
-                calls.extend(_call_from_obj(item.model_dump()))
-            return calls
-        except ValidationError:
-            pass
-    tool_cand = obj.get("tool") or obj.get("action") or obj.get("name")
-    if not isinstance(tool_cand, str):
-        return []
-    t_name = re.sub(r"\([^)]*\)$", "", tool_cand.strip()).strip().lower()
-    if t_name not in VALID_TOOL_NAMES:
-        return []
-    params = _coerce_params(obj.get("params") or obj.get("arguments") or obj.get("parameters") or {})
-    speak = obj.get("speak") or (params.get("reply") or params.get("response") if t_name == "chat" else "")
-    if t_name == "chat":
-        reply_val = params.get("reply") or params.get("response") or speak
-        if reply_val:
-            params["response"] = reply_val
-            params["reply"] = reply_val
-            speak = reply_val
-    return [{"tool": t_name, "params": params, "speak": speak if isinstance(speak, str) else ""}]
-
-
-def _parse_tool_calls(response: str) -> list[dict]:
+def _parse_native_tool_calls(response: str) -> tuple[list[dict], str]:
+    """Parses Qwen 3.5 native <tool_call><function=...>...</function></tool_call> output."""
     calls: list[dict] = []
+    if not response:
+        return calls, ""
 
-    for m in re.finditer(r'<invoke\s+name=["\']([^"\']+)["\']\s*>([\s\S]*?)</invoke>', response, flags=re.I):
-        fn_name = m.group(1).strip().lower()
-        params = {
-            p.group(1).strip(): p.group(2).strip()
-            for p in re.finditer(r'<parameter\s+name=["\']([^"\']+)["\']\s*>([\s\S]*?)</parameter>', m.group(2), flags=re.I)
-        }
-        if fn_name in VALID_TOOL_NAMES:
-            calls.append({"tool": fn_name, "params": params, "speak": ""})
-
-    xml_blocks = re.findall(
-        r'<(?:tool_call|invoke|function_call)(?:[^>]*)>([\s\S]*?)</(?:tool_call|invoke|function_call)>',
-        response,
-        flags=re.I,
-    )
+    xml_blocks = re.findall(r'<tool_call(?:[^>]*)>([\s\S]*?)</tool_call>', response, flags=re.I)
     for block in xml_blocks:
         block_str = block.strip()
-        if "{" in block_str:
-            for _, _, obj in _iter_json_objects(block_str):
-                calls.extend(_call_from_obj(obj))
-        fn_match = re.search(r'<function=([a-zA-Z0-9_]+)(?:\((.*?)\)+)?>?([\s\S]*?)</function>', block_str, flags=re.I)
+        fn_match = re.search(r'<function=([a-zA-Z0-9_]+)\s*>([\s\S]*?)</function>', block_str, flags=re.I)
         if fn_match:
             fn_name = fn_match.group(1).strip().lower()
-            inline_args = fn_match.group(2) or ""
-            body = fn_match.group(3) or ""
-            params = {
-                k.strip(): v.strip()
-                for k, v in re.findall(r'([a-zA-Z0-9_]+)\s*=\s*["\']([^"\']*)["\']', inline_args)
-            }
-            for p in re.finditer(r'<parameter=([a-zA-Z0-9_]+)>\s*([\s\S]*?)\s*</parameter>', body, flags=re.I):
-                params[p.group(1).strip()] = p.group(2).strip()
-            if fn_name in VALID_TOOL_NAMES:
+            body = fn_match.group(2) or ""
+            schema = get_tool_schema(fn_name)
+            props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+            params: dict[str, Any] = {}
+            for p in re.finditer(r'<parameter=([a-zA-Z0-9_]+)\s*>([\s\S]*?)</parameter>', body, flags=re.I):
+                k = p.group(1).strip()
+                params[k] = _coerce_param_value(p.group(2), props.get(k))
+            if fn_name == "open_more_tools" or fn_name in VALID_TOOL_NAMES:
                 calls.append({"tool": fn_name, "params": params, "speak": ""})
+        elif "{" in block_str:
+            try:
+                obj = json.loads(block_str)
+                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                    fn_name = obj["name"].strip().lower()
+                    args = obj.get("arguments") or obj.get("params") or {}
+                    if isinstance(args, str):
+                        args = json.loads(args)
+                    if fn_name == "open_more_tools" or fn_name in VALID_TOOL_NAMES:
+                        calls.append({"tool": fn_name, "params": args if isinstance(args, dict) else {}, "speak": ""})
+            except Exception:
+                pass
 
-    clean = _clean_json_text(response)
-    for _, _, obj in _iter_json_objects(clean):
-        calls.extend(_call_from_obj(obj))
-
-    deduped: list[dict] = []
-    for c in calls:
-        if c["tool"] in VALID_TOOL_NAMES and (
-            not deduped or not (c["tool"] == deduped[-1]["tool"] and c.get("params") == deduped[-1].get("params"))
-        ):
-            deduped.append(c)
-    return deduped
+    non_tool = re.sub(r'<tool_call(?:[^>]*)>[\s\S]*?</tool_call>', "", response, flags=re.I).strip()
+    from amigo.core.llm_agent import _strip_reasoning
+    non_tool, _ = _strip_reasoning(non_tool)
+    return calls, _clean_final_dialogue(non_tool)
 
 
 def _clean_final_dialogue(text: str) -> str:
@@ -3171,36 +3188,6 @@ def _clean_final_dialogue(text: str) -> str:
     from amigo.core.llm_agent import _strip_reasoning
     clean, _ = _strip_reasoning(text)
     return clean
-
-
-def _extract_final_response(response: str, tool_calls: list) -> str:
-    clean = _clean_json_text(response)
-    for _, _, obj in _iter_json_objects(clean):
-        if isinstance(obj, dict):
-            for key in ("response", "speak", "reply"):
-                if isinstance(obj.get(key), str) and obj[key].strip():
-                    return _clean_final_dialogue(obj[key])
-            if isinstance(obj.get("actions"), list):
-                for act in obj["actions"]:
-                    if isinstance(act, dict):
-                        p = act.get("params") or {}
-                        for key in ("response", "reply", "speak"):
-                            if isinstance(p.get(key), str) and p[key].strip():
-                                return _clean_final_dialogue(p[key])
-
-    non_tool = re.sub(
-        r'<(?:tool_call|invoke|function_call)(?:[^>]*)>[\s\S]*?</(?:tool_call|invoke|function_call)>',
-        "",
-        clean,
-        flags=re.I,
-    ).strip()
-    non_tool = re.sub(r"```(?:json|xml)?\s*", "", non_tool).replace("```", "").strip()
-    from amigo.core.llm_agent import _strip_reasoning
-    non_tool, _ = _strip_reasoning(non_tool)
-
-    if not tool_calls and non_tool and not non_tool.startswith(("{", "[")):
-        return _clean_final_dialogue(non_tool)
-    return ""
 
 
 def _chat_action(text: str = "") -> dict:
@@ -3474,33 +3461,62 @@ def _build_clarification_action(query: str, tool_calls: list[dict]) -> tuple[lis
 
 
 def _route_with_llm(query: str, conversation_history: list | None = None) -> tuple[list[dict], str]:
-    messages = _build_router_messages(query, conversation_history=conversation_history)
-    try:
-        response = query_local_llm(
-            messages,
-            system_prompt="",
-            max_tokens=_ROUTE_MAX_TOKENS,
-            temperature=0.0,
-            repeat_penalty=1.0,
-            thinking=False,
-            sanitize=False,
-            stop=_ROUTER_STOP,
-            raise_on_error=True,
-        )
-    except Exception as e:
-        logger.error("[Tool Registry] Routing failed: %s", e)
-        msg = "I ran into a problem understanding that. Could you try again?"
-        return [_chat_action(msg)], msg
+    messages = _build_native_agent_messages(query, conversation_history=conversation_history)
+    active_tools = get_core_openai_tools()
+    loaded_names = {t["function"]["name"] for t in active_tools}
+    response = ""
+    tool_calls: list[dict] = []
+    plain_text = ""
 
-    tool_calls = _parse_tool_calls(response)
+    for _hop in range(3):
+        try:
+            response = query_local_llm(
+                messages,
+                system_prompt="",
+                max_tokens=_ROUTE_MAX_TOKENS,
+                temperature=0.0,
+                repeat_penalty=1.15,
+                thinking=False,
+                sanitize=False,
+                tools=active_tools,
+                tool_choice="auto",
+                raise_on_error=True,
+            )
+        except Exception as e:
+            logger.error("[Native Agent] Routing failed: %s", e)
+            msg = "I ran into a problem understanding that. Could you try again?"
+            return [_chat_action(msg)], msg
+
+        tool_calls, plain_text = _parse_native_tool_calls(response)
+        expand_cats = [
+            _as_str((c.get("params") or {}).get("category"))
+            for c in tool_calls
+            if c.get("tool") == "open_more_tools"
+        ]
+        if expand_cats:
+            extra_tools = [t for t in _openai_tools_for_groups(expand_cats) if t["function"]["name"] not in loaded_names]
+            for t in extra_tools:
+                loaded_names.add(t["function"]["name"])
+                active_tools.append(t)
+            active_tools = [t for t in active_tools if t["function"]["name"] != "open_more_tools"]
+            messages.append({"role": "assistant", "content": response})
+            messages.append({
+                "role": "tool",
+                "content": f"Loaded tools for {', '.join(expand_cats)}: {', '.join(t['function']['name'] for t in extra_tools) or 'none'}. Now call the exact tool.",
+            })
+            continue
+        break
+
+    tool_calls = [c for c in tool_calls if c.get("tool") != "open_more_tools"]
+    _normalize_tool_calls(tool_calls, plain_text)
     schema_errors = _validate_action_plan(tool_calls)
 
     if schema_errors and tool_calls:
         repair_msg = (
-            "Your previous action plan had validation errors:\n"
+            "Your previous tool call had validation errors:\n"
             + "\n".join(f"- {e}" for e in schema_errors)
             + f"\nOriginal user query: '{query}'\n"
-            "Output a corrected JSON action plan."
+            "Call the tool again with valid parameters."
         )
         try:
             repair_response = query_local_llm(
@@ -3508,33 +3524,33 @@ def _route_with_llm(query: str, conversation_history: list | None = None) -> tup
                 system_prompt="",
                 max_tokens=_REPAIR_MAX_TOKENS,
                 temperature=0.0,
-                repeat_penalty=1.0,
+                repeat_penalty=1.15,
                 thinking=False,
                 sanitize=False,
-                stop=_ROUTER_STOP,
+                tools=active_tools,
+                tool_choice="auto",
                 raise_on_error=False,
             )
-            repaired_calls = _parse_tool_calls(repair_response)
+            repaired_calls, repaired_text = _parse_native_tool_calls(repair_response)
+            repaired_calls = [c for c in repaired_calls if c.get("tool") != "open_more_tools"]
+            _normalize_tool_calls(repaired_calls, repaired_text)
             repaired_errors = _validate_action_plan(repaired_calls)
             if repaired_calls and not repaired_errors:
                 tool_calls = repaired_calls
-                response = repair_response
+                plain_text = repaired_text
                 schema_errors = []
             else:
                 schema_errors = repaired_errors
         except Exception as repair_err:
-            logger.warning("[Tool Registry] Repair re-prompt error: %s", repair_err)
+            logger.warning("[Native Agent] Repair re-prompt error: %s", repair_err)
 
     if schema_errors:
-        logger.warning("[Tool Registry] Action plan invalid: %s", schema_errors)
+        logger.warning("[Native Agent] Action plan invalid: %s", schema_errors)
         return _build_clarification_action(query, tool_calls)
 
-    final_response = _extract_final_response(response, tool_calls)
-    _normalize_tool_calls(tool_calls, final_response)
-
     if tool_calls:
-        return tool_calls, final_response
-    return [_chat_action(final_response)], final_response
+        return tool_calls, ""
+    return [_chat_action(plain_text)], plain_text
 
 
 def get_agent_actions(query: str, conversation_history: list | None = None) -> tuple[list[dict], str]:

@@ -221,7 +221,6 @@ _internet_status_cache: dict[str, Any] = {
     "timestamp": 0.0,
 }
 
-_RE_SPEAKER_PREFIX = re.compile(r"^(Amigo|Assistant|AI):\s*", flags=re.IGNORECASE)
 _RE_THINK_OPEN = re.compile(r"<think>", flags=re.IGNORECASE)
 _RE_THINK_CLOSE = re.compile(r"</think>", flags=re.IGNORECASE)
 
@@ -240,6 +239,7 @@ _STATIC_VOICE_SYSTEM_PROMPT = (
     "- Never mention internal tool names, function names, commands with underscores, or system schemas in your responses; speak naturally.\n"
     "- Never deflect with multi-choice question menus. Answer directly with what you know.\n"
     "- Never claim you opened, launched, changed, or executed an OS/file/app action unless a tool actually ran and reported that result.\n"
+    "- Never invent, guess, or repeat fabricated song lyrics, verbatim quotes, statistics, or unverified facts. If you do not know exact lyrics or facts with certainty, say honestly that you cannot verify them.\n"
     "- Only reference 'available documents' or 'in your files' if the user specifically asked about their personal files.\n"
     "- For riddles, physics puzzles, and logical word problems, reason carefully through physical space, geometry, and real-world mechanics before giving the direct answer.\n"
     "- Resolve pronouns ('it', 'that', 'they', 'he', 'she', 'there') and follow-up questions naturally from conversation history and active environment state."
@@ -606,7 +606,7 @@ def get_sampling_params() -> dict[str, float]:
         "temperature": 0.3 if creative else 0.15,
         "top_p": 0.95,
         "min_p": 0.05,
-        "repeat_penalty": 1.05,
+        "repeat_penalty": 1.15,
     }
 
 
@@ -875,20 +875,21 @@ def init_local_llm(force_reload: bool = False):
 
 
 def warmup_router_prefix() -> float:
-    """Pre-evaluates the static router prefix into KV cache so first turn is fast."""
-    from amigo.utils.tool_registry import _ROUTER_STOP, get_static_master_prompt
+    """Pre-evaluates the static native-agent prompt + core tools into KV cache."""
+    from amigo.utils.tool_registry import get_core_openai_tools, get_native_agent_prompt
 
     t0 = time.perf_counter()
     init_local_llm()
     try:
         query_local_llm(
-            [{"role": "system", "content": get_static_master_prompt()}, {"role": "user", "content": "hi"}],
+            [{"role": "system", "content": get_native_agent_prompt()}, {"role": "user", "content": "hi"}],
             system_prompt="",
             max_tokens=1,
             temperature=0.0,
             thinking=False,
             sanitize=False,
-            stop=_ROUTER_STOP,
+            tools=get_core_openai_tools(),
+            tool_choice="auto",
         )
     except Exception as e:
         logger.warning("[Local AI Engine] Prefix warm-up failed: %s", e)
@@ -990,7 +991,7 @@ def _strip_reasoning(text: str, fallback_to_thought: bool = False) -> tuple[str,
             if t:
                 thoughts.append(t)
 
-    clean = _RE_SPEAKER_PREFIX.sub("", clean).strip()
+    clean = clean.strip()
     if not clean and fallback_to_thought and thoughts:
         clean = thoughts[-1]
     return clean, "\n".join(thoughts)
@@ -1068,6 +1069,8 @@ def query_local_llm(
     min_p: float | None = None,
     non_blocking: bool = False,
     response_format: dict[str, Any] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
 ) -> str:
     llm = init_local_llm()
     if not llm:
@@ -1088,6 +1091,9 @@ def query_local_llm(
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
+        if tools is not None:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = tool_choice or "auto"
 
         if non_blocking:
             if not _inference_lock.acquire(blocking=False):
@@ -1120,7 +1126,21 @@ def query_local_llm(
 
         if not isinstance(res, dict):
             raise TypeError("LLM returned stream for non-streaming query")
-        output = (res["choices"][0]["message"]["content"] or "").strip()
+        msg = res["choices"][0]["message"]
+        output = (msg.get("content") or "").strip()
+        if not output and isinstance(msg.get("tool_calls"), list):
+            parts = []
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") or {}
+                fn_name = fn.get("name", "")
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                except Exception:
+                    args = {}
+                param_xml = "".join(f"\n<parameter={k}>\n{v}\n</parameter>" for k, v in args.items())
+                parts.append(f"<tool_call>\n<function={fn_name}>{param_xml}\n</function>\n</tool_call>")
+            output = "\n".join(parts)
         clean = _RE_SPEAKER_PREFIX.sub("", output).strip()
         return (sanitize_for_tts(clean) or clean) if sanitize else clean
     except Exception as e:
@@ -1235,7 +1255,6 @@ def query_local_llm_stream(
 
 
 _RE_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
-_RE_ABBREV = re.compile(r"\b(mr|mrs|ms|dr|vs|eg|ie|etc|prof|sr|jr|st)\.$", re.I)
 
 
 def stream_sentence_chunks(
@@ -1285,14 +1304,12 @@ def stream_sentence_chunks(
         if len(splits) > 1:
             for s in splits[:-1]:
                 cand = s.strip()
-                if cand and not _RE_ABBREV.search(cand):
-                    clean = _RE_SPEAKER_PREFIX.sub("", cand).strip()
-                    if clean:
-                        yield clean
+                if cand:
+                    yield cand
             buffer = splits[-1]
 
     if buffer.strip() and not (interruption_event and interruption_event.is_set()):
-        clean = _RE_SPEAKER_PREFIX.sub("", buffer.strip()).strip()
+        clean = buffer.strip()
         close_match = _RE_THINK_CLOSE.search(clean)
         if close_match:
             clean = clean[close_match.end():].strip()
@@ -1338,8 +1355,7 @@ def get_ai_response(
         thinking=thinking_active,
         sanitize=False,
     )
-    response = _RE_SPEAKER_PREFIX.sub("", response).strip()
-    response, thought = _strip_reasoning(response, fallback_to_thought=True)
+    response, thought = _strip_reasoning(response.strip(), fallback_to_thought=True)
     _thread_local.last_thought = thought
     return response.strip() or "How can I help you today?"
 

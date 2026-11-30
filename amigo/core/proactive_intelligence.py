@@ -550,7 +550,7 @@ class ProactiveIntelligence:
             if not isinstance(parsed, dict) or not parsed.get("notify"):
                 return None
             msg = str(parsed.get("message") or "").strip().strip('"')
-            if not msg or len(msg) < 6 or len(msg.split()) > 28 or "having trouble" in msg.lower():
+            if not msg or len(msg) < 6 or len(msg.split()) > 28:
                 return None
             topic = str(parsed.get("topic") or "contextual_nudge").strip().lower().replace(" ", "_")[:40]
             if topic in self.state.dismissed_suggestions:

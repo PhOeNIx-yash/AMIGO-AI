@@ -665,11 +665,10 @@ def api_assistant_process():
         or result_metadata.get("requires_clarification")
     )
 
+    from amigo.utils.tts import normalize_text_for_tts
     response_text = _extract_text_from_json(response_text)
     speech_reply = response_text or (get_quick_feedback(f"starting {tool.replace('_', ' ')}") if tool not in _SILENT_TOOLS else "")
-    speech_reply = _extract_text_from_json(speech_reply)
-    speech_reply = re.sub(r'(?:\n+|\s+)(?:\[?(?:Sources?|References?|Citations?)\]?\s*:)\s*[\s\S]*$', '', speech_reply, flags=re.IGNORECASE).strip()
-    speech_reply = re.sub(r'\[(?:\d+|Source\s*\d+[^\]]*)\]', '', speech_reply, flags=re.IGNORECASE)
+    speech_reply = normalize_text_for_tts(speech_reply)
 
     status = result_metadata.get("status") or "completed"
     headlines = {
@@ -1779,71 +1778,32 @@ def api_overlay_action():
                 logger.error("[Overlay Action Setting Error]: %s", exc)
                 return jsonify({"status": "error", "message": str(exc)}), 500
 
-        # 2. Volume Stepper Buttons
-        elif act_type == "ink_action" and part == "act-vol-up":
+        # 2. Volume & Brightness Stepper Buttons
+        elif act_type == "ink_action" and part in ("act-vol-up", "act-vol-down", "act-vol-mute"):
             try:
                 from amigo.services import os_automation
                 from amigo.utils.tool_registry import emit_interactive_volume
                 from amigo.services.screen_pen import emit_overlay_sfx
-                os_automation.volume_up()
-                vol = os_automation.get_volume()
-                if vol is None:
-                    vol = 50
+                vol_ops = {
+                    "act-vol-up": os_automation.volume_up,
+                    "act-vol-down": os_automation.volume_down,
+                    "act-vol-mute": os_automation.mute,
+                }
+                vol_ops[part]()
+                vol = 0 if part == "act-vol-mute" else (os_automation.get_volume() or 50)
                 emit_overlay_sfx("pip")
                 emit_interactive_volume(vol)
                 return jsonify({"status": "success", "volume": vol})
             except Exception as exc:
                 return jsonify({"status": "error", "message": str(exc)}), 500
 
-        elif act_type == "ink_action" and part == "act-vol-down":
-            try:
-                from amigo.services import os_automation
-                from amigo.utils.tool_registry import emit_interactive_volume
-                from amigo.services.screen_pen import emit_overlay_sfx
-                os_automation.volume_down()
-                vol = os_automation.get_volume()
-                if vol is None:
-                    vol = 50
-                emit_overlay_sfx("pip")
-                emit_interactive_volume(vol)
-                return jsonify({"status": "success", "volume": vol})
-            except Exception as exc:
-                return jsonify({"status": "error", "message": str(exc)}), 500
-
-        elif act_type == "ink_action" and part == "act-vol-mute":
-            try:
-                from amigo.services import os_automation
-                from amigo.utils.tool_registry import emit_interactive_volume
-                from amigo.services.screen_pen import emit_overlay_sfx
-                os_automation.mute()
-                emit_overlay_sfx("pip")
-                emit_interactive_volume(0)
-                return jsonify({"status": "success", "volume": 0})
-            except Exception as exc:
-                return jsonify({"status": "error", "message": str(exc)}), 500
-
-        # 3. Brightness Stepper Buttons
-        elif act_type == "ink_action" and part == "act-bright-up":
+        elif act_type == "ink_action" and part in ("act-bright-up", "act-bright-down"):
             try:
                 from amigo.services import os_automation
                 from amigo.utils.tool_registry import emit_interactive_brightness
                 from amigo.services.screen_pen import emit_overlay_sfx
-                current_b = int(os_automation.get_brightness() or 50)
-                new_b = min(100, current_b + 10)
-                os_automation.set_brightness(new_b)
-                emit_overlay_sfx("pip")
-                emit_interactive_brightness(new_b)
-                return jsonify({"status": "success", "brightness": new_b})
-            except Exception as exc:
-                return jsonify({"status": "error", "message": str(exc)}), 500
-
-        elif act_type == "ink_action" and part == "act-bright-down":
-            try:
-                from amigo.services import os_automation
-                from amigo.utils.tool_registry import emit_interactive_brightness
-                from amigo.services.screen_pen import emit_overlay_sfx
-                current_b = int(os_automation.get_brightness() or 50)
-                new_b = max(0, current_b - 10)
+                delta = 10 if part == "act-bright-up" else -10
+                new_b = max(0, min(100, int(os_automation.get_brightness() or 50) + delta))
                 os_automation.set_brightness(new_b)
                 emit_overlay_sfx("pip")
                 emit_interactive_brightness(new_b)
@@ -1906,6 +1866,7 @@ def launch_server(port: int = 5000, open_browser: bool = True) -> None:
     if open_browser:
         threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
 
+    threading.Timer(1.2, lambda: launch_native_desktop_overlay(port)).start()
     init_reminders(speak_callback=speak, broadcast_callback=broadcaster.broadcast)
 
     try:

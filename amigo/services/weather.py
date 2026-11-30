@@ -136,28 +136,7 @@ def get_weather(city):
 
 
 def weather_command(query):
-    """Parse city from query string and return weather info string."""
-    city = ""
-    clean_q = query.strip()
-    if " in " in clean_q.lower():
-        city = clean_q.lower().split(" in ")[-1].strip()
-    elif " of " in clean_q.lower():
-        city = clean_q.lower().split(" of ")[-1].strip()
-    elif " for " in clean_q.lower():
-        city = clean_q.lower().split(" for ")[-1].strip()
-    else:
-        city = (
-            clean_q.lower()
-            .replace("weather", "")
-            .replace("temperature", "")
-            .replace("climate", "")
-            .replace("what is the", "")
-            .replace("check", "")
-            .replace("current", "")
-            .replace("today", "")
-            .strip()
-        )
-
-    return get_weather(city)
+    """Return weather info string for the given city or query."""
+    return get_weather((query or "").strip())
 
 
