@@ -511,9 +511,17 @@ _UI_DIST_DIR = os.path.join(_PROJECT_ROOT, "ui_app", "dist")
 if not os.path.exists(_UI_DIST_DIR):
     _UI_DIST_DIR = os.path.join(os.path.dirname(__file__), "ui_app", "dist")
 
+_ROAMIES_UI_DIR = os.path.join(_PROJECT_ROOT, "roamies_ui")
+if not os.path.exists(_ROAMIES_UI_DIR):
+    _ROAMIES_UI_DIR = os.path.join(os.path.dirname(__file__), "roamies_ui")
+
 
 @app.route("/")
 def index():
+    prefer_classic = os.environ.get("AMIGO_UI", "").strip().lower() == "classic"
+    roamies_index = os.path.join(_ROAMIES_UI_DIR, "desktop.html")
+    if not prefer_classic and os.path.exists(roamies_index):
+        return _read_cached_html(roamies_index)
     dist_index = os.path.join(_UI_DIST_DIR, "index.html")
     if os.path.exists(dist_index):
         return _read_cached_html(dist_index)
@@ -523,6 +531,52 @@ def index():
         "service": "Amigo AI Engine & Windows 11 Voice Assistant Backend",
         "model": info.get("name", "Qwen 3.5 4B Instruct"),
     })
+
+
+@app.route("/classic")
+def classic_index():
+    dist_index = os.path.join(_UI_DIST_DIR, "index.html")
+    if os.path.exists(dist_index):
+        return _read_cached_html(dist_index)
+    return jsonify({"error": "Classic UI build not found"}), 404
+
+
+@app.route("/roamies")
+@app.route("/roamies/")
+def roamies_index():
+    roamies_html = os.path.join(_ROAMIES_UI_DIR, "desktop.html")
+    if os.path.exists(roamies_html):
+        return _read_cached_html(roamies_html)
+    return jsonify({"error": "Roamies UI not found"}), 404
+
+
+@app.route("/amigo-bridge.js")
+def serve_amigo_bridge():
+    return send_from_directory(_ROAMIES_UI_DIR, "amigo-bridge.js")
+
+
+@app.route("/roamies/<path:path>")
+def serve_roamies_static(path):
+    return send_from_directory(os.path.join(_ROAMIES_UI_DIR, "roamies"), path)
+
+
+@app.route("/onboarding/<path:path>")
+def serve_roamies_onboarding(path):
+    return send_from_directory(os.path.join(_ROAMIES_UI_DIR, "onboarding"), path)
+
+
+@app.route("/panel")
+@app.route("/panel/")
+def roamies_panel_index():
+    panel_html = os.path.join(_ROAMIES_UI_DIR, "panel", "index.html")
+    if os.path.exists(panel_html):
+        return _read_cached_html(panel_html)
+    return jsonify({"error": "Roamies panel not found"}), 404
+
+
+@app.route("/panel/<path:path>")
+def serve_roamies_panel_static(path):
+    return send_from_directory(os.path.join(_ROAMIES_UI_DIR, "panel"), path)
 
 
 @app.route("/assets/<path:path>")
