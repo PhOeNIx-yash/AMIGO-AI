@@ -103,5 +103,4 @@ def open_setting(setting: str) -> str:
         os.startfile(uri)
     except AttributeError:
         subprocess.Popen(["explorer.exe", uri])
-    from amigo.core.llm_agent import get_quick_feedback
-    return get_quick_feedback(f"opened {label} settings")
+    return f"Opened {label} settings."

@@ -157,7 +157,6 @@ def _as_str(val: Any, default: str = "") -> str:
 # ── Pre-compiled Structural Patterns & Synchronized State ──────
 
 _RE_URLS = re.compile(r'https?://[^\s<>"{}|\\^`\[\]]*[^\s<>"{}|\\^`\[\].,;:!?]')
-_RE_MEDIA_CLEAN_TITLE = re.compile(r"^(?:play|playing)\s*:\s*", re.IGNORECASE)
 _RE_PREV_PLACEHOLDER = re.compile(r"(?:\$prev|\{\{\s*prev\s*\}\})", re.IGNORECASE)
 
 _state_lock = threading.RLock()
@@ -944,7 +943,7 @@ def _tool_get_current_media(params, query, spoken):
 
     if live_media:
         raw_title, raw_artist, status = live_media
-        clean_title = _RE_MEDIA_CLEAN_TITLE.sub("", raw_title).strip() if raw_title else ""
+        clean_title = raw_title.strip() if raw_title else ""
         by_artist = f" by {raw_artist}" if raw_artist and raw_artist.lower() not in clean_title.lower() else ""
         update_active_state("current_media", {"title": clean_title, "artist": raw_artist, "status": status.lower()})
         if status.lower() == "paused":
@@ -954,7 +953,7 @@ def _tool_get_current_media(params, query, spoken):
     try:
         sys_media = os_automation.get_system_media_info()
         if sys_media and sys_media.get("title"):
-            clean_title = _RE_MEDIA_CLEAN_TITLE.sub("", sys_media["title"]).strip()
+            clean_title = sys_media["title"].strip()
             raw_artist = sys_media.get("artist", "")
             by_artist = f" by {raw_artist}" if raw_artist and raw_artist.lower() not in clean_title.lower() else ""
             status = sys_media.get("status", "playing")
@@ -967,7 +966,7 @@ def _tool_get_current_media(params, query, spoken):
 
     last_played = get_last_played_song()
     if last_played and last_played.get("title"):
-        clean_title = _RE_MEDIA_CLEAN_TITLE.sub("", last_played["title"]).strip()
+        clean_title = last_played["title"].strip()
         raw_artist = last_played.get("artist", "")
         by_artist = f" by {raw_artist}" if raw_artist and raw_artist.lower() not in clean_title.lower() else ""
         if is_playing:
@@ -977,7 +976,7 @@ def _tool_get_current_media(params, query, spoken):
     media_state = (get_active_state(clean_expired=True)).get("current_media") or {}
     title = media_state.get("title") or media_state.get("query") or ""
     if title:
-        clean_title = _RE_MEDIA_CLEAN_TITLE.sub("", title).strip()
+        clean_title = title.strip()
         artist = media_state.get("artist") or ""
         by_artist = f" by {artist}" if artist and artist.lower() not in clean_title.lower() else ""
         if clean_title:
@@ -1130,13 +1129,13 @@ def _tool_open_app(params, query, spoken):
         )
     if open_windows_app(app_name):
         update_active_state("active_app", {"name": app_name})
-        return f"Opened {app_name.title()}.", None, {"status": "completed", "app": app_name}
+        return "", None, {"status": "opened", "app": app_name}
 
     if already_running:
         update_active_state("active_app", {"name": app_name})
-        return f"{app_name.title()} is already open.", None, {"status": "completed", "app": app_name}
+        return "", None, {"status": "already_open", "app": app_name}
 
-    return f"I couldn't find an app called '{app_name.title()}' installed on your PC.", None, {"status": "not_found", "query": app_name}
+    return "", None, {"status": "not_found", "app": app_name}
 
 
 def _tool_open_folder(params, query, spoken):
@@ -1211,7 +1210,7 @@ def _tool_take_screenshot(params, query, spoken):
     try:
         from amigo.services.screen_vision import capture_screen_image
         capture_screen_image(out_path)
-        return "Screenshot saved.", None, {"status": "success", "path": out_path}
+        return "", None, {"status": "screenshot_saved", "path": out_path}
     except Exception as e:
         logger.debug("[Screenshot] Failed: %s", e)
         return f"Failed to take screenshot: {e}", None, {"status": "error", "error": str(e)}
@@ -1733,7 +1732,7 @@ def _tool_pause_media(params, query, spoken):
         logger.debug("[Pause Media] stop_speaking failed: %s", exc)
     live_media = _get_live_media_title_from_windows()
     if live_media and live_media[2].lower() == "paused":
-        return "Media is already paused.", None, {"status": "already_paused"}
+        return "", None, {"status": "already_paused"}
     try:
         os_automation.play_pause_media()
     except Exception as exc:
@@ -1742,13 +1741,13 @@ def _tool_pause_media(params, query, spoken):
     media = get_active_state(clean_expired=True).get("current_media")
     if isinstance(media, dict):
         update_active_state("current_media", {**media, "status": "paused"})
-    return "Media paused.", None, {"status": "paused"}
+    return "", None, {"status": "paused"}
 
 
 def _tool_play_media(params, query, spoken):
     live_media = _get_live_media_title_from_windows()
     if live_media and live_media[2].lower() == "playing":
-        return "Media is already playing.", None, {"status": "already_playing"}
+        return "", None, {"status": "already_playing"}
     try:
         os_automation.play_pause_media()
     except Exception as exc:
@@ -1757,7 +1756,7 @@ def _tool_play_media(params, query, spoken):
     media = get_active_state(clean_expired=False).get("current_media")
     if isinstance(media, dict):
         update_active_state("current_media", {**media, "status": "playing"})
-    return "Media resumed.", None, {"status": "playing"}
+    return "", None, {"status": "playing"}
 
 
 def _mark_media_stale():
@@ -1769,13 +1768,13 @@ def _mark_media_stale():
 def _tool_next_track(params, query, spoken):
     os_automation.next_track()
     _mark_media_stale()
-    return "Next track.", None, {"status": "next"}
+    return "", None, {"status": "next_track"}
 
 
 def _tool_prev_track(params, query, spoken):
     os_automation.prev_track()
     _mark_media_stale()
-    return "Previous track.", None, {"status": "previous"}
+    return "", None, {"status": "previous_track"}
 
 
 def _tool_media_control(params, query, spoken):
@@ -1847,13 +1846,9 @@ def _tool_close_app(params, query, spoken):
     name = _as_str(params.get("name") or params.get("app_name") or params.get("app"))
     if not name:
         os_automation.window_action("close_window")
-        return "Window closed.", None, {"status": "closed"}
+        return "", None, {"status": "window_closed"}
     closed = os_automation.close_app(name)
-    return (
-        (f"Closed {name.title()}." if closed else f"{name.title()} is not currently running."),
-        None,
-        {"status": "closed" if closed else "not_running"},
-    )
+    return "", None, {"status": "closed" if closed else "not_running", "app": name}
 
 
 def _tool_window_management(params, query, spoken):
@@ -1864,7 +1859,7 @@ def _tool_window_management(params, query, spoken):
         return _tool_close_app({"app_name": app_name}, query, spoken)
     if action:
         os_automation.window_action(action)
-    return "Done.", None, {"status": "success"}
+    return "", None, {"status": "success", "action": action}
 
 
 def _tool_calculate(params, query, spoken):
@@ -1918,7 +1913,7 @@ def _tool_empty_recycle_bin(params, query, spoken):
     if confirm[2].get("requires_confirmation"):
         return confirm
     os_automation.empty_recycle_bin()
-    return "Recycle bin emptied.", None, {"status": "success"}
+    return "", None, {"status": "recycle_bin_emptied"}
 
 
 def _tool_lock_pc(params, query, spoken):
@@ -1926,7 +1921,7 @@ def _tool_lock_pc(params, query, spoken):
     if confirm[2].get("requires_confirmation"):
         return confirm
     os_automation.lock_pc()
-    return "Locking your PC.", None, {"status": "success"}
+    return "", None, {"status": "pc_locked"}
 
 
 def _tool_sleep_pc(params, query, spoken):
@@ -1934,7 +1929,7 @@ def _tool_sleep_pc(params, query, spoken):
     if confirm[2].get("requires_confirmation"):
         return confirm
     os_automation.sleep_pc()
-    return "Putting system to sleep.", None, {"status": "success"}
+    return "", None, {"status": "pc_sleeping"}
 
 
 def _tool_restart_pc(params, query, spoken):
@@ -1942,7 +1937,7 @@ def _tool_restart_pc(params, query, spoken):
     if confirm[2].get("requires_confirmation"):
         return confirm
     os_automation.restart_pc(_POWER_GRACE_SECONDS)
-    return f"Restarting in {_POWER_GRACE_SECONDS} seconds.", None, {"status": "success"}
+    return "", None, {"status": "restarting", "delay_seconds": _POWER_GRACE_SECONDS}
 
 
 def _tool_system_control(params, query, spoken):
@@ -1959,13 +1954,13 @@ def _tool_system_control(params, query, spoken):
             shutdown_fn(_POWER_GRACE_SECONDS)
         else:
             subprocess.Popen(["shutdown", "/s", "/t", str(_POWER_GRACE_SECONDS)])
-        return f"Shutting down in {_POWER_GRACE_SECONDS} seconds.", None, {"status": "success"}
+        return "", None, {"status": "shutting_down", "delay_seconds": _POWER_GRACE_SECONDS}
     if action == "cancel_shutdown":
         os_automation.cancel_shutdown()
-        return "Shutdown cancelled.", None, {"status": "success"}
+        return "", None, {"status": "shutdown_cancelled"}
     if action in ("empty_recycle_bin", "empty_bin", "recycle_bin"):
         return _tool_empty_recycle_bin(params, query, "Emptying recycle bin")
-    return f"Unknown system control action: {action}", None, {"status": "unknown_action"}
+    return "", None, {"status": "unknown_action", "action": action}
 
 
 def _tool_file_action(params, query, spoken, default_action="open"):
@@ -2105,7 +2100,7 @@ def _tool_set_volume(params, query, spoken):
                 actual = os_automation.get_volume()
                 final_val = actual if actual is not None else val
                 emit_interactive_volume(final_val)
-                return f"Volume set to {final_val} percent.", None, {"status": "success", "volume": final_val}
+                return "", None, {"status": "volume_set", "volume": final_val}
             return "What volume level would you like, from 0 to 100?", None, {"status": "invalid_level"}
         except (ValueError, TypeError):
             if action == "set_volume":
@@ -2114,7 +2109,7 @@ def _tool_set_volume(params, query, spoken):
     if action == "mute":
         os_automation.mute()
         emit_interactive_volume(0)
-        return "Audio muted.", None, {"status": "muted"}
+        return "", None, {"status": "muted"}
     if action == "unmute":
         unmute_fn = getattr(os_automation, "unmute", None)
         if callable(unmute_fn):
@@ -2125,17 +2120,19 @@ def _tool_set_volume(params, query, spoken):
         actual = os_automation.get_volume()
         final_val = actual if actual is not None else 50
         emit_interactive_volume(final_val)
-        return "Audio unmuted.", None, {"status": "unmuted", "volume": final_val}
+        return "", None, {"status": "unmuted", "volume": final_val}
     if action == "volume_up":
         os_automation.volume_up()
         actual = os_automation.get_volume()
-        emit_interactive_volume(actual if actual is not None else 65)
-        return "Volume increased.", None, {"status": "volume_up"}
+        vol = actual if actual is not None else 65
+        emit_interactive_volume(vol)
+        return "", None, {"status": "volume_up", "volume": vol}
     if action == "volume_down":
         os_automation.volume_down()
         actual = os_automation.get_volume()
-        emit_interactive_volume(actual if actual is not None else 45)
-        return "Volume decreased.", None, {"status": "volume_down"}
+        vol = actual if actual is not None else 45
+        emit_interactive_volume(vol)
+        return "", None, {"status": "volume_down", "volume": vol}
     return "What volume level would you like, from 0 to 100?", None, {"status": "missing_level"}
 
 
@@ -2149,16 +2146,18 @@ def _tool_set_brightness(params, query, spoken):
     except (ValueError, TypeError):
         return "What brightness level would you like, from 0 to 100?", None, {"status": "missing_level"}
     emit_interactive_brightness(level)
-    return _level_result(os_automation.set_brightness(level), f"Brightness set to {level} percent."), None, {"status": "success", "brightness": level}
+    os_automation.set_brightness(level)
+    return "", None, {"status": "brightness_set", "brightness": level}
 
 
 def _tool_open_settings(params, query, spoken):
     s = _as_str((params or {}).get("setting") or (params or {}).get("name")).lower()
     if s in ("close", "hide", "dismiss"):
         _broadcast_ui("close_settings", {})
-        return "Closed settings.", None, {"status": "closed"}
+        return "", None, {"status": "closed"}
     _broadcast_ui("open_settings", {"setting": s})
-    return open_setting(s or "home"), None, {"status": "opened"}
+    open_setting(s or "home")
+    return "", None, {"status": "opened", "setting": s or "home"}
 
 
 def _tool_control_windows_system(params, query, spoken):
@@ -2306,13 +2305,21 @@ def _tool_open_history(params, query, spoken):
     action = _as_str((params or {}).get("action") or "open").lower()
     if action in ("close", "hide"):
         _broadcast_ui("close_history", {})
-        return "Closed history.", None, {"status": "closed"}
+        return "", None, {"status": "closed"}
     _broadcast_ui("open_history", {})
-    return "Opened history.", None, {"status": "opened"}
+    return "", None, {"status": "opened"}
 
 
 def _tool_system_status(params, query, spoken):
-    return os_automation.get_system_status().get("summary", "System status checked."), None, {"status": "success"}
+    from amigo.core.llm_agent import naturalize_tool_reply
+    stats = os_automation.get_system_status()
+    answer = naturalize_tool_reply(
+        query or "What is my system status?",
+        "system_status",
+        json.dumps(stats),
+        is_voice=True,
+    )
+    return answer, None, {"status": "success", "stats": stats}
 
 
 def _tool_set_timer(params, query, spoken):

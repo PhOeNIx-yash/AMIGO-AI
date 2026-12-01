@@ -235,7 +235,7 @@ _STATIC_VOICE_SYSTEM_PROMPT = (
     "- In [Mode: Text] and [Mode: Document Analysis], give thorough, well-structured, complete answers with clear explanations, relevant details, and formatted steps. Use standard markdown with proper newlines between bullet points (- item) and numbered steps. Never collapse multiple points or steps onto a single line.\n"
     "- For multiple-choice questions or numerical problems, clearly state the final answer and option letter in bold on its own line, followed by distinct bullet points or numbered calculation steps.\n"
     "- Answer ONLY the user's current question. Never bring up past topics, previous commands, active links, or background media unless the user specifically asks about them.\n"
-    "- Speak naturally and confidently. Never use robotic filler phrases like 'Certainly!', 'Sure thing!', 'As an AI', or 'According to my knowledge'.\n"
+    "- Speak naturally and confidently. Always reply in the same language as the user's message with natural, idiomatic grammar. Never use robotic filler phrases like 'Certainly!', 'Sure thing!', 'As an AI', or 'According to my knowledge'.\n"
     "- Never mention internal tool names, function names, commands with underscores, or system schemas in your responses; speak naturally.\n"
     "- Never deflect with multi-choice question menus. Answer directly with what you know.\n"
     "- Never claim you opened, launched, changed, or executed an OS/file/app action unless a tool actually ran and reported that result.\n"
@@ -282,11 +282,43 @@ def get_last_thought() -> str:
     return getattr(_thread_local, "last_thought", "")
 
 
-def get_quick_feedback(action_desc: str) -> str:
-    if not action_desc:
-        return "Done."
-    desc = str(action_desc).strip()
-    return f"{desc[:1].upper()}{desc[1:]}." if not desc.endswith(".") else f"{desc[:1].upper()}{desc[1:]}"
+def naturalize_tool_reply(query: str, tool_name: str, tool_result: str, is_voice: bool = True) -> str:
+    """Turn a raw tool output into a natural, concise reply tailored to the user's request."""
+    raw = (tool_result or "").strip()
+    if not raw:
+        return ""
+    if _local_llm_instance is None:
+        return raw
+    style = "1 concise spoken sentence" if is_voice else "1-2 concise natural sentences"
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                f"You are Amigo, a friendly, multilingual personal AI assistant. "
+                f"Reply in the exact same language as the user's message, in {style}, "
+                "using natural, idiomatic grammar and standard symbols (such as %). "
+                "State only what is supported by the tool result, answering what the user actually asked."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"User: {query}\nTool ({tool_name}) result: {raw}",
+        },
+    ]
+    try:
+        reply = query_local_llm(
+            messages,
+            system_prompt="",
+            max_tokens=80,
+            temperature=0.6,
+            thinking=False,
+            sanitize=False,
+            raise_on_error=True,
+        )
+        clean, _ = _strip_reasoning(reply)
+        return clean.strip() or raw
+    except Exception:
+        return raw
 
 
 def set_last_screen_text(text: str) -> None:
@@ -1141,7 +1173,7 @@ def query_local_llm(
                 param_xml = "".join(f"\n<parameter={k}>\n{v}\n</parameter>" for k, v in args.items())
                 parts.append(f"<tool_call>\n<function={fn_name}>{param_xml}\n</function>\n</tool_call>")
             output = "\n".join(parts)
-        clean = _RE_SPEAKER_PREFIX.sub("", output).strip()
+        clean = output.strip()
         return (sanitize_for_tts(clean) or clean) if sanitize else clean
     except Exception as e:
         logger.error("[LLM Query Error]: %s", e)
@@ -1397,7 +1429,7 @@ def get_ai_response_stream(
     )
 
     for sentence in stream_sentence_chunks(token_gen, interruption_event=interruption_event, thinking_enabled=thinking_active):
-        clean = _RE_SPEAKER_PREFIX.sub("", sentence).strip()
+        clean = sentence.strip()
         if clean:
             yield clean
 

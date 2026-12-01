@@ -8,7 +8,6 @@ sys.modules.setdefault("amigo.core.ai", llm_agent)
 from amigo.core.llm_agent import (
     get_ai_response,
     get_ai_response_stream,
-    get_quick_feedback,
     add_to_memory,
     load_memory,
     save_memory,
@@ -78,7 +77,6 @@ __all__ = [
     # AI
     "get_ai_response",
     "get_ai_response_stream",
-    "get_quick_feedback",
     "add_to_memory",
     "load_memory",
     "save_memory",

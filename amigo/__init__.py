@@ -8,7 +8,6 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 from amigo.core.llm_agent import (
     get_ai_response,
     get_ai_response_stream,
-    get_quick_feedback,
     add_to_memory,
     load_memory,
     save_memory,
@@ -103,7 +102,6 @@ __all__ = [
     # Core AI
     "get_ai_response",
     "get_ai_response_stream",
-    "get_quick_feedback",
     "add_to_memory",
     "load_memory",
     "save_memory",

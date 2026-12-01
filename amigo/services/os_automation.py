@@ -484,8 +484,7 @@ def _normalize_keys(keys) -> list[str]:
         text = str(keys).strip().lower()
         for phrase, key in _MULTIWORD_KEYS.items():
             text = text.replace(phrase, key)
-        text = re.sub(r"\b(?:up|down|left|right)\s+arrow\b", lambda m: m.group().split()[0], text)
-        parts = re.split(r"\s*\+\s*|\s+plus\s+|[\s,]+", text)
+        parts = re.split(r"[\s+,]+", text)
     out = []
     for p in parts:
         p = p.strip().lower()
@@ -1089,30 +1088,19 @@ def get_system_status() -> dict:
         cpu = psutil.cpu_percent(interval=0.1)
         mem = psutil.virtual_memory()
         battery = psutil.sensors_battery()
-        bat_percent = round(battery.percent, 1) if battery else None
-        plugged = battery.power_plugged if battery else None
-
-        if bat_percent is None:
-            bat_text = "not available on this device"
-        else:
-            charge = {True: ", charging", False: ", on battery", None: ""}[plugged]
-            bat_text = f"{bat_percent:.0f} percent{charge}"
         return {
             "cpu": round(cpu, 1),
             "ram": round(mem.percent, 1),
-            "battery": bat_percent,
-            "plugged": plugged,
+            "ram_used_gb": round(mem.used / (1024 ** 3), 1),
+            "ram_total_gb": round(mem.total / (1024 ** 3), 1),
+            "battery": round(battery.percent, 1) if battery else None,
+            "plugged": battery.power_plugged if battery else None,
             "volume": get_volume(),
             "brightness": get_brightness(),
-            "summary": (f"CPU is at {cpu:.0f} percent, RAM usage is {mem.percent:.0f} percent, "
-                        f"and Battery is {bat_text}."),
         }
     except Exception as exc:
         log.error("System status error: %s", exc)
-        return {
-            "cpu": None, "ram": None, "battery": None, "plugged": None,
-            "summary": "Could not read system hardware status.",
-        }
+        return {"error": str(exc)}
 
 
 # --------------------------------------------------------------------------- #

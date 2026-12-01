@@ -68,11 +68,11 @@ from amigo.core.llm_agent import (
     get_active_state,
     get_available_models as get_llm_available_models,
     get_last_thought,
-    get_quick_feedback,
     init_local_llm,
     is_thinking_enabled,
     is_vision_ready,
     load_memory,
+    naturalize_tool_reply,
     save_memory,
     set_active_model,
     set_thinking_enabled,
@@ -102,6 +102,11 @@ from amigo.utils.tool_registry import (
 )
 
 _SILENT_TOOLS = frozenset({"stop", "stop_speaking", "blocked", "exit"})
+_SKIP_NATURALIZE_TOOLS = frozenset({
+    "chat", "web_search", "document_qa", "ask_document", "summarize_document",
+    "generate_content", "read_screen", "read_window", "system_status",
+    "clarification", "stop", "stop_speaking", "exit", "blocked", "calculate",
+})
 from amigo.utils.tts import (
     _extract_text_from_json,
     get_active_voice,
@@ -410,6 +415,14 @@ def _process_query(
     if last_thought:
         response_metadata["thought"] = last_thought
 
+    if (
+        primary_tool not in _SKIP_NATURALIZE_TOOLS
+        and not response_metadata.get("requires_confirmation")
+        and not response_metadata.get("requires_clarification")
+    ):
+        raw_context = final_reply or json.dumps(response_metadata, default=str)
+        final_reply = naturalize_tool_reply(clean_user_query, primary_tool, raw_context, is_voice=is_voice)
+
     # Broadcast chat_message to React UI FIRST so UI renders immediately without waiting for disk/voice
     broadcaster.broadcast("chat_message", {
         "sender": "assistant",
@@ -667,8 +680,7 @@ def api_assistant_process():
 
     from amigo.utils.tts import normalize_text_for_tts
     response_text = _extract_text_from_json(response_text)
-    speech_reply = response_text or (get_quick_feedback(f"starting {tool.replace('_', ' ')}") if tool not in _SILENT_TOOLS else "")
-    speech_reply = normalize_text_for_tts(speech_reply)
+    speech_reply = normalize_text_for_tts(response_text) if tool not in _SILENT_TOOLS else ""
 
     status = result_metadata.get("status") or "completed"
     headlines = {
@@ -899,18 +911,9 @@ def handle_query():
 @app.route("/api/quick-action", methods=["POST"])
 def handle_quick_action():
     data = request.get_json() or {}
-    mapping = {
-        "time": "what time is it",
-        "screenshot": "take a screenshot",
-        "weather": "check current weather",
-        "favorites": "play my favorite songs",
-        "mute": "mute audio",
-        "lock": "lock my pc",
-        "sleep": "put pc to sleep",
-        "empty_bin": "empty recycle bin",
-        "status": "check system status",
-    }
-    query = mapping.get(data.get("action", ""), "what time is it")
+    query = str(data.get("query") or data.get("action") or "").strip()
+    if not query:
+        return jsonify({"error": "No action provided"}), 400
     return jsonify(process_query(query, is_voice=False))
 
 
@@ -1604,10 +1607,21 @@ _OVERLAY_BRIDGE_SCRIPT = (
     "} catch (e) {}"
     "};"
     "let lastHot = null;"
-    "const reportHot = (x, y) => {"
-    "const hot = !!(window.Roamie?.inkHit?.(x, y));"
-    "if (hot !== lastHot) { lastHot = hot; window.parent?.postMessage({ type: 'amg_hot', hot }, '*'); }"
+    "const tauriInvoke = (cmd, args) => {"
+    "try {"
+    "if (window.__TAURI__?.core?.invoke) return window.__TAURI__.core.invoke(cmd, args);"
+    "if (window.__TAURI_INTERNALS__?.invoke) return window.__TAURI_INTERNALS__.invoke(cmd, args);"
+    "} catch (e) {}"
     "};"
+    "const reportHot = (x, y) => {"
+    "const hot = !!(window.Roamie?.hitTest?.(x, y) || window.Roamie?.inkHit?.(x, y));"
+    "if (hot !== lastHot) {"
+    "lastHot = hot;"
+    "tauriInvoke('set_hot', { hot });"
+    "if (window.parent && window.parent !== window) window.parent.postMessage({ type: 'amg_hot', hot }, '*');"
+    "}"
+    "};"
+    "window.__roamiePtr = (x, y) => reportHot(x, y);"
     "window.addEventListener('message', (ev) => {"
     "if (ev.data?.type === 'amg_ptr') reportHot(ev.data.x, ev.data.y);"
     "});"

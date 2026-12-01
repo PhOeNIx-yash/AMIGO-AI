@@ -207,6 +207,7 @@
 
   const armClose = () => {
     clearTimeout(closeTimer);
+    if (R.keepReplies) return; // stays until its X or Esc (#213)
     // Read at leisure: it stays while the cursor is on it, and goes a while after the answer is done.
     const tick = () => { if (hovered) { closeTimer = setTimeout(tick, 4000); return; } api.close(); };
     closeTimer = setTimeout(tick, 60000);

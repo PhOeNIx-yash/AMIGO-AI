@@ -798,7 +798,7 @@
   const linger = () => {
     // Long enough to read it: about a third of a second a word, between 3 and 14 seconds.
     const words = (st.text.match(/\S+/g) ?? []).length;
-    st.linger = clamp(words * 320, 3000, 14000);
+    st.linger = R.keepReplies ? Infinity : clamp(words * 320, 3000, 14000);
     st.lingerAt = performance.now();
   };
   R.notch = {
