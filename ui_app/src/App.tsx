@@ -277,118 +277,36 @@ export default function App() {
     try { localStorage.setItem("windows11_voice_assistant_autocycle_interval", String(autoCycleInterval)); } catch (e) { }
   }, [autoCycleInterval]);
 
-  const overlayRef = useRef<HTMLIFrameElement | null>(null);
-  const [overlayHot, setOverlayHot] = useState(false);
-  const [nativeOverlayActive, setNativeOverlayActive] = useState(false);
   const [isMainUiFocused, setIsMainUiFocused] = useState<boolean>(() => {
     if (typeof document === "undefined") return true;
     return !document.hidden && document.hasFocus();
   });
 
   useEffect(() => {
-    fetch("/api/ui/focus")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d && typeof d.native_overlay === "boolean") {
-          setNativeOverlayActive(d.native_overlay);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    fetch("/api/ui/focus", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ focused: isMainUiFocused }),
-    }).catch(() => {});
-  }, [isMainUiFocused]);
-
-  useEffect(() => {
-    const onBeforeUnload = () => {
-      try {
-        navigator.sendBeacon?.(
-          "/api/ui/focus",
-          new Blob([JSON.stringify({ focused: false })], { type: "application/json" })
-        );
-      } catch {}
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, []);
-
-  useEffect(() => {
     const syncFocus = () => {
       if (document.hidden) {
         setIsMainUiFocused(false);
-        setOverlayHot(false);
         return;
       }
-      if (document.activeElement === overlayRef.current) {
-        return;
-      }
-      const focused = document.hasFocus();
-      setIsMainUiFocused(focused);
-      if (focused) {
-        setOverlayHot(false);
-      }
-    };
-
-    const onFocus = () => {
-      syncFocus();
+      setIsMainUiFocused(document.hasFocus());
     };
 
     const onBlur = () => {
-      // Defer one tick so document.activeElement reflects iframe focus if user clicked inside Roamies
-      window.setTimeout(() => {
-        if (document.activeElement === overlayRef.current) return;
-        if (document.hidden || !document.hasFocus()) {
-          setIsMainUiFocused(false);
-        }
-      }, 0);
+      if (document.hidden || !document.hasFocus()) {
+        setIsMainUiFocused(false);
+      }
     };
 
     syncFocus();
-    window.addEventListener("focus", onFocus);
+    window.addEventListener("focus", syncFocus);
     window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", syncFocus);
     return () => {
-      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("focus", syncFocus);
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", syncFocus);
     };
   }, []);
-
-  useEffect(() => {
-    const onMsg = (ev: MessageEvent) => {
-      if (ev.data?.type === "amg_hot") {
-        setOverlayHot(!isMainUiFocused && Boolean(ev.data.hot));
-      }
-    };
-    let ptrRaf = 0;
-    let lastX = 0;
-    let lastY = 0;
-    const onMove = (e: PointerEvent) => {
-      if (isMainUiFocused || nativeOverlayActive) return;
-      lastX = e.clientX;
-      lastY = e.clientY;
-      if (ptrRaf) return;
-      ptrRaf = requestAnimationFrame(() => {
-        ptrRaf = 0;
-        overlayRef.current?.contentWindow?.postMessage(
-          { type: "amg_ptr", x: lastX, y: lastY },
-          "*"
-        );
-      });
-    };
-    window.addEventListener("message", onMsg);
-    window.addEventListener("pointermove", onMove, { passive: true });
-    return () => {
-      if (ptrRaf) cancelAnimationFrame(ptrRaf);
-      window.removeEventListener("message", onMsg);
-      window.removeEventListener("pointermove", onMove);
-    };
-  }, [isMainUiFocused, nativeOverlayActive]);
 
   // Dynamic iOS / Mobile Virtual Viewport synchronization
   useEffect(() => {
@@ -604,6 +522,10 @@ export default function App() {
   const activePromptRef = useRef<string>("");
   const [displayText, setDisplayText] = useState<string>(greetingText);
   const [isListening, setIsListening] = useState<boolean>(false);
+  const isListeningRef = useRef<boolean>(false);
+  useEffect(() => {
+    isListeningRef.current = isListening;
+  }, [isListening]);
   const [liveTranscript, setLiveTranscript] = useState<string>("");
   const [turnId, setTurnId] = useState<string>(() => `turn-${Date.now()}`);
   const [hasResponseOverflow, setHasResponseOverflow] = useState<boolean>(false);
@@ -638,7 +560,7 @@ export default function App() {
     }
   };
 
-  // Reinforcement feedback states (Roamies v0.1.46 "Good or Wrong" learning loop)
+  // Reinforcement feedback states ("Good or Wrong" learning loop)
   const [feedbackState, setFeedbackState] = useState<"idle" | "good" | "wrong_input" | "wrong_submitted">("idle");
   const [correctionInput, setCorrectionInput] = useState<string>("");
   const [isHoveringResponse, setIsHoveringResponse] = useState<boolean>(false);
@@ -744,8 +666,7 @@ export default function App() {
                   centralArea.scrollTop = 0;
                 }
               } else if (s === "idle") {
-                setIsListening(false);
-                if (!loadingRef.current) {
+                if (!loadingRef.current && !isListeningRef.current) {
                   setState((current) => {
                     if (current === "action_card" || current === "completed" || current === "generated_content" || current === "processing" || current === "working") {
                       return current;
@@ -945,6 +866,10 @@ export default function App() {
   const handleSetListening = (listening: boolean) => {
     setIsListening(listening);
     if (listening) {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      fetch("/api/stop-speaking", { method: "POST" }).catch(() => {});
       setTurnId(`turn-${Date.now()}`);
       setLiveTranscript("");
       setAssistantData(null);
@@ -1572,7 +1497,7 @@ export default function App() {
                                             />
                                           </div>
 
-                                          {/* Clean Action Icons & Roamies Feedback Loop: Copy, Listen, Good/Wrong reinforcement, Dismiss */}
+                                          {/* Clean Action Icons & Feedback Loop: Copy, Listen, Good/Wrong reinforcement, Dismiss */}
                                           <div className={`flex flex-col ${isShortDirect ? "items-center" : "items-start"} mt-4 select-none`}>
                                             <div className={`flex items-center gap-2 transition-opacity ${isDark ? "opacity-50 hover:opacity-100" : "opacity-70 hover:opacity-100"}`}>
                                               <button
@@ -1594,7 +1519,7 @@ export default function App() {
 
                                               <div className={`w-[1px] h-3.5 mx-1 ${isDark ? "bg-white/[0.12]" : "bg-black/[0.12]"}`} />
 
-                                              {/* Roamies v0.1.46 "Good" Reinforcement */}
+                                              {/* "Good" Reinforcement */}
                                               <button
                                                 type="button"
                                                 onClick={() => handleFeedback("good")}
@@ -1614,7 +1539,7 @@ export default function App() {
                                                 )}
                                               </button>
 
-                                              {/* Roamies v0.1.46 "Wrong" Reinforcement */}
+                                              {/* "Wrong" Reinforcement */}
                                               <button
                                                 type="button"
                                                 onClick={() => setFeedbackState(feedbackState === "wrong_input" ? "idle" : "wrong_input")}
@@ -1642,7 +1567,7 @@ export default function App() {
                                               </button>
                                             </div>
 
-                                            {/* Roamies Inline Correction Bar */}
+                                            {/* Inline Correction Bar */}
                                             {feedbackState === "wrong_input" && (
                                               <div className={`w-full max-w-[460px] mt-2.5 px-3 py-1.5 rounded-full border shadow-2xl backdrop-blur-md flex items-center gap-2 animate-in fade-in zoom-in-95 duration-200 ${isDark ? "bg-black/60 border-white/[0.12]" : "bg-white/95 border-black/[0.12]"}`}>
                                                 <input
@@ -1879,21 +1804,6 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
-      {!nativeOverlayActive && (
-        <iframe
-          ref={overlayRef}
-          src="/overlay/"
-          title="Roamies Ink Overlay"
-          aria-hidden={isMainUiFocused}
-          tabIndex={isMainUiFocused ? -1 : 0}
-          className={`fixed inset-0 w-full h-full border-0 z-50 bg-transparent transition-opacity duration-150 ${
-            isMainUiFocused
-              ? "opacity-0 invisible pointer-events-none"
-              : `opacity-100 visible ${overlayHot ? "pointer-events-auto" : "pointer-events-none"}`
-          }`}
-          style={{ backgroundColor: "transparent", colorScheme: "dark" }}
-        />
-      )}
     </div>
   );
 }

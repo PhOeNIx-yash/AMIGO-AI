@@ -3,17 +3,19 @@ Tool Registry & Action Dispatcher for Amigo Voice Assistant.
 - Schema-driven single-step and multi-step LLM intent routing (zero hardcoded phrase/keyword rules).
 - Static system prompt prefix for KV-cache reuse in llama.cpp.
 - Pydantic v2 validation, inter-step output chaining ($prev / {{prev}}), and confirmation resumption.
-- Roamies floating desktop overlay UI emitters.
+- Clean utility and action-execution helpers.
 """
 
 from __future__ import annotations
 
+import atexit
 import collections
 from concurrent.futures import ThreadPoolExecutor
 import datetime
-import difflib
+import html
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -96,7 +98,6 @@ _ANSWER_MAX_TOKENS = _env_int("AMIGO_ANSWER_MAX_TOKENS", 650)
 _VISUAL_SUMMARY_MAX_TOKENS = _env_int("AMIGO_VISUAL_SUMMARY_MAX_TOKENS", 140)
 _POWER_GRACE_SECONDS = _env_int("AMIGO_POWER_GRACE_SECONDS", 30)
 _FILE_RESULT_LIMIT = _env_int("AMIGO_FILE_RESULT_LIMIT", 5)
-_GROUNDING_SIMILARITY_THRESHOLD = _env_float("AMIGO_GROUNDING_SIMILARITY", 0.78)
 _RAG_CONTEXT_SCORE_THRESHOLD = _env_float("AMIGO_RAG_SCORE_THRESHOLD", 0.35)
 _MEMORY_SCORE_THRESHOLD = _env_float("AMIGO_MEMORY_SCORE_THRESHOLD", 0.40)
 
@@ -152,6 +153,55 @@ def _as_str(val: Any, default: str = "") -> str:
     return str(val).strip()
 
 
+def _safe_float(val: Any, default: float, min_val: float | None = None, max_val: float | None = None) -> float:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        num = float(val)
+        if not math.isfinite(num):
+            return default
+    except (ValueError, TypeError):
+        return default
+    if min_val is not None:
+        num = max(min_val, num)
+    if max_val is not None:
+        num = min(max_val, num)
+    return num
+
+
+def _safe_int(val: Any, default: int, min_val: int | None = None, max_val: int | None = None) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        num = int(round(float(val)))
+    except (ValueError, TypeError, OverflowError):
+        return default
+    if min_val is not None:
+        num = max(min_val, num)
+    if max_val is not None:
+        num = min(max_val, num)
+    return num
+
+
+def _normalize_http_url(raw_url: str) -> str | None:
+    s = _as_str(raw_url)
+    if not s or any(ch.isspace() or ord(ch) < 32 for ch in s):
+        return None
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", s):
+        if not re.match(r"^https?://", s, re.I):
+            return None
+        candidate = s
+    else:
+        candidate = f"https://{s}"
+    parsed = urllib.parse.urlparse(candidate)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        return None
+    if "." not in host and host != "localhost":
+        return None
+    return candidate
+
+
 # ── Pre-compiled Structural Patterns & Synchronized State ──────
 
 _RE_URLS = re.compile(r'https?://[^\s<>"{}|\\^`\[\]]*[^\s<>"{}|\\^`\[\].,;:!?]')
@@ -163,7 +213,6 @@ _ui_broadcast_cb = None
 _call_ctx = threading.local()
 _PENDING_CONFIRMATION: dict[str, Any] | None = None
 _IO_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="amigo-io")
-import atexit
 atexit.register(_IO_EXECUTOR.shutdown, wait=False)
 
 
@@ -231,419 +280,6 @@ def _get_conv_history(explicit_history: list | None = None) -> list[dict]:
 
 def _offline_reply(query: str, what: str) -> str:
     return f"You're offline right now, so {what}."
-
-
-# ═══════════════════════════════════════════════════════════════
-#  Roamies Floating Canvas UI Emitters
-# ═══════════════════════════════════════════════════════════════
-
-def _clean_markdown_markers(text: str) -> str:
-    if not text:
-        return ""
-    return re.sub(r"\*\*|__|`|#+\s*", "", str(text)).strip()
-
-
-def _format_roamies_card_content(raw_text: str) -> tuple[str, list[str]]:
-    if not raw_text:
-        return "", []
-    clean = _clean_markdown_markers(raw_text)
-    lines = [line.strip().lstrip("-*•0123456789. ") for line in clean.split("\n") if line.strip()]
-    if len(lines) > 1:
-        lead = _clean_markdown_markers(lines[0])
-        items = [_clean_markdown_markers(it) for it in lines[1:9] if _clean_markdown_markers(it)]
-        return lead, items
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
-    if len(sentences) > 1:
-        lead = _clean_markdown_markers(sentences[0])
-        items = [_clean_markdown_markers(it) for it in sentences[1:9] if _clean_markdown_markers(it)]
-        return lead, items
-    return clean, []
-
-
-_format_roamies_sections = _format_roamies_card_content
-
-
-def _push_roamies_ink(
-    event_id: str,
-    beats: list[dict[str, Any]],
-    duration: float = 16.0,
-    clear_previous: bool = False,
-    stop_previous: bool = False,
-) -> None:
-    from amigo.services.screen_pen import push_overlay_event
-
-    if clear_previous:
-        clear_payload: dict[str, Any] = {"type": "ink_clear", "all": True}
-        if stop_previous:
-            clear_payload["stop"] = True
-        push_overlay_event(clear_payload)
-
-    push_overlay_event({
-        "type": "ink",
-        "id": event_id,
-        "seg": 0,
-        "last": True,
-        "fade": float(duration or 16.0),
-        "beats": beats,
-    })
-
-
-def emit_roamies_card(
-    title: str,
-    heading: str | None = None,
-    text: str | None = None,
-    items: list[str] | None = None,
-    tone: str | None = None,
-    duration: float = 16.0,
-    sources: list[dict[str, str]] | None = None,
-    pinned: bool = False,
-    part: str | None = None,
-    clear_previous: bool = False,
-) -> None:
-    try:
-        from amigo.services.screen_pen import _VALID_TONES
-
-        card_tone = tone if (tone and tone in _VALID_TONES) else "teal"
-        card_text = _as_str(text)
-        card_items = list(items or [])
-        if card_text and not card_items:
-            card_text, card_items = _format_roamies_card_content(card_text)
-
-        clean_title = _clean_markdown_markers(_as_str(title, "Amigo"))[:40]
-        clean_heading = _clean_markdown_markers(_as_str(heading or title))[:40]
-        clean_lead = _clean_markdown_markers(card_text)
-        clean_items = [_clean_markdown_markers(str(it)) for it in card_items if _as_str(it)][:8]
-
-        card_part = _as_str(part) or f"card_{int(time.time() * 1000)}"
-        mark: dict[str, Any] = {
-            "kind": "card",
-            "part": card_part,
-            "title": clean_title,
-            "heading": clean_heading,
-            "text": clean_lead,
-            "items": clean_items,
-            "tone": card_tone,
-            "pinned": bool(pinned),
-        }
-        if sources:
-            mark["sources"] = sources
-
-        _push_roamies_ink(
-            event_id=card_part,
-            duration=duration,
-            clear_previous=clear_previous,
-            beats=[{
-                "voiced": True,
-                "caption": clean_heading or clean_title,
-                "marks": [mark, {"kind": "sfx", "name": "whoosh"}],
-            }],
-        )
-    except Exception as exc:
-        logger.debug("[Roamies Card] Could not push overlay event: %s", exc)
-
-
-def emit_interactive_stock(quote: Any, duration: float = 22.0) -> None:
-    try:
-        from amigo.services.screen_pen import emit_avatar_act
-
-        sym = getattr(quote, "symbol", "") or "STOCK"
-        name = getattr(quote, "name", "") or sym
-        price = float(getattr(quote, "price", 0.0) or 0.0)
-        curr = getattr(quote, "currency", "$") or "$"
-        change = float(getattr(quote, "change", 0.0) or 0.0)
-        change_pct = float(getattr(quote, "change_pct", 0.0) or 0.0)
-        day_low = float(getattr(quote, "day_low", price) or price)
-        day_high = float(getattr(quote, "day_high", price) or price)
-        prev_close = float(getattr(quote, "previous_close", price) or price)
-        stock_tone = "lime" if change >= 0 else "coral"
-        price_str = f"{price:,.2f}"
-        pct_sign = "+" if change >= 0 else ""
-        pct_str = f" ({pct_sign}{change_pct:.2f}%)"
-
-        stock_items = [f"Change: {pct_sign}{change:,.2f}{pct_str}"]
-        if day_low and day_high:
-            stock_items.append(f"Day Range: {day_low:,.2f} - {day_high:,.2f}")
-        vol = getattr(quote, "volume", None)
-        if vol:
-            stock_items.append(f"Volume: {int(vol):,}")
-
-        card_mark: dict[str, Any] = {
-            "kind": "card",
-            "part": "amigo-stock-card",
-            "title": f"{name} ({sym})"[:40],
-            "heading": f"{curr} {price_str}{pct_str}"[:36],
-            "text": f"Real-time market quote on {getattr(quote, 'exchange', 'Market') or 'Market'}.",
-            "items": stock_items,
-            "tone": stock_tone,
-        }
-
-        history = getattr(quote, "history", None)
-        if isinstance(history, list) and len(history) >= 2:
-            raw_pts = [float(p) for p in history if p is not None]
-            step = max(1, len(raw_pts) // 30)
-            sampled = raw_pts[::step]
-            if sampled and sampled[-1] != raw_pts[-1]:
-                sampled.append(raw_pts[-1])
-            pts = [[float(i), round(p, 2)] for i, p in enumerate(sampled)]
-            min_p, max_p = min(sampled), max(sampled)
-        else:
-            pts = [[0.0, prev_close], [1.0, day_low], [2.0, day_high], [3.0, price]]
-            min_p = min(prev_close, day_low, day_high, price)
-            max_p = max(prev_close, day_low, day_high, price)
-
-        margin = max((max_p - min_p) * 0.08, 0.5)
-        graph_mark: dict[str, Any] = {
-            "kind": "graph",
-            "part": "amigo-stock-graph",
-            "title": f"{sym} · Trend",
-            "x_range": [0.0, float(len(pts) - 1)],
-            "y_range": [round(min_p - margin, 2), round(max_p + margin, 2)],
-            "plots": [{"points": pts, "tone": stock_tone, "label": f"{sym} Trend"}],
-            "dots": [{"x": float(len(pts) - 1), "y": round(price, 2), "label": f"{curr}{price_str}"}],
-        }
-
-        beats: list[dict[str, Any]] = [
-            {
-                "voiced": True,
-                "caption": f"{sym} is trading at {curr} {price_str}",
-                "marks": [card_mark, {"kind": "sfx", "name": "whoosh"}],
-            },
-            {
-                "voiced": False,
-                "caption": f"{sym} intraday price trend",
-                "marks": [graph_mark, {"kind": "sfx", "name": "scan"}],
-            },
-        ]
-        if change >= 0:
-            beats.append({
-                "voiced": False,
-                "caption": f"{sym} positive surge",
-                "marks": [{"kind": "emote", "name": "hype"}],
-            })
-
-        _push_roamies_ink(event_id="amigo-stock", duration=duration, clear_previous=True, beats=beats)
-        emit_avatar_act("hype" if change >= 0 else "motivate")
-    except Exception as exc:
-        logger.debug("[Interactive Stock] Error emitting: %s", exc)
-
-
-def emit_interactive_setting(setting_name: str, status_desc: str, is_on: bool, duration: float = 18.0) -> None:
-    try:
-        from amigo.services.screen_pen import emit_avatar_act
-
-        s_title = setting_name.title()
-        clean_key = re.sub(r"[^a-z0-9]", "", setting_name.lower())
-        tone = "lime" if is_on else "coral"
-        action_verb = "Turn Off" if is_on else "Turn On"
-
-        card_mark: dict[str, Any] = {
-            "kind": "card",
-            "part": "amigo-setting-card",
-            "title": f"Setting · {s_title}"[:40],
-            "heading": f"{s_title}: {'Enabled' if is_on else 'Disabled'}"[:36],
-            "text": _as_str(status_desc)[:300],
-            "items": [
-                f"Current Status: {'Active / On' if is_on else 'Disabled / Off'}",
-                "Click button below to toggle directly on screen.",
-            ],
-            "tone": tone,
-        }
-        btn_mark: dict[str, Any] = {
-            "kind": "button",
-            "part": f"act-toggle-{clean_key}",
-            "text": f"{action_verb} {s_title}",
-            "tone": "accent" if is_on else "lime",
-        }
-
-        _push_roamies_ink(
-            event_id="amigo-setting",
-            duration=duration,
-            clear_previous=True,
-            stop_previous=True,
-            beats=[
-                {
-                    "voiced": True,
-                    "caption": f"{s_title} is {'on' if is_on else 'off'}",
-                    "marks": [card_mark, {"kind": "sfx", "name": "whoosh"}],
-                },
-                {
-                    "voiced": False,
-                    "caption": f"Toggle {s_title}",
-                    "marks": [btn_mark, {"kind": "sfx", "name": "pop"}],
-                },
-            ],
-        )
-        emit_avatar_act("hype" if is_on else "wave")
-    except Exception as exc:
-        logger.debug("[Interactive Setting] Error emitting: %s", exc)
-
-
-def _emit_interactive_slider(
-    prefix: str,
-    title: str,
-    label: str,
-    level: int | float,
-    bar_tone: str,
-    down_part: str,
-    down_text: str,
-    down_tone: str,
-    up_part: str,
-    up_text: str,
-    up_tone: str,
-    caption_prefix: str,
-    adjust_caption: str,
-    duration: float = 16.0,
-) -> None:
-    try:
-        clamped = max(0, min(100, int(level)))
-        bars_mark: dict[str, Any] = {
-            "kind": "bars",
-            "part": f"amigo-{prefix}-bars",
-            "title": title,
-            "bars": [{"label": label, "value": clamped, "tone": bar_tone}],
-            "unit": "%",
-        }
-        btn_down: dict[str, Any] = {"kind": "button", "part": down_part, "text": down_text, "tone": down_tone}
-        btn_up: dict[str, Any] = {"kind": "button", "part": up_part, "text": up_text, "tone": up_tone}
-        _push_roamies_ink(
-            event_id=f"{prefix}-{int(time.time() * 1000)}",
-            duration=duration,
-            clear_previous=True,
-            beats=[
-                {
-                    "voiced": True,
-                    "caption": f"{caption_prefix} at {clamped}%",
-                    "marks": [bars_mark, {"kind": "sfx", "name": "scan"}],
-                },
-                {
-                    "voiced": False,
-                    "caption": adjust_caption,
-                    "marks": [btn_down, btn_up, {"kind": "sfx", "name": "pip"}],
-                },
-            ],
-        )
-    except Exception as exc:
-        logger.debug("[Interactive %s] Error emitting: %s", title, exc)
-
-
-def emit_interactive_volume(level: int | float, duration: float = 16.0) -> None:
-    _emit_interactive_slider(
-        prefix="vol", title="Audio Volume", label="Volume Level", level=level,
-        bar_tone="sky", down_part="act-vol-down", down_text="[-] Down 10%", down_tone="sky",
-        up_part="act-vol-up", up_text="[+] Up 10%", up_tone="teal",
-        caption_prefix="Volume", adjust_caption="Adjust volume", duration=duration,
-    )
-
-
-def emit_interactive_brightness(level: int | float, duration: float = 16.0) -> None:
-    _emit_interactive_slider(
-        prefix="bright", title="Display Brightness", label="Brightness", level=level,
-        bar_tone="amber", down_part="act-bright-down", down_text="[-] Dimmer", down_tone="amber",
-        up_part="act-bright-up", up_text="[+] Brighter", up_tone="lime",
-        caption_prefix="Brightness", adjust_caption="Adjust brightness", duration=duration,
-    )
-
-
-def emit_interactive_weather(city_name: str, temp: Any, condition: str, humidity: Any, wind: Any, duration: float = 20.0) -> None:
-    try:
-        def _to_int(val: Any, fallback: int) -> int:
-            if val is None or str(val) in ("0", "--", "unknown", ""):
-                return fallback
-            try:
-                return int(float(val))
-            except (ValueError, TypeError):
-                return fallback
-
-        t_val = _to_int(temp, 20)
-        h_val = _to_int(humidity, 50)
-        w_val = _to_int(wind, 10)
-
-        card_mark: dict[str, Any] = {
-            "kind": "card",
-            "part": "amigo-weather-card",
-            "title": f"Weather · {city_name}"[:40],
-            "heading": f"{temp}°C · {condition}"[:36],
-            "text": f"Live meteorological report for {city_name}.",
-            "items": [
-                f"Temperature: {temp}°C",
-                f"Sky Condition: {condition}",
-                f"Relative Humidity: {h_val}%",
-                f"Wind Velocity: {w_val} km/h",
-            ],
-            "tone": "sky",
-        }
-        bars_mark: dict[str, Any] = {
-            "kind": "bars",
-            "part": "amigo-weather-bars",
-            "title": f"Atmosphere · {city_name}",
-            "bars": [
-                {"label": "Temp (°C)", "value": t_val, "tone": "sky"},
-                {"label": "Humidity (%)", "value": h_val, "tone": "teal"},
-                {"label": "Wind (km/h)", "value": w_val, "tone": "coral"},
-            ],
-        }
-
-        _push_roamies_ink(
-            event_id="amigo-weather",
-            duration=duration,
-            clear_previous=True,
-            beats=[
-                {
-                    "voiced": True,
-                    "caption": f"{temp}°C and {condition} in {city_name}",
-                    "marks": [card_mark, {"kind": "sfx", "name": "whoosh"}],
-                },
-                {
-                    "voiced": False,
-                    "caption": f"Conditions in {city_name}",
-                    "marks": [bars_mark, {"kind": "sfx", "name": "scan"}],
-                },
-            ],
-        )
-    except Exception as exc:
-        logger.debug("[Interactive Weather] Error emitting: %s", exc)
-
-
-def emit_interactive_reminders(reminders: list[dict], duration: float = 25.0) -> None:
-    try:
-        from amigo.services.screen_pen import emit_avatar_act, push_overlay_event
-
-        items = [f"{r.get('message', 'Reminder')} ({r.get('target_time') or r.get('time', '')})" for r in (reminders or [])[:6]]
-        card_mark: dict[str, Any] = {
-            "kind": "card",
-            "part": "amigo-rem-card",
-            "title": "My Active Reminders",
-            "heading": f"{len(reminders)} Reminder{'s' if len(reminders) != 1 else ''}" if reminders else "No Active Reminders",
-            "text": f"You have {len(reminders)} scheduled task(s)." if reminders else "Your reminder list is clear.",
-            "items": items if items else ["All caught up!"],
-            "tone": "amber",
-        }
-
-        _push_roamies_ink(
-            event_id="amigo-rem-summary",
-            duration=duration,
-            clear_previous=True,
-            beats=[{
-                "voiced": True,
-                "caption": f"You have {len(reminders)} reminders scheduled",
-                "marks": [card_mark, {"kind": "sfx", "name": "pop"}, {"kind": "emote", "name": "remind"}],
-            }],
-        )
-        emit_avatar_act("remind")
-
-        if reminders:
-            today_items = [
-                {
-                    "id": str(r.get("id") or idx),
-                    "text": str(r.get("message") or "Reminder"),
-                    "when": str(r.get("target_time") or ""),
-                    "done": bool(r.get("done", False)),
-                }
-                for idx, r in enumerate(reminders[:8])
-            ]
-            push_overlay_event({"type": "reminders", "today": today_items, "later": [], "seconds": int(duration)})
-    except Exception as exc:
-        logger.debug("[Interactive Reminders] Error emitting: %s", exc)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -759,34 +395,9 @@ def _tool_web_search(params, query, spoken):
             is_voice=False,
             max_tokens=_ANSWER_MAX_TOKENS,
         )
-        top_sources = [
-            {"title": r.title[:60], "url": r.url}
-            for r in search_response.results[:4]
-            if getattr(r, "url", None)
-        ]
-        source_items = [f"{r.title[:45]} ({r.domain})" for r in search_response.results[:4]]
         top_images = (search_response.structured_data or {}).get("images") or []
         if top_images:
-            try:
-                from amigo.services.screen_pen import emit_roamies_images
-                emit_roamies_images(
-                    title=f"Web · {target[:24]}",
-                    images=top_images,
-                    summary=response,
-                    bullets=source_items,
-                    duration=24.0,
-                )
-            except Exception as exc:
-                logger.debug("[Web Search] emit_roamies_images error: %s", exc)
-                emit_roamies_card(
-                    title=f"Web · {target[:24]}", heading=target[:36], text=response,
-                    items=source_items, tone="teal", duration=22.0, sources=top_sources,
-                )
-        else:
-            emit_roamies_card(
-                title=f"Web · {target[:24]}", heading=target[:36], text=response,
-                items=source_items, tone="teal", duration=22.0, sources=top_sources,
-            )
+            pass
         meta = {
             "status": "success",
             "query_type": search_response.query_type,
@@ -842,7 +453,7 @@ def _tool_stock_quote(params, query, spoken):
             "timestamps": quote.timestamps,
             "as_of": quote.as_of.strftime("%b %d, %I:%M %p") if quote.as_of else "",
         }
-        emit_interactive_stock(quote)
+        pass
         return format_quote(quote), quote.url, meta
 
     if not is_internet_connected():
@@ -864,15 +475,12 @@ def _tool_open_website(params, query, spoken):
         if not title and last_link_data.get("title"):
             title = _as_str(last_link_data["title"])
 
-    if not (raw_url and ("." in raw_url or "://" in raw_url)):
+    if not raw_url:
         return "Which website would you like me to open?", None, {"status": "missing_url"}
 
-    if re.match(r"^https?://", raw_url, re.I):
-        url = raw_url
-    elif "://" in raw_url or raw_url.lower().startswith(("javascript:", "file:", "data:")):
+    url = _normalize_http_url(raw_url)
+    if not url:
         return "I can only open regular web addresses.", None, {"status": "invalid_scheme"}
-    else:
-        url = f"https://{raw_url}"
 
     try:
         opened = webbrowser.open(url)
@@ -922,7 +530,10 @@ def _tool_play_youtube(params, query, spoken):
         "status": "playing",
         "stale": False,
     })
-    webbrowser.open(media_info["url"])
+    try:
+        webbrowser.open(media_info["url"])
+    except Exception as exc:
+        logger.debug("[YouTube] webbrowser.open failed for '%s': %s", media_info["url"], exc)
 
     title = media_info.get("title")
     channel = media_info.get("channel")
@@ -1065,8 +676,8 @@ def _tool_get_weather(params, query, spoken):
             city = subj["name"]
 
     w_data = _cached_weather_data(city)
-    temp = (w_data.get("temp_c") or w_data.get("temperature")) if isinstance(w_data, dict) else None
-    if w_data and w_data.get("success", True) and temp and temp not in ("--", "unknown"):
+    temp = (w_data.get("temp_c") if w_data.get("temp_c") is not None else w_data.get("temperature")) if isinstance(w_data, dict) else None
+    if w_data and w_data.get("success", True) and temp is not None and str(temp).strip() not in ("", "--", "unknown"):
         city_name = w_data.get("city", city or "your area")
         condition = w_data.get("condition", "Clear")
         humidity = w_data.get("humidity")
@@ -1076,7 +687,7 @@ def _tool_get_weather(params, query, spoken):
             result = f"Weather in {city_name}: {temp}°C, {condition}."
         update_active_state("active_subject", {"name": city_name, "category": "weather"})
         wind = w_data.get("wind_kmh") or w_data.get("wind_speed")
-        emit_interactive_weather(city_name, temp, condition, humidity, wind)
+        pass
         return result, None, {"status": "success", "city": city_name}
 
     try:
@@ -1085,7 +696,7 @@ def _tool_get_weather(params, query, spoken):
         logger.debug("[Weather Tool] weather_command failed: %s", exc)
         result = ""
     if result:
-        emit_interactive_weather(city or "Local", "--", "Report", 50, 10)
+        pass
         return result, None, {"status": "success", "city": city or "Local"}
     if not is_internet_connected():
         return _offline_reply(query, "live weather cannot be fetched"), None, {"status": "offline"}
@@ -1099,7 +710,10 @@ def is_app_already_running(app_name: str) -> bool:
     try:
         import psutil
         for p in psutil.process_iter(["name"]):
-            name = (p.info.get("name") or "").lower().replace(".exe", "")
+            try:
+                name = (p.info.get("name") or "").lower().replace(".exe", "")
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
             if target == name or bool(re.search(rf"\b{re.escape(target)}\b", name)):
                 return True
     except Exception as exc:
@@ -1153,8 +767,11 @@ def _tool_find_file(params, query, spoken):
 
     for path in matches:
         try:
+            norm_p = os.path.normcase(os.path.abspath(path))
+            if norm_p in seen_paths:
+                continue
             stat = os.stat(path)
-            seen_paths.add(path)
+            seen_paths.add(norm_p)
             file_results.append({
                 "path": path,
                 "name": os.path.basename(path),
@@ -1168,10 +785,11 @@ def _tool_find_file(params, query, spoken):
     if len(file_results) < 3:
         for r in rag_engine.search_files_by_context(q, top_k=_FILE_RESULT_LIMIT):
             fp = r.get("filepath", "")
-            if fp and fp not in seen_paths and os.path.exists(fp):
+            norm_fp = os.path.normcase(os.path.abspath(fp)) if fp else ""
+            if fp and norm_fp not in seen_paths and os.path.exists(fp):
                 try:
                     stat = os.stat(fp)
-                    seen_paths.add(fp)
+                    seen_paths.add(norm_fp)
                     file_results.append({
                         "path": fp,
                         "name": r.get("filename", os.path.basename(fp)),
@@ -1187,14 +805,7 @@ def _tool_find_file(params, query, spoken):
         update_active_state("active_file", {"path": file_results[0]["path"], "name": file_results[0]["name"]})
         update_active_state("found_files", [f["path"] for f in file_results[:_FILE_RESULT_LIMIT]])
         file_items = [f"{f['name']} ({f.get('extension', 'file')})" for f in file_results[:6]]
-        emit_roamies_card(
-            title=f"Files · {len(file_results)} found",
-            heading=f"Found {len(file_results)} File{'s' if len(file_results) != 1 else ''}",
-            text=f"Matching search results for '{q}'.",
-            items=file_items,
-            tone="teal",
-            duration=18.0,
-        )
+        pass
         lines = [f"I found {len(file_results)} matching file{'s' if len(file_results) != 1 else ''}:"]
         for i, f in enumerate(file_results[:_FILE_RESULT_LIMIT], 1):
             clean_t = os.path.splitext(f["name"])[0].replace("_", " ").replace("-", " ").title()
@@ -1228,14 +839,7 @@ def _tool_read_screen(params, query, spoken):
         screen_items = [f"Window: {win_title}"]
         if screen_text:
             screen_items.append(f"Snippet: {screen_text[:120]}...")
-        emit_roamies_card(
-            title=f"Screen Vision · {win_title}",
-            heading="Screen Inspected",
-            text=reply_snippet[:240],
-            items=screen_items,
-            tone="lilac",
-            duration=18.0,
-        )
+        pass
         return res.get("reply", "I inspected your screen."), None, {
             "status": "success",
             "window_title": win_title,
@@ -1311,7 +915,7 @@ def _tool_memory_recall(params, query, spoken):
         if r.get("score", 0) >= _MEMORY_SCORE_THRESHOLD and r.get("text"):
             recalled_facts.append(r["text"])
 
-    prefs = rag_engine.load_profile().get("preferences", {})
+    prefs = (rag_engine.load_profile() or {}).get("preferences") or {}
     for k, v in prefs.items():
         if str(k).lower() in q_low or (_as_str(v) and str(v).lower() in q_low):
             recalled_facts.append(f"{k}: {v}")
@@ -1398,15 +1002,7 @@ def _tool_ask_document(params, query, spoken, conversation_history=None):
     source_list = "; ".join(f"[{s['id']}] {s['file']} — {s['location']}" for s in sources)
     primary_file = sources[0].get("file", "Document")
     card_sources = [{"file": _as_str(s.get("file")), "location": _as_str(s.get("location"))} for s in sources[:4]]
-    emit_roamies_card(
-        title=f"Document · {primary_file}",
-        heading=question[:36],
-        text=response,
-        items=[f"{s['file']} ({s['location']})" for s in sources[:4]],
-        tone="teal",
-        duration=22.0,
-        sources=card_sources,
-    )
+    pass
     return f"{response.rstrip()}\n\nSources: {source_list}".strip(), None, {
         "status": "success",
         "doc_context_used": True,
@@ -1437,7 +1033,7 @@ def _tool_summarize_document(params, query, spoken):
                 is_voice=False,
                 max_tokens=_ANSWER_MAX_TOKENS,
             )
-            emit_roamies_card(title=f"Summary · {fname}", heading=fname[:36], text=summary, tone="teal", duration=22.0)
+            pass
             return summary, None, {"status": "completed", "file": target_path}
 
     return "Which document would you like me to summarize?", None, {"status": "missing_document"}
@@ -1466,8 +1062,10 @@ def _tool_chat(params, query, spoken, conversation_history=None):
     is_repetition = False
     if direct_reply and conv_history:
         last_turn = conv_history[-1]
-        last_assistant = _as_str(
-            last_turn.get("assistant") or last_turn.get("assistant_reply") or last_turn.get("response")
+        last_assistant = (
+            _as_str(last_turn.get("assistant") or last_turn.get("assistant_reply") or last_turn.get("response"))
+            if isinstance(last_turn, dict)
+            else ""
         )
         if last_assistant and len(direct_reply) > 10:
             if direct_reply in last_assistant or last_assistant in direct_reply:
@@ -1475,7 +1073,7 @@ def _tool_chat(params, query, spoken, conversation_history=None):
 
     if direct_reply and not doc_context and not is_repetition:
         if "\n" in direct_reply or len(direct_reply) > 180:
-            emit_roamies_card(title="Amigo", heading=(query or "Explanation")[:36], text=direct_reply, tone="teal", duration=20.0)
+            pass
         return direct_reply, None, {"doc_context_used": False}
 
     if not _as_str(query) and direct_reply and not is_repetition:
@@ -1484,14 +1082,14 @@ def _tool_chat(params, query, spoken, conversation_history=None):
     mood = _as_str(params.get("mood")).lower()
     if mood:
         try:
-            from amigo.services.screen_pen import emit_avatar_act
-            emit_avatar_act(mood)
+            pass
+            pass
         except Exception as exc:
             logger.debug("[Chat] Avatar act skipped: %s", exc)
 
     ai_reply = get_ai_response(query, doc_context=doc_context, conversation_history=conv_history)
     if ai_reply and ("\n" in ai_reply or len(ai_reply) > 180):
-        emit_roamies_card(title="Amigo", heading=(query or "Explanation")[:36], text=ai_reply, tone="teal", duration=20.0)
+        pass
     return ai_reply, None, ({"doc_context_used": True} if doc_context else {})
 
 
@@ -1507,11 +1105,14 @@ def _tool_press_key(params, query, spoken):
 def _tool_click_screen(params, query, spoken):
     import pyautogui
     params = params if isinstance(params, dict) else {}
-    x, y, button = params.get("x"), params.get("y"), params.get("button", "left")
+    x, y = params.get("x"), params.get("y")
+    raw_btn = _as_str(params.get("button") or "left").lower()
+    button = raw_btn if raw_btn in ("left", "right", "middle") else "left"
     try:
         if x is not None and y is not None:
-            pyautogui.click(int(x), int(y), button=button)
-            return f"Clicked at ({x}, {y}).", None, {"status": "success"}
+            ix, iy = int(round(float(x))), int(round(float(y)))
+            pyautogui.click(ix, iy, button=button)
+            return f"Clicked at ({ix}, {iy}).", None, {"status": "success"}
         pyautogui.click(button=button)
         return "Clicked.", None, {"status": "success"}
     except Exception as e:
@@ -1563,8 +1164,11 @@ def _tool_screen_act(params, query, spoken):
                 return "Which key or shortcut should I press?", None, {"status": "missing_key"}
             step = {"do": "key", "key": keys}
         elif action in ("scroll", "scroll_down", "scroll_up"):
-            step = {"do": "scroll", "direction": _SCROLL_DIRS.get(target.lower(), "down")}
+            default_dir = "up" if action == "scroll_up" else "down"
+            step = {"do": "scroll", "direction": _SCROLL_DIRS.get(target.lower(), default_dir)}
         elif action == "choose":
+            if not target or not text:
+                return "Which field and option should I choose?", None, {"status": "missing_params"}
             step = {"do": "choose", "field": target, "option": text}
         elif action == "wait":
             try:
@@ -1576,19 +1180,12 @@ def _tool_screen_act(params, query, spoken):
             return "Which on-screen action should I perform: click, fill, type, press, scroll, or choose?", None, {"status": "invalid_action"}
         plan_steps = [step]
 
-    from amigo.services import hands, screen_pen
+    from amigo.services import hands
 
     def _on_hands_progress(ev):
         bounds = ev.get("bounds") if isinstance(ev, dict) else None
         if ev.get("ev") == "step" and isinstance(bounds, list) and len(bounds) == 4:
-            screen_pen.push_overlay_event({
-                "type": "ink",
-                "id": f"hands-step-{int(time.time() * 1000)}",
-                "seg": 0,
-                "last": True,
-                "fade": 2.0,
-                "beats": [{"marks": [{"kind": "ring", "part": "p1", "at": {"rect": bounds}, "tone": "teal"}]}],
-            })
+            pass
 
     plan: dict[str, Any] = {"steps": plan_steps}
     if app and app.lower() not in ("front", "current", "active", "screen"):
@@ -1617,8 +1214,11 @@ def _is_system_audio_playing() -> bool:
         import pythoncom
         from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
 
-        hr = pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
-        com_initialized = hr in (0, 1)
+        try:
+            pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
+            com_initialized = True
+        except Exception:
+            com_initialized = False
         sessions = None
         try:
             sessions = AudioUtilities.GetAllSessions()
@@ -2008,7 +1608,7 @@ def _tool_show_images(params, query, spoken):
         return spoken or "What would you like to see images of?", None, {"status": "missing_query"}
 
     from amigo.services.web_search import search_images
-    from amigo.services.screen_pen import emit_roamies_images
+    pass
 
     img_future = _IO_EXECUTOR.submit(search_images, target, 4)
     exp_future = (
@@ -2039,24 +1639,11 @@ def _tool_show_images(params, query, spoken):
 
     if images:
         bullets = [f"{im['title'][:40]} ({im['domain']})" for im in images[:4] if im.get("title") and im.get("domain")]
-        emit_roamies_images(
-            title=f"Images · {target[:28]}",
-            images=images,
-            summary=explanation or f"Visual results for {target}.",
-            bullets=bullets,
-            duration=26.0,
-        )
+        pass
         speech = spoken or (explanation if explanation else f"Here are image results for {target}.")
     else:
         desc = explanation or f"No direct web images found for {target}."
-        emit_roamies_card(
-            title=f"Images · {target[:28]}",
-            heading=target[:36],
-            text=desc,
-            items=[f"Query: {target}", "Visual summary displayed"],
-            tone="teal",
-            duration=22.0,
-        )
+        pass
         speech = spoken or (explanation if explanation else f"I couldn't find web photos for {target}, but here is a visual overview: {desc}")
 
     return speech, primary_url, {
@@ -2080,12 +1667,6 @@ def _tool_new_tab(params, query, spoken):
     return spoken, None, {"status": "success"}
 
 
-def _level_result(res, default_msg):
-    if isinstance(res, (tuple, list)):
-        return res[-1]
-    return res if isinstance(res, str) else default_msg
-
-
 def _tool_set_volume(params, query, spoken):
     params = params if isinstance(params, dict) else {}
     action = _as_str(params.get("action")).lower()
@@ -2098,7 +1679,7 @@ def _tool_set_volume(params, query, spoken):
                 os_automation.set_volume(val)
                 actual = os_automation.get_volume()
                 final_val = actual if actual is not None else val
-                emit_interactive_volume(final_val)
+                pass
                 return "", None, {"status": "volume_set", "volume": final_val}
             return "What volume level would you like, from 0 to 100?", None, {"status": "invalid_level"}
         except (ValueError, TypeError):
@@ -2107,7 +1688,7 @@ def _tool_set_volume(params, query, spoken):
 
     if action == "mute":
         os_automation.mute()
-        emit_interactive_volume(0)
+        pass
         return "", None, {"status": "muted"}
     if action == "unmute":
         unmute_fn = getattr(os_automation, "unmute", None)
@@ -2118,19 +1699,19 @@ def _tool_set_volume(params, query, spoken):
             os_automation.set_volume(current_vol if (current_vol is not None and current_vol > 0) else 50)
         actual = os_automation.get_volume()
         final_val = actual if actual is not None else 50
-        emit_interactive_volume(final_val)
+        pass
         return "", None, {"status": "unmuted", "volume": final_val}
     if action == "volume_up":
         os_automation.volume_up()
         actual = os_automation.get_volume()
         vol = actual if actual is not None else 65
-        emit_interactive_volume(vol)
+        pass
         return "", None, {"status": "volume_up", "volume": vol}
     if action == "volume_down":
         os_automation.volume_down()
         actual = os_automation.get_volume()
         vol = actual if actual is not None else 45
-        emit_interactive_volume(vol)
+        pass
         return "", None, {"status": "volume_down", "volume": vol}
     return "What volume level would you like, from 0 to 100?", None, {"status": "missing_level"}
 
@@ -2144,8 +1725,8 @@ def _tool_set_brightness(params, query, spoken):
         level = val
     except (ValueError, TypeError):
         return "What brightness level would you like, from 0 to 100?", None, {"status": "missing_level"}
-    emit_interactive_brightness(level)
     os_automation.set_brightness(level)
+    pass
     return "", None, {"status": "brightness_set", "brightness": level}
 
 
@@ -2187,7 +1768,7 @@ def _tool_control_windows_system(params, query, spoken):
 def _tool_screen_pen_guide(params, query, spoken):
     params = params if isinstance(params, dict) else {}
     from amigo.services.screen_pen import screen_pen_guide
-    duration = float(params.get("duration", 18.0))
+    duration = _safe_float(params.get("duration"), 18.0, min_val=1.0, max_val=120.0)
     res = screen_pen_guide(
         steps=params.get("steps") or [],
         topic=params.get("topic") or query,
@@ -2210,7 +1791,7 @@ def _tool_screen_pen_annotate(params, query, spoken):
     beats = params.get("beats")
     data = params.get("data")
     color = params.get("color", "teal")
-    duration = float(params.get("duration", 12.0))
+    duration = _safe_float(params.get("duration"), 12.0, min_val=1.0, max_val=120.0)
     normalized = bool(params.get("normalized", True))
 
     if not action:
@@ -2276,9 +1857,27 @@ def _tool_change_setting(params, query, spoken):
         from amigo.services.os_settings import change_setting, get_setting_state
         ok, msg = change_setting(s, value=val, confirmed=confirmed)
         if not ok and not confirmed:
-            return msg, None, {"requires_confirmation": True, "action_type": "change_setting", "setting": s, "value": val}
+            global _PENDING_CONFIRMATION
+            clean_params = {k: v for k, v in params.items() if k != "confirmed"}
+            with _state_lock:
+                _PENDING_CONFIRMATION = {
+                    "tool": "change_setting",
+                    "params": clean_params,
+                    "query": query,
+                    "action": f"change {s}",
+                    "created": time.time(),
+                    "timer_started": None,
+                    "remaining_actions": [],
+                }
+            return msg, None, {
+                "status": "requires_confirmation",
+                "requires_confirmation": True,
+                "action_type": "change_setting",
+                "setting": s,
+                "value": val,
+            }
         _, is_on, _ = get_setting_state(s)
-        emit_interactive_setting(s, msg, bool(is_on))
+        pass
         return msg, None, {"status": "success", "setting": s, "is_on": bool(is_on)}
     except Exception as exc:
         logger.error("[Change Setting Error]: %s", exc)
@@ -2293,7 +1892,7 @@ def _tool_get_setting(params, query, spoken):
     try:
         from amigo.services.os_settings import get_setting_state
         _, is_on, msg = get_setting_state(s)
-        emit_interactive_setting(s, msg, bool(is_on))
+        pass
         return msg, None, {"status": "success", "setting": s, "is_on": bool(is_on)}
     except Exception as exc:
         logger.error("[Get Setting Error]: %s", exc)
@@ -2333,18 +1932,11 @@ def _tool_set_timer(params, query, spoken):
     label = _as_str(params.get("label") or "Timer")
     mins, secs = int(parsed_secs // 60), int(parsed_secs % 60)
     timer_items = [f"Duration: {mins}m {secs}s", f"Label: {label}"] if parsed_secs else [msg]
-    emit_roamies_card(
-        title=f"Timer · {label}",
-        heading=f"{mins}m {secs}s Countdown" if parsed_secs else "Timer Started",
-        text=msg,
-        items=timer_items,
-        tone="teal",
-        duration=18.0,
-    )
+    pass
     try:
-        from amigo.services.screen_pen import emit_avatar_act, emit_overlay_sfx
-        emit_overlay_sfx("pop")
-        emit_avatar_act("remind")
+        pass
+        pass
+        pass
     except Exception as exc:
         logger.debug("[Set Timer] Avatar/SFX skipped: %s", exc)
     return msg, None, {"status": "success", "seconds": parsed_secs}
@@ -2353,20 +1945,20 @@ def _tool_set_timer(params, query, spoken):
 def _tool_set_reminder(params, query, spoken):
     msg = handle_set_reminder(params, query)
     reminders = get_active_data().get("reminders", [])
-    emit_interactive_reminders(reminders)
+    pass
     return msg, None, {"cards": [], "reminders": reminders}
 
 
 def _tool_list_reminders(params, query, spoken):
     msg = handle_list_reminders()
     reminders = get_active_data().get("reminders", [])
-    emit_interactive_reminders(reminders)
+    pass
     return msg, None, {"cards": [], "reminders": reminders}
 
 
 def _tool_cancel_reminder(params, query, spoken):
     res_msg = handle_cancel_reminder(params)
-    emit_roamies_card(title="Reminder Update", heading="Reminder Cancelled", text=res_msg, tone="coral", duration=14.0)
+    pass
     return res_msg, None, {"status": "cancelled"}
 
 
@@ -2384,32 +1976,27 @@ def _tool_snooze_reminder(params, query, spoken):
                 dur_secs = parsed
     msg = handle_snooze_reminder(params, duration_seconds=dur_secs)
     reminders = get_active_data().get("reminders", [])
-    emit_interactive_reminders(reminders)
-    emit_roamies_card(title="Reminder Snoozed", heading="Snoozed", text=msg, tone="sky", duration=14.0)
+    pass
+    pass
     return msg, None, {"cards": [], "reminders": reminders}
 
 
 def _tool_start_focus_mode(params, query, spoken):
     params = params if isinstance(params, dict) else {}
-    minutes = int(params.get("duration_minutes") or 30)
+    raw_mins = params.get("duration_minutes")
+    parsed_secs = parse_relative_seconds(_as_str(raw_mins)) if isinstance(raw_mins, str) and not raw_mins.strip().isdigit() else 0
+    minutes = max(1, int(round(parsed_secs / 60.0))) if parsed_secs else _safe_int(raw_mins, 30, min_val=1, max_val=480)
     goal = _as_str(params.get("goal") or params.get("task") or "Deep Work")
     from amigo.core.proactive_intelligence import start_focus_session
     msg = start_focus_session(duration_minutes=minutes, goal=goal)
-    emit_roamies_card(
-        title="Focus Mode",
-        heading=f"Focus: {goal}"[:36],
-        text=f"Focus session active for {minutes} minutes.",
-        items=[f"Goal: {goal}", f"Duration: {minutes} minutes", "Notifications quieted"],
-        tone="teal",
-        duration=20.0,
-    )
+    pass
     return msg, None, {"cards": []}
 
 
 def _tool_morning_briefing(params, query, spoken):
     from amigo.core.proactive_intelligence import generate_morning_briefing
     summary, items = generate_morning_briefing()
-    emit_roamies_card(title="Morning Briefing", heading="Today's Overview", text=summary, items=items, tone="amber", duration=25.0)
+    pass
     return summary, None, {"cards": []}
 
 
@@ -2430,7 +2017,7 @@ def _tool_read_emails(params, query, spoken):
         from amigo.services.mail_integration import get_email_summary_text, is_outlook_available
         if not is_outlook_available():
             return "Outlook is not available.", None, {"status": "unavailable"}
-        summary = get_email_summary_text(int(params.get("count") or _FILE_RESULT_LIMIT))
+        summary = get_email_summary_text(_safe_int(params.get("count"), _FILE_RESULT_LIMIT, min_val=1, max_val=50))
         return get_ai_response(f"Summarize these emails naturally:\n{summary}", use_memory=False), None, {"status": "success"}
     except Exception as exc:
         logger.debug("[Read Emails] Failed: %s", exc)
@@ -2963,6 +2550,8 @@ _CORE_TOOL_NAMES = (
     "play_youtube",
     "open_app",
     "close_app",
+    "type_text",
+    "press_key",
     "media_control",
     "set_volume",
     "time_date",
@@ -3085,7 +2674,8 @@ _NATIVE_AGENT_SYSTEM_PROMPT = """You are Amigo, a capable voice and desktop AI a
 
 Rules:
 - Use native tool calls whenever an action, device control, local file lookup, or external/live information (news, release dates, song lyrics, exact quotes, weather) is needed.
-- If a specialized tool is not in your current tool list (system power/brightness, UI clicking/typing, email/calendar, writing/clipboard, reminders management, voice/settings, stocks/websites), call `open_more_tools` with the matching category first.
+- For multi-step or compound commands (e.g. "open Notepad and write hi in it", "set volume to 50 and play jazz", "search X and open Y"), emit ALL required tool calls in execution order in the same response — never execute only the first part and drop the rest.
+- If ANY part of a single or multi-step request needs a specialized tool not in your current tool list (system power/brightness, UI clicking/act_in_app, email/calendar, writing/clipboard, reminders management, voice/settings, stocks/websites), call `open_more_tools` with the matching category first.
 - Never fabricate song lyrics, exact quotes, release dates, or unverified facts — call `web_search` instead, or state clearly that you cannot verify them.
 - Never mention internal tool names or schemas to the user; if no tool is needed, reply directly in natural plain text.
 """
@@ -3124,7 +2714,7 @@ def _build_native_agent_messages(query: str, conversation_history: list | None =
 
 
 def _coerce_param_value(raw_val: str, prop_schema: dict | None) -> Any:
-    val = raw_val.strip()
+    val = html.unescape(raw_val).strip()
     if not prop_schema:
         return val
     ptype = prop_schema.get("type")
@@ -3134,7 +2724,11 @@ def _coerce_param_value(raw_val: str, prop_schema: dict | None) -> Any:
         try:
             return int(val)
         except ValueError:
-            return val
+            try:
+                f = float(val)
+                return int(f) if math.isfinite(f) and f.is_integer() else val
+            except ValueError:
+                return val
     if ptype == "number":
         try:
             return float(val)
@@ -3251,48 +2845,6 @@ _POWER_ACTION_MAP = {
 }
 
 
-def _build_grounding_text(query: str, conversation_history: list | None = None) -> str:
-    parts = [_as_str(query)]
-    if conversation_history:
-        for turn in conversation_history[-3:]:
-            if isinstance(turn, dict):
-                parts.extend(
-                    _as_str(turn.get(k))
-                    for k in ("user", "assistant", "assistant_reply", "response", "text", "content")
-                    if turn.get(k)
-                )
-            elif turn:
-                parts.append(str(turn))
-    return " ".join(p for p in parts if p)
-
-
-def _is_tokens_grounded(value: str, grounding_text: str) -> bool:
-    if not value or not grounding_text:
-        return False
-    g_low = grounding_text.lower()
-    g_squash = re.sub(r"[^\w]+", "", g_low, flags=re.UNICODE)
-    v_squash = re.sub(r"[^\w]+", "", value.lower(), flags=re.UNICODE)
-    if len(v_squash) >= 3 and (v_squash in g_squash or (len(g_squash) >= 4 and g_squash in v_squash)):
-        return True
-    g_toks = re.findall(r"\w+", g_low, flags=re.UNICODE)
-    v_toks = [t for t in re.findall(r"\w+", value.lower(), flags=re.UNICODE) if len(t) >= 2]
-    if not v_toks or not g_toks:
-        return False
-    for vt in v_toks:
-        for gt in g_toks:
-            if len(gt) < 2:
-                continue
-            if vt == gt or (len(gt) >= 4 and (gt in vt or vt in gt)):
-                return True
-            if (
-                len(vt) >= 4
-                and len(gt) >= 4
-                and difflib.SequenceMatcher(None, vt, gt).ratio() >= _GROUNDING_SIMILARITY_THRESHOLD
-            ):
-                return True
-    return False
-
-
 def _is_valid_percentage(lvl: Any) -> bool:
     try:
         return lvl is not None and not isinstance(lvl, bool) and 0 <= int(lvl) <= 100
@@ -3318,9 +2870,8 @@ def _validate_tool_specific_params(t_name: str, call_params: dict, has_prior_out
             errors.append("Tool 'memory_recall' with action='recall' requires 'query'.")
     elif t_name == "open_website":
         site_url = _as_str(call_params.get("url"))
-        parsed_url = urllib.parse.urlparse(site_url if "://" in site_url else f"https://{site_url}")
-        if not site_url or "." not in (parsed_url.netloc or ""):
-            errors.append("Tool 'open_website' requires a valid domain or URL in 'url'.")
+        if site_url and not _normalize_http_url(site_url):
+            errors.append("Tool 'open_website' requires a valid http/https domain or URL in 'url'.")
     elif t_name == "read_emails":
         if _as_str(call_params.get("action")).lower() == "search" and not _as_str(call_params.get("query")):
             errors.append("Tool 'read_emails' with action='search' requires 'query'.")
@@ -3356,7 +2907,7 @@ def _validate_tool_specific_params(t_name: str, call_params: dict, has_prior_out
     return errors
 
 
-def _validate_action_plan(tool_calls: list[dict], grounding_text: str | None = None) -> list[str]:
+def _validate_action_plan(tool_calls: list[dict]) -> list[str]:
     errors: list[str] = []
     prior_tools: set[str] = set()
     upstream_output_tools = {
@@ -3388,6 +2939,13 @@ def _validate_action_plan(tool_calls: list[dict], grounding_text: str | None = N
                 errors.append("Tool 'open_file' requires either 'path' or 'target_index'.")
             prior_tools.add(t_name)
             continue
+
+        if t_name == "open_website" and not _as_str(call_params.get("url")):
+            state = get_active_state(clean_expired=True)
+            has_prior_link = bool(_as_str((state.get("last_link") or state.get("last_search") or {}).get("url")))
+            if has_prior_link or "web_search" in prior_tools:
+                prior_tools.add(t_name)
+                continue
 
         has_prior_output = idx > 0 and bool(prior_tools & upstream_output_tools)
         missing = [
@@ -3466,12 +3024,16 @@ def _build_clarification_action(query: str, tool_calls: list[dict]) -> tuple[lis
     }], clarify_msg
 
 
+_RE_MULTI_CLAUSE = re.compile(r"\b(?:and|then|also|after\s+that|next)\b|,|;", re.IGNORECASE)
+
+
 def _route_with_llm(query: str, conversation_history: list | None = None) -> tuple[list[dict], str]:
     messages = _build_native_agent_messages(query, conversation_history=conversation_history)
     active_tools = get_core_openai_tools()
     loaded_names = {t["function"]["name"] for t in active_tools}
     response = ""
     tool_calls: list[dict] = []
+    accumulated_calls: list[dict] = []
     plain_text = ""
 
     for _hop in range(3):
@@ -3499,21 +3061,87 @@ def _route_with_llm(query: str, conversation_history: list | None = None) -> tup
             for c in tool_calls
             if c.get("tool") == "open_more_tools"
         ]
+        real_calls = [c for c in tool_calls if c.get("tool") != "open_more_tools"]
+        for rc in real_calls:
+            if rc not in accumulated_calls:
+                accumulated_calls.append(rc)
+
         if expand_cats:
             extra_tools = [t for t in _openai_tools_for_groups(expand_cats) if t["function"]["name"] not in loaded_names]
             for t in extra_tools:
                 loaded_names.add(t["function"]["name"])
                 active_tools.append(t)
-            active_tools = [t for t in active_tools if t["function"]["name"] != "open_more_tools"]
+            all_group_tools = {n for group in _TOOL_GROUPS.values() for n in group}
+            if _hop >= 1 or all_group_tools.issubset(loaded_names):
+                active_tools = [t for t in active_tools if t["function"]["name"] != "open_more_tools"]
             messages.append({"role": "assistant", "content": response})
-            messages.append({
-                "role": "tool",
-                "content": f"Loaded tools for {', '.join(expand_cats)}: {', '.join(t['function']['name'] for t in extra_tools) or 'none'}. Now call the exact tool.",
-            })
+            if extra_tools:
+                tool_msg = f"Loaded tools for {', '.join(expand_cats)}: {', '.join(t['function']['name'] for t in extra_tools)}. Now output all tool calls required for the full user request in order."
+            else:
+                valid_cats = ", ".join(sorted(_TOOL_GROUPS.keys()))
+                tool_msg = f"No new tools loaded for {', '.join(expand_cats)}. Valid categories are: {valid_cats}. Output all tool calls required for the full user request in order."
+            messages.append({"role": "tool", "content": tool_msg})
             continue
         break
 
-    tool_calls = [c for c in tool_calls if c.get("tool") != "open_more_tools"]
+    tool_calls = accumulated_calls
+
+    # Multi-step continuation: small local models often stop after emitting the first tool call
+    # on compound requests ("open X and write Y"). Prompt once for any remaining step.
+    if tool_calls and _RE_MULTI_CLAUSE.search(query):
+        for _cont in range(3):
+            if len(tool_calls) >= 5:
+                break
+            planned_desc = ", ".join(c.get("tool", "") for c in tool_calls)
+            cont_prompt = (
+                f"Planned so far: {planned_desc}. "
+                f"Check the full user request: '{query}'. "
+                "If there is any remaining action not yet planned, call the next tool now "
+                "(or call open_more_tools if a needed tool is not in your list). "
+                "If every part of the request is already covered, reply ONLY with DONE."
+            )
+            messages.append({"role": "assistant", "content": response})
+            messages.append({"role": "tool", "content": cont_prompt})
+            try:
+                cont_resp = query_local_llm(
+                    messages,
+                    system_prompt="",
+                    max_tokens=_ROUTE_MAX_TOKENS,
+                    temperature=0.0,
+                    repeat_penalty=1.15,
+                    thinking=False,
+                    sanitize=False,
+                    tools=active_tools,
+                    tool_choice="auto",
+                    raise_on_error=False,
+                )
+            except Exception:
+                break
+            next_calls, _ = _parse_native_tool_calls(cont_resp)
+            if not next_calls:
+                break
+            response = cont_resp
+            expand_cats = [
+                _as_str((c.get("params") or {}).get("category"))
+                for c in next_calls
+                if c.get("tool") == "open_more_tools"
+            ]
+            new_real = [c for c in next_calls if c.get("tool") != "open_more_tools"]
+            added = False
+            for nc in new_real:
+                if nc not in tool_calls:
+                    tool_calls.append(nc)
+                    added = True
+            if expand_cats:
+                extra_tools = [t for t in _openai_tools_for_groups(expand_cats) if t["function"]["name"] not in loaded_names]
+                for t in extra_tools:
+                    loaded_names.add(t["function"]["name"])
+                    active_tools.append(t)
+                active_tools = [t for t in active_tools if t["function"]["name"] != "open_more_tools"]
+                continue
+            if not added:
+                break
+
     _normalize_tool_calls(tool_calls, plain_text)
     schema_errors = _validate_action_plan(tool_calls)
 
@@ -3645,6 +3273,7 @@ def execute_tool(
     with _state_lock:
         handler = UI_TOOL_HANDLERS.get(tool, _tool_chat)
     params = params if isinstance(params, dict) else {}
+    prev_ctx = getattr(_call_ctx, "value", None)
     _call_ctx.value = {
         "tool": tool,
         "params": params,
@@ -3666,28 +3295,51 @@ def execute_tool(
         logger.exception("Error executing tool '%s'", tool)
         return "Sorry, I couldn't complete that.", None, {"error": str(e), "tool": tool}
     finally:
-        _call_ctx.value = None
+        _call_ctx.value = prev_ctx
 
 
-def _inject_prev_output(params: dict, last_tool_output: str) -> dict:
+def _replace_prev_recursive(obj: Any, last_tool_output: str) -> tuple[Any, bool]:
+    if isinstance(obj, str):
+        if _RE_PREV_PLACEHOLDER.search(obj):
+            return _RE_PREV_PLACEHOLDER.sub(lambda _: last_tool_output, obj), True
+        return obj, False
+    if isinstance(obj, list):
+        replaced_any = False
+        new_list = []
+        for item in obj:
+            new_item, r = _replace_prev_recursive(item, last_tool_output)
+            replaced_any = replaced_any or r
+            new_list.append(new_item)
+        return new_list, replaced_any
+    if isinstance(obj, dict):
+        replaced_any = False
+        new_dict = {}
+        for k, v in obj.items():
+            new_v, r = _replace_prev_recursive(v, last_tool_output)
+            replaced_any = replaced_any or r
+            new_dict[k] = new_v
+        return new_dict, replaced_any
+    return obj, False
+
+
+def _inject_prev_output(params: dict, last_tool_output: str, tool_name: str = "") -> dict:
     if not last_tool_output:
         return params
-    updated = dict(params)
-    replaced_explicit = False
-    for k, v in list(updated.items()):
-        if isinstance(v, str) and _RE_PREV_PLACEHOLDER.search(v):
-            updated[k] = _RE_PREV_PLACEHOLDER.sub(lambda _: last_tool_output, v)
-            replaced_explicit = True
+    updated, replaced_explicit = _replace_prev_recursive(params, last_tool_output)
+    if not isinstance(updated, dict):
+        return params
     if not replaced_explicit:
         for key in ("content", "text", "context", "prompt", "query", "code", "data"):
             if key in updated and not updated.get(key):
                 updated[key] = last_tool_output
+                return updated
+        schema = get_tool_schema(tool_name) if tool_name else None
+        props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+        required = set(((schema or {}).get("parameters") or {}).get("required") or [])
+        for key in ("content", "text", "context", "prompt", "query"):
+            if key in required and key in props and not updated.get(key):
+                updated[key] = last_tool_output
                 break
-        else:
-            for key in ("content", "text", "context", "prompt"):
-                if not updated.get(key):
-                    updated[key] = last_tool_output
-                    break
     return updated
 
 
@@ -3702,10 +3354,12 @@ def execute_actions(
 
     for idx, action in enumerate(valid_actions):
         tool = action.get("tool", "chat")
+        if idx > 0 and valid_actions[idx - 1].get("tool") == "open_app" and tool in ("type_text", "press_key", "act_in_app", "screen_act"):
+            time.sleep(0.8)
         params = action.get("params", {}) if isinstance(action.get("params"), dict) else {}
         params = {k: v for k, v in params.items() if k != "confirmed"}
         spoken = action.get("speak", "") or params.get("speak", "") or params.get("reply", "") or params.get("response", "")
-        params = _inject_prev_output(params, last_tool_output)
+        params = _inject_prev_output(params, last_tool_output, tool_name=tool)
 
         res_spoken, res_url, meta = execute_tool(
             tool,

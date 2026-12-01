@@ -1,7 +1,7 @@
 """
 Unified Speech Engine Module for Amigo Voice Assistant.
 Handles high-fidelity Neural Text-to-Speech (TTS via Supertonic 3 / 44.1kHz Offline ONNX neural engine)
-and Offline Multilingual Speech-to-Text (STT via Faster-Whisper + Silero VAD).
+and Speech-to-Text (STT via Google Speech Recognition with Faster-Whisper offline fallback).
 """
 
 import ast
@@ -1204,16 +1204,24 @@ def get_stt_recognizer():
 
 
 def is_stt_available() -> bool:
-    return get_stt_recognizer() is not None
+    try:
+        import speech_recognition as _sr  # noqa: F401
+        return True
+    except ImportError:
+        return get_stt_recognizer() is not None
 
 
 def get_stt_engine_name() -> str:
-    if is_stt_available():
-        return f"Faster-Whisper ({_WHISPER_MODEL_SIZE} Multilingual STT)"
-    return "Unavailable"
+    try:
+        import speech_recognition as _sr  # noqa: F401
+        return "Google Speech-to-Text (SpeechRecognition)"
+    except ImportError:
+        if get_stt_recognizer() is not None:
+            return f"Faster-Whisper ({_WHISPER_MODEL_SIZE} Offline Fallback)"
+        return "Unavailable"
 
 
-def transcribe_samples(samples: np.ndarray, sample_rate: int = 16000) -> str:
+def _transcribe_samples_whisper(samples: np.ndarray, sample_rate: int = 16000) -> str:
     model = get_stt_recognizer()
     if model is None or samples is None:
         return ""
@@ -1257,14 +1265,76 @@ def transcribe_samples(samples: np.ndarray, sample_rate: int = 16000) -> str:
         return ""
 
 
+def _recognize_google_audio_data(audio_data) -> str:
+    import speech_recognition as sr
+
+    recognizer = sr.Recognizer()
+    kwargs: dict[str, Any] = {}
+    if _STT_LANGUAGE:
+        kwargs["language"] = _STT_LANGUAGE
+    return (recognizer.recognize_google(audio_data, **kwargs) or "").strip()
+
+
+def transcribe_samples(samples: np.ndarray, sample_rate: int = 16000) -> str:
+    if samples is None:
+        return ""
+
+    try:
+        samples = _to_mono_float32(samples)
+        if samples.size == 0:
+            return ""
+
+        sample_rate = int(sample_rate) if sample_rate and int(sample_rate) > 0 else 16000
+        if sample_rate != 16000:
+            samples = _resample_audio(samples, sample_rate, 16000)
+
+        if len(samples) < 1600:
+            return ""
+
+        peak = float(np.max(np.abs(samples)))
+        if peak < 0.005:
+            return ""
+
+        try:
+            import speech_recognition as sr
+
+            pcm16 = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+            audio_data = sr.AudioData(pcm16.tobytes(), 16000, 2)
+            return _recognize_google_audio_data(audio_data)
+        except sr.UnknownValueError:
+            return ""
+        except sr.RequestError as req_err:
+            logger.warning("[STT] Google STT request failed (%s); falling back to Faster-Whisper.", req_err)
+            return _transcribe_samples_whisper(samples, 16000)
+        except ImportError:
+            return _transcribe_samples_whisper(samples, 16000)
+    except Exception as e:
+        logger.error("[STT] Transcription error: %s", e)
+        return ""
+
+
 def transcribe_audio_data(audio_data) -> str:
+    try:
+        import speech_recognition as sr
+
+        try:
+            return _recognize_google_audio_data(audio_data)
+        except sr.UnknownValueError:
+            return ""
+        except sr.RequestError as req_err:
+            logger.warning("[STT] Google STT request failed (%s); falling back to Faster-Whisper.", req_err)
+    except ImportError:
+        pass
+    except Exception as e:
+        logger.error("[STT] Google STT AudioData error: %s", e)
+
     try:
         raw_pcm = audio_data.get_raw_data(convert_rate=16000, convert_width=2)
         usable = len(raw_pcm) - (len(raw_pcm) % 2)
         if usable == 0:
             return ""
         samples = np.frombuffer(raw_pcm[:usable], dtype=np.int16).astype(np.float32) / 32768.0
-        return transcribe_samples(samples, 16000)
+        return _transcribe_samples_whisper(samples, 16000)
     except Exception as e:
         logger.error("[STT] AudioData conversion error: %s", e)
         return ""
@@ -1330,7 +1400,7 @@ def _warmup_stt():
             if model:
                 t = np.linspace(0.0, 0.2, 3200, dtype=np.float32)
                 warmup_signal = (0.02 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
-                transcribe_samples(warmup_signal, 16000)
+                _transcribe_samples_whisper(warmup_signal, 16000)
                 logger.debug("[STT] Faster-Whisper STT primed.")
         except Exception:
             pass
@@ -1338,4 +1408,4 @@ def _warmup_stt():
     threading.Thread(target=_run, daemon=True, name="WhisperSTT-Warmup").start()
 
 
-_warmup_stt()
+# Note: Google STT is primary; Faster-Whisper is loaded lazily only on offline RequestError fallback.

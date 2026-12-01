@@ -318,8 +318,9 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
   const speechRecognitionRef = useRef<any>(null);
   const webSpeechActiveRef = useRef<boolean>(false);
 
-  // Clean up on unmount
+  // Clean up on unmount (reset discardOnStopRef on mount for React StrictMode)
   useEffect(() => {
+    discardOnStopRef.current = false;
     return () => {
       discardOnStopRef.current = true;
       recordingSessionIdRef.current++;
@@ -405,6 +406,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
 
   // Real Web Audio API microphone stream recording & audio level analyser
   const startRecordingAndAnalysis = async () => {
+    discardOnStopRef.current = false;
     const sessionId = ++recordingSessionIdRef.current;
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -490,15 +492,15 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
           noiseFloor = noiseFloor * 0.985 + vocalNormalized * 0.015;
         }
 
-        // Voice must distinctly exceed ambient noise floor (+ 0.20 margin, min 0.32)
-        const speechThreshold = Math.max(0.32, noiseFloor + 0.20);
+        // Voice must exceed ambient noise floor (+ 0.08 margin, min 0.14)
+        const speechThreshold = Math.max(0.14, noiseFloor + 0.08);
         const hasWebSpeechText = webSpeechActiveRef.current && liveTranscriptRef.current.trim().length > 0;
 
         if (vocalNormalized > speechThreshold || hasWebSpeechText) {
           consecutiveSpeechFrames++;
           totalVoicedFrames++;
-          // Require at least ~450ms (28 consecutive frames) of sustained voice energy
-          if (consecutiveSpeechFrames >= 28 || hasWebSpeechText) {
+          // Require ~100ms (6 consecutive frames) of voice energy; Silero VAD on backend filters silence
+          if (consecutiveSpeechFrames >= 6 || hasWebSpeechText) {
             hasGenuineSpeech = true;
             lastSpeechTime = now;
           }
@@ -561,9 +563,8 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
         const cfg = backendConfigRef.current;
         const processCommand = onProcessCommandRef.current;
 
-        // If user never actually sustained genuine speech (requires at least ~400ms / 25 frames of total vocalization)
-        // and there is no genuine transcript, discard quietly without sending phantom audio to backend!
-        if ((!hasGenuineSpeech || totalVoicedFrames < 25) && !spoken) {
+        // If user never actually produced speech and there is no transcript, discard quietly
+        if ((!hasGenuineSpeech || totalVoicedFrames < 6) && !spoken) {
           updateTranscript("");
           return;
         }

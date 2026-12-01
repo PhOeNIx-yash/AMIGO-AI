@@ -787,7 +787,7 @@ def shutdown_proactive_intelligence() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Focus Mode & Morning Briefing (Roamies 1.4.0)
+# Focus Mode & Morning Briefing
 # ---------------------------------------------------------------------------
 
 _focus_state: dict = {
