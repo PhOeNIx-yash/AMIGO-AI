@@ -24,8 +24,6 @@ import urllib.parse
 import webbrowser
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
@@ -721,7 +719,7 @@ def _tool_web_search(params, query, spoken):
     except Exception as exc:
         logger.debug("[Web Search] Tool anim start skipped: %s", exc)
 
-    detailed = bool(params.get("detailed"))
+    detailed = params.get("detailed") is not False
     try:
         search_response = search_web(
             target,
@@ -751,13 +749,14 @@ def _tool_web_search(params, query, spoken):
             logger.debug("[Web Search] Tool anim end skipped: %s", exc)
 
     if search_response.results:
-        web_context = format_for_llm(search_response, max_chars=3500)
+        web_context = format_for_llm(search_response, max_chars=5200)
         prompt_q = resolved_q if resolved_q and resolved_q != raw_q else query
         response = get_ai_response(
             prompt_q,
             web_context=web_context,
             conversation_history=conv_history,
             use_memory=True,
+            is_voice=False,
             max_tokens=_ANSWER_MAX_TOKENS,
         )
         top_sources = [

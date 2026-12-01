@@ -7,11 +7,10 @@ LLM-synthesized natural suggestions, and non-intrusive wellness check-ins.
 import os
 import json
 import time
-import random
 import threading
 import logging
 import datetime
-from typing import Optional, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 from dataclasses import dataclass, field, fields
 from collections import defaultdict
 import psutil

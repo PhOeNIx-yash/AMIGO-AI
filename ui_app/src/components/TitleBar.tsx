@@ -241,7 +241,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className={`px-2 py-1 rounded-md flex items-center space-x-1.5 transition-all duration-200 text-xs ${
               viewMode === "assistant"
                 ? "text-white font-semibold shadow-sm"
-                : "opacity-60 hover:opacity-100 text-slate-300"
+                : `opacity-70 hover:opacity-100 ${isDark ? "text-slate-300" : "text-slate-700"}`
             }`}
             style={viewMode === "assistant" ? { backgroundColor: theme.primary } : {}}
             title="Assistant Mode (Voice & 3D Orb)"
@@ -265,7 +265,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             className={`px-2 py-1 rounded-md flex items-center space-x-1.5 transition-all duration-200 text-xs ${
               viewMode === "chat"
                 ? "text-white font-semibold shadow-sm"
-                : "opacity-60 hover:opacity-100 text-slate-300"
+                : `opacity-70 hover:opacity-100 ${isDark ? "text-slate-300" : "text-slate-700"}`
             }`}
             style={viewMode === "chat" ? { backgroundColor: theme.primary } : {}}
             title="Chat Mode (ChatGPT Layout with Graphs & Tables)"

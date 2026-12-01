@@ -1545,7 +1545,7 @@ def format_for_llm(response: SearchResponse, max_chars: int = 5200) -> str:
             f"   Summary: {r.snippet}",
         ]
         if r.fetched_content:
-            entry.append(f"   Verified Page Evidence: {r.fetched_content[:950]}")
+            entry.append(f"   Verified Page Evidence: {r.fetched_content[:2400]}")
         blocks.append("\n".join(entry))
 
     return ("\n".join(header) + "\n\n" + "\n\n".join(blocks))[:max_chars]

@@ -4,6 +4,7 @@ Handles high-fidelity Neural Text-to-Speech (TTS via Supertonic 3 / 44.1kHz Offl
 and Offline Multilingual Speech-to-Text (STT via Faster-Whisper + Silero VAD).
 """
 
+import ast
 import base64
 from functools import lru_cache
 import io
@@ -16,6 +17,7 @@ import re
 import threading
 import time
 from typing import Any
+import unicodedata
 import numpy as np
 
 try:
@@ -24,27 +26,22 @@ except ImportError:
     av = None
 
 try:
-    import num2words
-except ImportError:
-    num2words = None
-
-try:
     import scipy.signal as _signal
 except ImportError:
     _signal = None
-
-logger = logging.getLogger("amigo.speech")
-
-_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-_MODELS_ROOT = os.path.join(_PROJECT_ROOT, "models")
 
 try:
     import sounddevice as _sd
 except ImportError:
     _sd = None
 
+logger = logging.getLogger("amigo.speech")
+
+_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_MODELS_ROOT = os.path.join(_PROJECT_ROOT, "models")
+
 # ── Supertonic 3 (44.1kHz 31-Language Fast ONNX Neural Engine) ──────────────
-_SUPERTONIC_MODEL_DIR = os.path.join(_PROJECT_ROOT, "models", "supertonic_3")
+_SUPERTONIC_MODEL_DIR = os.path.join(_MODELS_ROOT, "supertonic_3")
 try:
     from supertonic import TTS as _SupertonicTTS
     _USE_SUPERTONIC = os.path.isfile(os.path.join(_SUPERTONIC_MODEL_DIR, "onnx", "tts.json"))
@@ -85,13 +82,68 @@ if not os.path.exists(_PROFILE_PATH):
 
 _tts_lock = threading.Lock()
 _audio_device_lock = threading.RLock()
-_active_stream = None
-_active_stream_lock = threading.Lock()
+_profile_lock = threading.Lock()
 _profile_mtime_tts = 0.0
+
+_TTS_LANG = os.environ.get("AMIGO_TTS_LANG", "na").strip() or "na"
 
 _supertonic_engine = None
 _supertonic_lock = threading.Lock()
 _supertonic_styles: dict[str, Any] = {}
+_supertonic_indexer_loaded = False
+_supertonic_supported_ords: frozenset[int] | None = None
+_supertonic_rejected_chars: set[str] = set()
+
+_PUNCT_FALLBACK_MAP = str.maketrans({
+    "۔": ".",   # Arabic/Urdu full stop
+    "،": ",",   # Arabic comma
+    "؟": "?",   # Arabic question mark
+    "؛": ";",   # Arabic semicolon
+    "।": ".",   # Devanagari danda
+    "॥": ".",   # Devanagari double danda
+    "。": ".",   # Ideographic full stop
+    "、": ",",   # Ideographic comma
+    "‘": "'",
+    "’": "'",
+    "“": '"',
+    "”": '"',
+    "–": "-",
+    "—": "-",
+    "…": " ",
+})
+_RE_UNSUPPORTED_CHARS = re.compile(r"unsupported character\(s\)\s*:\s*(\[.*\])", re.IGNORECASE)
+
+
+def _to_mono_float32(samples: Any) -> np.ndarray:
+    """Normalizes any 1D/2D audio array to finite 1D mono float32."""
+    audio = np.asarray(samples, dtype=np.float32)
+    if audio.size == 0:
+        return np.empty(0, dtype=np.float32)
+    audio = np.squeeze(audio)
+    if audio.ndim == 0:
+        return np.empty(0, dtype=np.float32)
+    if audio.ndim > 1:
+        channel_axis = -1 if audio.shape[-1] <= audio.shape[0] else 0
+        audio = np.mean(audio, axis=channel_axis, dtype=np.float32)
+    if not np.all(np.isfinite(audio)):
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
+    return audio.astype(np.float32, copy=False)
+
+
+def _resample_audio(samples: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Resamples 1D float32 audio from src_sr to dst_sr with polyphase or linear fallback."""
+    if src_sr <= 0 or dst_sr <= 0 or src_sr == dst_sr or len(samples) == 0:
+        return samples
+    if _signal is not None:
+        try:
+            g = gcd(src_sr, dst_sr)
+            return _signal.resample_poly(samples, dst_sr // g, src_sr // g).astype(np.float32)
+        except Exception:
+            pass
+    target_len = max(1, int(round(len(samples) * (dst_sr / float(src_sr)))))
+    x_old = np.linspace(0.0, 1.0, len(samples), dtype=np.float64)
+    x_new = np.linspace(0.0, 1.0, target_len, dtype=np.float64)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
 
 
 def _get_supertonic_engine():
@@ -145,7 +197,7 @@ def _get_supertonic_style(voice_id: str):
 
 
 def get_voice_catalog() -> dict:
-    return dict(CURATED_VOICES)
+    return {k: dict(v) for k, v in CURATED_VOICES.items()}
 
 
 def get_available_voices() -> list[str]:
@@ -162,31 +214,33 @@ ACTIVE_VOICE = _get_default_voice()
 def sync_voice_from_profile() -> str:
     global ACTIVE_VOICE, _profile_mtime_tts
     default_voice = _get_default_voice()
-    try:
-        if os.path.exists(_PROFILE_PATH):
-            mtime = os.path.getmtime(_PROFILE_PATH)
-            if mtime > _profile_mtime_tts:
-                _profile_mtime_tts = mtime
-                with open(_PROFILE_PATH, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                v = (
-                    data.get("preferences", {}).get("voice")
-                    or data.get("ui_settings", {}).get("voice")
-                    or data.get("user_profile", {}).get("preferences", {}).get("voice")
-                )
-                if v and isinstance(v, str):
-                    v_key = v.strip().lower()
-                    if v_key in CURATED_VOICES:
-                        ACTIVE_VOICE = v_key
-                        return v_key
-                    if default_voice != "none":
-                        ACTIVE_VOICE = default_voice
-                        return default_voice
-    except Exception as e:
-        logger.debug("[TTS] Voice profile sync note: %s", e)
-    if (ACTIVE_VOICE == "none" or not ACTIVE_VOICE) and default_voice != "none":
-        ACTIVE_VOICE = default_voice
-    return ACTIVE_VOICE
+    with _profile_lock:
+        try:
+            if os.path.exists(_PROFILE_PATH):
+                mtime = os.path.getmtime(_PROFILE_PATH)
+                if mtime > _profile_mtime_tts:
+                    _profile_mtime_tts = mtime
+                    with open(_PROFILE_PATH, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        v = (
+                            (data.get("preferences") or {}).get("voice")
+                            or (data.get("ui_settings") or {}).get("voice")
+                            or ((data.get("user_profile") or {}).get("preferences") or {}).get("voice")
+                        )
+                        if v and isinstance(v, str):
+                            v_key = v.strip().lower()
+                            if v_key in CURATED_VOICES:
+                                ACTIVE_VOICE = v_key
+                                return ACTIVE_VOICE
+                            if default_voice != "none":
+                                ACTIVE_VOICE = default_voice
+                                return ACTIVE_VOICE
+        except Exception as e:
+            logger.debug("[TTS] Voice profile sync note: %s", e)
+        if (ACTIVE_VOICE == "none" or not ACTIVE_VOICE) and default_voice != "none":
+            ACTIVE_VOICE = default_voice
+        return ACTIVE_VOICE
 
 
 sync_voice_from_profile()
@@ -194,47 +248,57 @@ sync_voice_from_profile()
 
 def set_voice(voice_name: str) -> str:
     global ACTIVE_VOICE, _profile_mtime_tts
-    key = voice_name.lower().strip()
+    key = voice_name.lower().strip() if isinstance(voice_name, str) else ""
     default_voice = _get_default_voice()
-    if key in CURATED_VOICES:
-        ACTIVE_VOICE = key
-        display_name = CURATED_VOICES[key].get("name", voice_name)
-    else:
-        ACTIVE_VOICE = default_voice
-        display_name = CURATED_VOICES.get(default_voice, {}).get("name", default_voice)
 
-    try:
-        pdata = {}
-        if os.path.exists(_PROFILE_PATH):
-            with open(_PROFILE_PATH, "r", encoding="utf-8") as f:
-                pdata = json.load(f)
-        pdata.setdefault("preferences", {})["voice"] = ACTIVE_VOICE
-        pdata.setdefault("ui_settings", {})["voice"] = ACTIVE_VOICE
-        pdata.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = ACTIVE_VOICE
+    with _profile_lock:
+        if key in CURATED_VOICES:
+            ACTIVE_VOICE = key
+            display_name = CURATED_VOICES[key].get("name", voice_name)
+        else:
+            ACTIVE_VOICE = default_voice
+            display_name = CURATED_VOICES.get(default_voice, {}).get("name", default_voice)
 
-        tmp_file = _PROFILE_PATH + ".tmp"
-        with open(tmp_file, "w", encoding="utf-8") as f:
-            json.dump(pdata, f, indent=2)
-        os.replace(tmp_file, _PROFILE_PATH)
-        _profile_mtime_tts = os.path.getmtime(_PROFILE_PATH)
-
+        tmp_file = f"{_PROFILE_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
-            from amigo.core import rag_engine
-            cache = getattr(rag_engine, "_profile_cache", None)
-            if isinstance(cache, dict):
-                cache.setdefault("preferences", {})["voice"] = ACTIVE_VOICE
-                cache.setdefault("ui_settings", {})["voice"] = ACTIVE_VOICE
-                cache.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = ACTIVE_VOICE
-        except Exception:
-            pass
-    except Exception as e:
-        logger.debug("[TTS] Voice persistence note: %s", e)
+            pdata = {}
+            if os.path.exists(_PROFILE_PATH):
+                with open(_PROFILE_PATH, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        pdata = loaded
+            pdata.setdefault("preferences", {})["voice"] = ACTIVE_VOICE
+            pdata.setdefault("ui_settings", {})["voice"] = ACTIVE_VOICE
+            pdata.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = ACTIVE_VOICE
+
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(pdata, f, indent=2)
+            os.replace(tmp_file, _PROFILE_PATH)
+            _profile_mtime_tts = os.path.getmtime(_PROFILE_PATH)
+
+            try:
+                from amigo.core import rag_engine
+                cache = getattr(rag_engine, "_profile_cache", None)
+                if isinstance(cache, dict):
+                    cache.setdefault("preferences", {})["voice"] = ACTIVE_VOICE
+                    cache.setdefault("ui_settings", {})["voice"] = ACTIVE_VOICE
+                    cache.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = ACTIVE_VOICE
+            except Exception:
+                pass
+        except Exception as e:
+            logger.debug("[TTS] Voice persistence note: %s", e)
+            try:
+                if os.path.exists(tmp_file):
+                    os.remove(tmp_file)
+            except OSError:
+                pass
 
     return display_name
 
 
 def get_active_voice() -> str:
-    return ACTIVE_VOICE
+    with _profile_lock:
+        return ACTIVE_VOICE
 
 
 _on_state_change = None
@@ -243,10 +307,11 @@ _on_broadcast = None
 
 def set_tts_callbacks(state_cb=None, broadcast_cb=None):
     global _on_state_change, _on_broadcast
-    if state_cb:
-        _on_state_change = state_cb
-    if broadcast_cb:
-        _on_broadcast = broadcast_cb
+    with _state_lock:
+        if state_cb is not None:
+            _on_state_change = state_cb
+        if broadcast_cb is not None:
+            _on_broadcast = broadcast_cb
 
 
 def get_tts_engine_name() -> str:
@@ -267,6 +332,94 @@ def _trim_silence(samples: np.ndarray, threshold: float = 0.008, pad_samples: in
     return samples[start:end]
 
 
+def _load_supertonic_supported_ords(eng: Any) -> frozenset[int] | None:
+    """Dynamically discovers supported Unicode codepoints from the loaded Supertonic model."""
+    global _supertonic_indexer_loaded, _supertonic_supported_ords
+    if _supertonic_indexer_loaded:
+        return _supertonic_supported_ords
+
+    with _supertonic_lock:
+        if _supertonic_indexer_loaded:
+            return _supertonic_supported_ords
+
+        indexer_data = None
+        for attr_path in (
+            ("text_processor", "indexer"),
+            ("text_processor", "unicode_indexer"),
+            ("unicode_indexer",),
+            ("indexer",),
+        ):
+            obj = eng
+            for attr in attr_path:
+                obj = getattr(obj, attr, None)
+                if obj is None:
+                    break
+            if isinstance(obj, (list, tuple, dict)):
+                indexer_data = obj
+                break
+
+        if indexer_data is None:
+            indexer_path = os.path.join(_SUPERTONIC_MODEL_DIR, "onnx", "unicode_indexer.json")
+            if os.path.isfile(indexer_path):
+                try:
+                    with open(indexer_path, "r", encoding="utf-8") as f:
+                        indexer_data = json.load(f)
+                except Exception as e:
+                    logger.debug("[Supertonic] Could not read unicode_indexer.json: %s", e)
+
+        supported: set[int] = set()
+        if isinstance(indexer_data, (list, tuple)):
+            for cp, idx_val in enumerate(indexer_data):
+                if idx_val is not None and idx_val != -1:
+                    supported.add(cp)
+        elif isinstance(indexer_data, dict):
+            for k, idx_val in indexer_data.items():
+                if idx_val is None or idx_val == -1:
+                    continue
+                if isinstance(k, int):
+                    supported.add(k)
+                elif isinstance(k, str):
+                    if len(k) == 1:
+                        supported.add(ord(k))
+                    elif k.isdigit():
+                        supported.add(int(k))
+
+        _supertonic_supported_ords = frozenset(supported) if supported else None
+        _supertonic_indexer_loaded = True
+        return _supertonic_supported_ords
+
+
+def _sanitize_for_supertonic(text: str, eng: Any) -> str:
+    """Normalizes punctuation and filters characters unsupported by the loaded Supertonic model."""
+    if not text:
+        return ""
+    cleaned = unicodedata.normalize("NFC", text).translate(_PUNCT_FALLBACK_MAP)
+    supported_ords = _load_supertonic_supported_ords(eng)
+
+    if supported_ords is not None:
+        cleaned = "".join(
+            ch for ch in cleaned
+            if (ord(ch) in supported_ords or ch.isspace()) and ch not in _supertonic_rejected_chars
+        )
+    elif _supertonic_rejected_chars:
+        cleaned = "".join(ch for ch in cleaned if ch not in _supertonic_rejected_chars)
+
+    return _RE_WHITESPACE.sub(" ", cleaned).strip()
+
+
+def _extract_unsupported_chars(err_msg: str) -> list[str]:
+    match = _RE_UNSUPPORTED_CHARS.search(err_msg or "")
+    if not match:
+        return []
+    try:
+        parsed = ast.literal_eval(match.group(1))
+        if isinstance(parsed, (list, tuple, set)):
+            return [str(c) for c in parsed if isinstance(c, str) and c]
+    except Exception:
+        pass
+    return []
+
+
 def _fetch_supertonic_audio(
     text: str,
     voice_id: str = "F1",
@@ -282,22 +435,46 @@ def _fetch_supertonic_audio(
     if style is None:
         return None, 44100
 
+    safe_text = _sanitize_for_supertonic(text, eng)
+    if not safe_text:
+        return None, 44100
+
     try:
         with _tts_lock:
             if stop_evt and stop_evt.is_set():
                 return None, 44100
-            wav, _dur = eng.synthesize(
-                text,
-                voice_style=style,
-                lang="na",
-                silence_duration=0.12,
-            )
-            sr = int(eng.sample_rate)
-            if wav is None or wav.size == 0:
+            try:
+                wav, _dur = eng.synthesize(
+                    safe_text,
+                    voice_style=style,
+                    lang=_TTS_LANG,
+                    silence_duration=0.12,
+                )
+            except Exception as synth_err:
+                rejected = _extract_unsupported_chars(str(synth_err))
+                if not rejected:
+                    raise
+                _supertonic_rejected_chars.update(rejected)
+                retry_text = _RE_WHITESPACE.sub(
+                    " ",
+                    "".join(ch for ch in safe_text if ch not in _supertonic_rejected_chars),
+                ).strip()
+                if not retry_text or (stop_evt and stop_evt.is_set()):
+                    return None, 44100
+                logger.debug("[Supertonic] Retrying after stripping unsupported chars %s", rejected)
+                wav, _dur = eng.synthesize(
+                    retry_text,
+                    voice_style=style,
+                    lang=_TTS_LANG,
+                    silence_duration=0.12,
+                )
+
+            sr = int(getattr(eng, "sample_rate", 44100) or 44100)
+            if wav is None:
                 return None, sr
-            audio = np.asarray(wav, dtype=np.float32).squeeze()
-            if audio.ndim > 1:
-                audio = np.mean(audio, axis=0).astype(np.float32)
+            audio = _to_mono_float32(wav)
+            if audio.size == 0:
+                return None, sr
             audio = _trim_silence(audio, pad_samples=int(0.02 * sr))
             return audio, sr
     except Exception as e:
@@ -313,7 +490,7 @@ def _warmup_tts():
                 if eng is not None:
                     _get_supertonic_style("F1")
                     _get_supertonic_style("M1")
-                    _get_mastering_sos(int(eng.sample_rate))
+                    _get_mastering_sos(int(getattr(eng, "sample_rate", 44100) or 44100))
                     logger.info("[TTS] Supertonic 3 (44.1kHz) primed and ready.")
         except Exception as e:
             logger.debug("[TTS Warmup] %s", e)
@@ -325,12 +502,13 @@ _warmup_tts()
 
 
 # ── Asynchronous speech pipeline queues & generation ──────────────────────
-_speech_queue = queue.Queue()
-_playback_queue = queue.Queue(maxsize=32)
+_speech_queue: queue.Queue = queue.Queue()
+_playback_queue: queue.Queue = queue.Queue(maxsize=32)
 _speech_generation = 0
 _speech_generation_lock = threading.Lock()
 _generation_stop_events: dict[int, threading.Event] = {}
 _active_synthesizers = 0
+_pending_playback_chunks = 0
 _state_lock = threading.Lock()
 _is_speaking_state = False
 
@@ -342,14 +520,20 @@ def _speech_is_current(generation: int) -> bool:
 
 def _get_or_create_stop_event(generation: int) -> threading.Event:
     with _speech_generation_lock:
-        if generation not in _generation_stop_events:
-            _generation_stop_events[generation] = threading.Event()
-        return _generation_stop_events[generation]
+        evt = _generation_stop_events.get(generation)
+        if evt is None:
+            evt = threading.Event()
+            if generation != _speech_generation:
+                evt.set()
+            else:
+                _generation_stop_events[generation] = evt
+        return evt
 
 
 def _cleanup_stop_event(generation: int) -> None:
     with _speech_generation_lock:
-        _generation_stop_events.pop(generation, None)
+        if generation != _speech_generation:
+            _generation_stop_events.pop(generation, None)
 
 
 def _update_state(new_state: str):
@@ -371,6 +555,7 @@ def _update_state(new_state: str):
             logger.debug("[TTS] State callback error: %s", e)
 
 
+_RE_MD_LINK = re.compile(r'\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)', re.IGNORECASE)
 _RE_URL = re.compile(r'https?://\S+|www\.\S+', re.IGNORECASE)
 _RE_CONSECUTIVE_DOTS = re.compile(r'\.{2,}')
 _RE_WHITESPACE = re.compile(r'\s+')
@@ -420,7 +605,7 @@ def _extract_text_from_json(text: str) -> str:
 
 def normalize_text_for_tts(text: str) -> str:
     """Strips URLs, citations, and formatting artifacts for clean TTS playback."""
-    if not text:
+    if not text or not isinstance(text, str):
         return ""
     try:
         from amigo.core.llm_agent import _strip_reasoning
@@ -429,15 +614,12 @@ def normalize_text_for_tts(text: str) -> str:
         pass
     t = _extract_text_from_json(text)
     t = _RE_SOURCES_BLOCK.sub("", t).strip()
+    t = _RE_MD_LINK.sub(r"\1", t)
     t = _RE_INLINE_CITATION.sub("", t)
     t = _RE_URL.sub("", t)
     t = _RE_SPECIAL_CHARS.sub(" ", t)
     t = _RE_CONSECUTIVE_DOTS.sub(" ", t)
     return _RE_WHITESPACE.sub(" ", t).strip()
-
-
-def _compact_tts_text(text: str) -> str:
-    return normalize_text_for_tts(text)
 
 
 def _peaking_sos(fc: float, gain_db: float, q: float, fs: float) -> np.ndarray:
@@ -458,29 +640,28 @@ def _peaking_sos(fc: float, gain_db: float, q: float, fs: float) -> np.ndarray:
 def _get_mastering_sos(sr: int) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     if _signal is None or sr <= 0:
         return None, None, None
-    hp_sos = _signal.butter(2, 45.0, btype="high", fs=sr, output="sos").astype(np.float32)
-    warm_sos = _peaking_sos(260.0, 0.8, 0.85, float(sr))
-    pres_sos = _peaking_sos(4800.0, 1.2, 0.9, float(sr))
+    nyquist = 0.5 * float(sr)
+    hp_sos = _signal.butter(2, 45.0, btype="high", fs=sr, output="sos").astype(np.float32) if 45.0 < 0.9 * nyquist else None
+    warm_sos = _peaking_sos(260.0, 0.8, 0.85, float(sr)) if 260.0 < 0.9 * nyquist else None
+    pres_sos = _peaking_sos(4800.0, 1.2, 0.9, float(sr)) if 4800.0 < 0.9 * nyquist else None
     return hp_sos, warm_sos, pres_sos
 
 
 def _process_audio_clarity(samples, sr=24000, is_final_chunk: bool = False) -> tuple[np.ndarray, int]:
     """Audio mastering & smooth boundary transitions without inter-chunk gaps."""
+    sr = int(sr) if sr and int(sr) > 0 else 44100
     if samples is None or len(samples) == 0:
-        return samples, int(sr)
-    samples = np.asarray(samples, dtype=np.float32)
-    sr = int(sr)
+        return np.empty(0, dtype=np.float32), sr
+    samples = _to_mono_float32(samples)
+    if samples.size == 0:
+        return samples, sr
 
-    if sr not in (44100, 24000, 22050, 48000, 16000) and len(samples) > 0 and _signal is not None:
+    if sr not in (44100, 24000, 22050, 48000, 16000):
         target_sr = 44100
-        try:
-            g = gcd(sr, target_sr)
-            samples = _signal.resample_poly(samples, target_sr // g, sr // g).astype(np.float32)
-            sr = target_sr
-        except Exception:
-            pass
+        samples = _resample_audio(samples, sr, target_sr)
+        sr = target_sr
 
-    samples = samples - np.mean(samples)
+    samples = samples - float(np.mean(samples))
 
     if _signal is not None:
         try:
@@ -493,6 +674,9 @@ def _process_audio_clarity(samples, sr=24000, is_final_chunk: bool = False) -> t
                 samples = _signal.sosfilt(pres_sos, samples).astype(np.float32)
         except Exception:
             pass
+
+    if not np.all(np.isfinite(samples)):
+        samples = np.nan_to_num(samples, nan=0.0, posinf=0.0, neginf=0.0)
 
     fade_in_len = min(int(0.002 * sr), len(samples))
     if fade_in_len > 0:
@@ -519,35 +703,72 @@ def _process_audio_clarity(samples, sr=24000, is_final_chunk: bool = False) -> t
     return samples, sr
 
 
+def _split_long_clause(clause: str, max_chunk_len: int) -> list[str]:
+    """Word-boundary fallback splitter for run-on clauses without punctuation."""
+    words = clause.split()
+    out: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for w in words:
+        if len(w) > max_chunk_len:
+            if cur:
+                out.append(" ".join(cur))
+                cur = []
+                cur_len = 0
+            for i in range(0, len(w), max_chunk_len):
+                out.append(w[i:i + max_chunk_len])
+            continue
+        added = len(w) + (1 if cur else 0)
+        if cur_len + added > max_chunk_len and cur:
+            out.append(" ".join(cur))
+            cur = [w]
+            cur_len = len(w)
+        else:
+            cur.append(w)
+            cur_len += added
+    if cur:
+        out.append(" ".join(cur))
+    return out
+
+
 def _split_into_safe_tts_chunks(text: str, max_chunk_len: int = 300) -> list[str]:
     """
     Splits text strictly along natural sentence boundaries (. ! ? \n) without chopping
-    mid-sentence at commas, balancing low time-to-first-audio with smooth prosody.
+    mid-sentence at commas, falling back to clause and word boundaries only when needed.
     """
     if not text or not text.strip():
         return []
 
+    max_chunk_len = max(16, int(max_chunk_len))
     raw_sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+|\n+', text) if s.strip()]
     if not raw_sentences:
         return [text.strip()]
 
-    chunks = []
+    chunks: list[str] = []
     for s in raw_sentences:
         if len(s) <= max_chunk_len:
             chunks.append(s)
             continue
 
         subparts = [c.strip() for c in re.split(r'(?<=[,;:])\s+', s) if c.strip()]
-        cur = []
+        cur: list[str] = []
         cur_len = 0
         for p in subparts:
-            if cur_len + len(p) + 1 > max_chunk_len and cur:
+            if len(p) > max_chunk_len:
+                if cur:
+                    chunks.append(" ".join(cur))
+                    cur = []
+                    cur_len = 0
+                chunks.extend(_split_long_clause(p, max_chunk_len))
+                continue
+            added = len(p) + (1 if cur else 0)
+            if cur_len + added > max_chunk_len and cur:
                 chunks.append(" ".join(cur))
                 cur = [p]
                 cur_len = len(p)
             else:
                 cur.append(p)
-                cur_len += len(p) + 1
+                cur_len += added
         if cur:
             chunks.append(" ".join(cur))
 
@@ -558,10 +779,6 @@ def _split_into_safe_tts_chunks(text: str, max_chunk_len: int = 300) -> list[str
 def _close_stream_locked(stream) -> None:
     if stream is None:
         return
-    with _active_stream_lock:
-        global _active_stream
-        if _active_stream is stream:
-            _active_stream = None
     try:
         stream.stop()
     except Exception:
@@ -582,8 +799,9 @@ def play_sound_file(sound_path: str, wait: bool = False) -> None:
             try:
                 import soundfile as sf
                 data, sr = sf.read(sound_path, dtype="float32")
-                if data.ndim > 1:
-                    data = np.mean(data, axis=1).astype(np.float32)
+                data = _to_mono_float32(data)
+                if data.size == 0:
+                    return
                 data = np.ascontiguousarray(data, dtype=np.float32)
                 with _sd.OutputStream(samplerate=int(sr), channels=1, dtype="float32", blocksize=2048) as out_s:
                     for offset in range(0, len(data), 2048):
@@ -602,6 +820,7 @@ def _playback_worker():
     Keeps the sounddevice OutputStream open across consecutive sentences (1.5s idle grace)
     with crash-proof lock protection and safe buffer handling.
     """
+    global _pending_playback_chunks
     stream = None
     stream_sr = None
 
@@ -615,8 +834,8 @@ def _playback_worker():
                     stream = None
                     stream_sr = None
             with _state_lock:
-                synthesizing = _active_synthesizers > 0
-            if not synthesizing and _speech_queue.empty() and _playback_queue.empty():
+                still_busy = _active_synthesizers > 0 or _pending_playback_chunks > 0
+            if not still_busy and _speech_queue.empty() and _playback_queue.empty():
                 _update_state("idle")
             continue
 
@@ -625,51 +844,50 @@ def _playback_worker():
             break
 
         samples, sr, gen, is_last_in_utterance = item
-        _playback_queue.task_done()
+        should_idle = False
 
-        if not _speech_is_current(gen):
-            continue
+        try:
+            if _speech_is_current(gen):
+                _update_state("speaking")
 
-        _update_state("speaking")
+                with _audio_device_lock:
+                    try:
+                        if _sd is not None and _speech_is_current(gen):
+                            if stream is None or stream_sr != sr:
+                                _close_stream_locked(stream)
+                                stream = _sd.OutputStream(samplerate=sr, channels=1, dtype="float32", blocksize=2048)
+                                stream.start()
+                                stream_sr = sr
 
-        with _audio_device_lock:
-            try:
-                if _sd is not None and _speech_is_current(gen):
-                    if stream is None or stream_sr != sr:
+                            if len(samples) > 0 and stream is not None:
+                                chunk_frames = 2048
+                                for offset in range(0, len(samples), chunk_frames):
+                                    if not _speech_is_current(gen):
+                                        break
+                                    chunk = samples[offset:offset + chunk_frames]
+                                    if not chunk.flags["C_CONTIGUOUS"]:
+                                        chunk = np.ascontiguousarray(chunk, dtype=np.float32)
+                                    stream.write(chunk)
+
+                    except Exception as e:
+                        logger.debug("[Audio Playback Worker Note] %s", e)
                         _close_stream_locked(stream)
-                        stream = _sd.OutputStream(samplerate=sr, channels=1, dtype="float32", blocksize=2048)
-                        stream.start()
-                        stream_sr = sr
-                        with _active_stream_lock:
-                            global _active_stream
-                            _active_stream = stream
+                        stream = None
+                        stream_sr = None
+        finally:
+            with _state_lock:
+                _pending_playback_chunks = max(0, _pending_playback_chunks - 1)
+                should_idle = (_active_synthesizers == 0 and _pending_playback_chunks == 0)
+            _playback_queue.task_done()
 
-                    if len(samples) > 0 and stream is not None:
-                        chunk_frames = 2048
-                        for offset in range(0, len(samples), chunk_frames):
-                            if not _speech_is_current(gen):
-                                break
-                            chunk = samples[offset:offset + chunk_frames]
-                            if not chunk.flags["C_CONTIGUOUS"]:
-                                chunk = np.ascontiguousarray(chunk, dtype=np.float32)
-                            stream.write(chunk)
-
-            except Exception as e:
-                logger.debug("[Audio Playback Worker Note] %s", e)
-                _close_stream_locked(stream)
-                stream = None
-                stream_sr = None
-
-        with _state_lock:
-            synthesizing = _active_synthesizers > 0
-
-        if is_last_in_utterance and not synthesizing and _speech_queue.empty() and _playback_queue.empty():
+        if should_idle and _speech_queue.empty() and _playback_queue.empty():
             _update_state("idle")
-            try:
-                from amigo.utils.tool_registry import start_pending_confirmation_timer
-                start_pending_confirmation_timer()
-            except Exception:
-                pass
+            if is_last_in_utterance and _speech_is_current(gen):
+                try:
+                    from amigo.utils.tool_registry import start_pending_confirmation_timer
+                    start_pending_confirmation_timer()
+                except Exception:
+                    pass
 
 
 threading.Thread(target=_playback_worker, daemon=True, name="TTS-Playback").start()
@@ -677,7 +895,7 @@ threading.Thread(target=_playback_worker, daemon=True, name="TTS-Playback").star
 
 # ── Speech Synthesis Worker ─────────────────────────────────────────────────
 def _speech_worker():
-    global _active_synthesizers
+    global _active_synthesizers, _pending_playback_chunks
     while True:
         item = _speech_queue.get()
         voice_override = None
@@ -700,18 +918,23 @@ def _speech_worker():
 
         try:
             tts_started = time.perf_counter()
-            if broadcast_chat and _on_broadcast:
-                _on_broadcast("chat_message", {"sender": "assistant", "text": text})
+            with _state_lock:
+                broadcast_cb = _on_broadcast
+            if broadcast_chat and broadcast_cb:
+                try:
+                    broadcast_cb("chat_message", {"sender": "assistant", "text": text})
+                except Exception as cb_err:
+                    logger.debug("[TTS] Broadcast callback error: %s", cb_err)
 
             if not _USE_TTS:
                 continue
 
-            target_voice = voice_override.lower().strip() if voice_override else sync_voice_from_profile()
+            target_voice = voice_override.lower().strip() if isinstance(voice_override, str) and voice_override.strip() else sync_voice_from_profile()
             default_voice = _get_default_voice()
             v_info = CURATED_VOICES.get(target_voice) or CURATED_VOICES.get(default_voice) or {}
             voice_id = _resolve_supertonic_voice_id(v_info.get("id", "F1"))
 
-            clean_text = _compact_tts_text(text)
+            clean_text = normalize_text_for_tts(text)
             if not clean_text:
                 continue
 
@@ -736,8 +959,16 @@ def _speech_worker():
                     if samples is not None and len(samples) > 0 and _speech_is_current(generation) and not stop_evt.is_set():
                         is_last = (idx == total_chunks - 1)
                         samples, sr = _process_audio_clarity(samples, sr, is_final_chunk=is_last)
-                        _update_state("speaking")
-                        _playback_queue.put((samples, sr, generation, is_last))
+                        if len(samples) == 0 or not _speech_is_current(generation) or stop_evt.is_set():
+                            break
+                        with _state_lock:
+                            _pending_playback_chunks += 1
+                        try:
+                            _playback_queue.put((samples, sr, generation, is_last))
+                        except Exception:
+                            with _state_lock:
+                                _pending_playback_chunks = max(0, _pending_playback_chunks - 1)
+                            raise
 
                 except Exception as chunk_err:
                     logger.error("[TTS Chunk Error] %s on chunk: %s", chunk_err, chunk[:60])
@@ -754,8 +985,8 @@ def _speech_worker():
         finally:
             with _state_lock:
                 _active_synthesizers = max(0, _active_synthesizers - 1)
-                synthesizing_left = _active_synthesizers > 0
-            if not synthesizing_left and _speech_queue.empty() and _playback_queue.empty():
+                should_idle = (_active_synthesizers == 0 and _pending_playback_chunks == 0)
+            if should_idle and _speech_queue.empty() and _playback_queue.empty():
                 _update_state("idle")
             _cleanup_stop_event(generation)
             _speech_queue.task_done()
@@ -770,10 +1001,12 @@ _speech_dedup_lock = threading.Lock()
 
 
 def speak(text: str, block: bool = False, request_id: str | None = None, broadcast_chat: bool = False, voice: str | None = None) -> None:
-    if not text:
+    if not text or not isinstance(text, str):
         return
     global _last_spoken_text, _last_spoken_time
     clean = text.strip()
+    if not clean:
+        return
     now = time.monotonic()
     with _speech_dedup_lock:
         if clean == _last_spoken_text and (now - _last_spoken_time) < 1.0 and len(clean.split()) > 3:
@@ -796,10 +1029,11 @@ def speak(text: str, block: bool = False, request_id: str | None = None, broadca
 
 
 def stop_speaking() -> None:
-    global _speech_generation
+    global _speech_generation, _pending_playback_chunks
     with _speech_generation_lock:
-        for evt in list(_generation_stop_events.values()):
+        for evt in _generation_stop_events.values():
             evt.set()
+        _generation_stop_events.clear()
         _speech_generation += 1
         _generation_stop_events[_speech_generation] = threading.Event()
 
@@ -810,12 +1044,18 @@ def stop_speaking() -> None:
         except queue.Empty:
             break
 
+    drained_playback = 0
     while True:
         try:
             _playback_queue.get_nowait()
             _playback_queue.task_done()
+            drained_playback += 1
         except queue.Empty:
             break
+
+    if drained_playback:
+        with _state_lock:
+            _pending_playback_chunks = max(0, _pending_playback_chunks - drained_playback)
 
     _update_state("idle")
 
@@ -826,16 +1066,38 @@ def stop_speaking() -> None:
 
 _whisper_model = None
 _whisper_model_lock = threading.Lock()
-_WHISPER_INIT_ATTEMPTED = False
-_WHISPER_IS_AVAILABLE = False
+_stt_transcribe_lock = threading.Lock()
+_WHISPER_IMPORT_FAILED = False
+_WHISPER_LAST_FAIL_TIME = 0.0
+_WHISPER_RETRY_COOLDOWN_S = 30.0
 _WHISPER_DIR = os.path.join(_MODELS_ROOT, "whisper")
 _WHISPER_MODEL_SIZE = os.environ.get("AMIGO_WHISPER_MODEL", "base")
+_STT_LANGUAGE = os.environ.get("AMIGO_STT_LANGUAGE", "").strip().lower()
+if _STT_LANGUAGE in ("", "auto", "none"):
+    _STT_LANGUAGE = ""
+
+
+def _parse_lang_remap(spec: str) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for pair in (spec or "").split(","):
+        if ":" not in pair:
+            continue
+        src_lang, dst_lang = pair.split(":", 1)
+        src_lang = src_lang.strip().lower()
+        dst_lang = dst_lang.strip().lower()
+        if src_lang and dst_lang and src_lang != dst_lang:
+            mapping[src_lang] = dst_lang
+    return mapping
+
+
+# Remap phonetically identical misclassifications (default: Urdu -> Hindi) unless overridden via env
+_STT_LANG_REMAP = _parse_lang_remap(os.environ.get("AMIGO_STT_LANG_REMAP", "ur:hi"))
 
 
 def _has_cached_whisper_model() -> bool:
     if not os.path.isdir(_WHISPER_DIR):
         return False
-    for root, _, files in os.walk(_WHISPER_DIR):
+    for _, _, files in os.walk(_WHISPER_DIR):
         fset = set(files)
         if "model.bin" in fset and "config.json" in fset and ("vocabulary.txt" in fset or "vocabulary.json" in fset):
             return True
@@ -843,22 +1105,25 @@ def _has_cached_whisper_model() -> bool:
 
 
 def get_stt_recognizer():
-    global _whisper_model, _WHISPER_INIT_ATTEMPTED, _WHISPER_IS_AVAILABLE
+    global _whisper_model, _WHISPER_IMPORT_FAILED, _WHISPER_LAST_FAIL_TIME
     if _whisper_model is not None:
         return _whisper_model
+    if _WHISPER_IMPORT_FAILED:
+        return None
 
     with _whisper_model_lock:
         if _whisper_model is not None:
             return _whisper_model
-        if _WHISPER_INIT_ATTEMPTED and not _WHISPER_IS_AVAILABLE:
+        if _WHISPER_IMPORT_FAILED:
+            return None
+        if _WHISPER_LAST_FAIL_TIME and (time.monotonic() - _WHISPER_LAST_FAIL_TIME) < _WHISPER_RETRY_COOLDOWN_S:
             return None
 
-        _WHISPER_INIT_ATTEMPTED = True
         try:
             from faster_whisper import WhisperModel
         except ImportError:
             logger.warning("[STT] faster-whisper not installed.")
-            _WHISPER_IS_AVAILABLE = False
+            _WHISPER_IMPORT_FAILED = True
             return None
 
         os.makedirs(_WHISPER_DIR, exist_ok=True)
@@ -877,12 +1142,14 @@ def get_stt_recognizer():
 
         prev_offline = os.environ.get("HF_HUB_OFFLINE")
         prev_hf_const = None
+        hf_const_patched = False
         if not local_only:
             os.environ["HF_HUB_OFFLINE"] = "0"
             try:
                 import huggingface_hub.constants as _hf_const
                 prev_hf_const = getattr(_hf_const, "HF_HUB_OFFLINE", None)
                 _hf_const.HF_HUB_OFFLINE = False
+                hf_const_patched = True
             except Exception:
                 pass
 
@@ -915,22 +1182,25 @@ def get_stt_recognizer():
                     )
                 else:
                     raise
-            _WHISPER_IS_AVAILABLE = True
+            _WHISPER_LAST_FAIL_TIME = 0.0
             logger.info("[STT] Faster-Whisper STT ready in %.1fms.", (time.perf_counter() - t0) * 1000)
             return _whisper_model
         except Exception as e:
             logger.error("[STT] Failed to initialize Faster-Whisper model: %s", e)
-            _WHISPER_IS_AVAILABLE = False
+            _WHISPER_LAST_FAIL_TIME = time.monotonic()
             return None
         finally:
-            if prev_offline is not None:
-                os.environ["HF_HUB_OFFLINE"] = prev_offline
-            if prev_hf_const is not None:
-                try:
-                    import huggingface_hub.constants as _hf_const
-                    _hf_const.HF_HUB_OFFLINE = prev_hf_const
-                except Exception:
-                    pass
+            if not local_only:
+                if prev_offline is None:
+                    os.environ.pop("HF_HUB_OFFLINE", None)
+                else:
+                    os.environ["HF_HUB_OFFLINE"] = prev_offline
+                if hf_const_patched and prev_hf_const is not None:
+                    try:
+                        import huggingface_hub.constants as _hf_const
+                        _hf_const.HF_HUB_OFFLINE = prev_hf_const
+                    except Exception:
+                        pass
 
 
 def is_stt_available() -> bool:
@@ -945,18 +1215,17 @@ def get_stt_engine_name() -> str:
 
 def transcribe_samples(samples: np.ndarray, sample_rate: int = 16000) -> str:
     model = get_stt_recognizer()
-    if model is None or samples is None or len(samples) == 0:
+    if model is None or samples is None:
         return ""
 
     try:
-        samples = np.asarray(samples, dtype=np.float32)
-        sample_rate = int(sample_rate)
-        if sample_rate != 16000 and len(samples) > 0 and _signal is not None:
-            try:
-                g = gcd(sample_rate, 16000)
-                samples = _signal.resample_poly(samples, 16000 // g, sample_rate // g).astype(np.float32)
-            except Exception:
-                pass
+        samples = _to_mono_float32(samples)
+        if samples.size == 0:
+            return ""
+
+        sample_rate = int(sample_rate) if sample_rate and int(sample_rate) > 0 else 16000
+        if sample_rate != 16000:
+            samples = _resample_audio(samples, sample_rate, 16000)
 
         if len(samples) < 1600:
             return ""
@@ -967,13 +1236,22 @@ def transcribe_samples(samples: np.ndarray, sample_rate: int = 16000) -> str:
 
         samples = np.clip(samples / max(peak, 0.2), -1.0, 1.0).astype(np.float32)
 
-        segments, _info = model.transcribe(
-            samples,
-            beam_size=1,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400},
-        )
-        return " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip()).strip()
+        transcribe_kwargs: dict[str, Any] = {
+            "beam_size": 1,
+            "vad_filter": True,
+            "vad_parameters": {"min_silence_duration_ms": 400},
+        }
+        if _STT_LANGUAGE:
+            transcribe_kwargs["language"] = _STT_LANGUAGE
+
+        with _stt_transcribe_lock:
+            segments, info = model.transcribe(samples, **transcribe_kwargs)
+            detected_lang = str(getattr(info, "language", "") or "").lower()
+            if not _STT_LANGUAGE and detected_lang in _STT_LANG_REMAP:
+                remapped_lang = _STT_LANG_REMAP[detected_lang]
+                logger.info("[STT] Remapping detected language '%s' -> '%s'.", detected_lang, remapped_lang)
+                segments, _ = model.transcribe(samples, language=remapped_lang, **transcribe_kwargs)
+            return " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip()).strip()
     except Exception as e:
         logger.error("[STT] Faster-Whisper transcription error: %s", e)
         return ""
@@ -982,7 +1260,10 @@ def transcribe_samples(samples: np.ndarray, sample_rate: int = 16000) -> str:
 def transcribe_audio_data(audio_data) -> str:
     try:
         raw_pcm = audio_data.get_raw_data(convert_rate=16000, convert_width=2)
-        samples = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        usable = len(raw_pcm) - (len(raw_pcm) % 2)
+        if usable == 0:
+            return ""
+        samples = np.frombuffer(raw_pcm[:usable], dtype=np.int16).astype(np.float32) / 32768.0
         return transcribe_samples(samples, 16000)
     except Exception as e:
         logger.error("[STT] AudioData conversion error: %s", e)
@@ -996,17 +1277,17 @@ def transcribe_audio_bytes(audio_bytes: bytes) -> str:
     if av is not None:
         try:
             with io.BytesIO(audio_bytes) as in_bio:
-                container = av.open(in_bio)
-                resampler = av.AudioResampler(format="flt", layout="mono", rate=16000)
-                chunks = []
-                for frame in container.decode(audio=0):
-                    for rf in resampler.resample(frame):
-                        chunks.append(rf.to_ndarray()[0])
-                for rf in resampler.resample(None):
-                    chunks.append(rf.to_ndarray()[0])
-                if chunks:
-                    audio_samples = np.concatenate(chunks)
-                    return transcribe_samples(audio_samples, 16000)
+                with av.open(in_bio) as container:
+                    resampler = av.AudioResampler(format="flt", layout="mono", rate=16000)
+                    chunks = []
+                    for frame in container.decode(audio=0):
+                        for rf in resampler.resample(frame):
+                            chunks.append(rf.to_ndarray().reshape(-1))
+                    for rf in resampler.resample(None):
+                        chunks.append(rf.to_ndarray().reshape(-1))
+                    if chunks:
+                        audio_samples = np.concatenate(chunks)
+                        return transcribe_samples(audio_samples, 16000)
         except Exception as e_av:
             logger.debug("[STT] PyAV decode note: %s", e_av)
 
@@ -1014,14 +1295,15 @@ def transcribe_audio_bytes(audio_bytes: bytes) -> str:
         import soundfile as sf
         with io.BytesIO(audio_bytes) as bio:
             audio, sr = sf.read(bio, dtype="float32")
-            if audio.ndim > 1:
-                audio = np.mean(audio, axis=1)
             return transcribe_samples(audio, sr)
     except Exception:
         pass
 
     try:
-        samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        usable = len(audio_bytes) - (len(audio_bytes) % 2)
+        if usable == 0:
+            return ""
+        samples = np.frombuffer(audio_bytes[:usable], dtype=np.int16).astype(np.float32) / 32768.0
         return transcribe_samples(samples, 16000)
     except Exception as e2:
         logger.error("[STT] Raw audio byte transcription failed: %s", e2)
@@ -1029,7 +1311,7 @@ def transcribe_audio_bytes(audio_bytes: bytes) -> str:
 
 
 def transcribe_b64(audio_b64: str) -> str:
-    if not audio_b64:
+    if not audio_b64 or not isinstance(audio_b64, str):
         return ""
     try:
         if "," in audio_b64:

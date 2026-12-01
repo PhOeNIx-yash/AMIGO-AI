@@ -535,7 +535,7 @@ class RAGIndexer:
                             pass
 
                 for d in dirs:
-                    t = threading.Thread(target=_watch_win32_dir, args=(d,), daemon=True, name=f"rag-win32-watch")
+                    t = threading.Thread(target=_watch_win32_dir, args=(d,), daemon=True, name="rag-win32-watch")
                     t.start()
                     self._watcher_threads.append(t)
                 self._watcher_backend = "win32"

@@ -11,7 +11,6 @@ import json
 import logging
 import queue
 import re
-import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Optional

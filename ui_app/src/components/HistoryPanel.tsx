@@ -33,30 +33,7 @@ import {
 import { HistoryEntry, ColorTheme } from "../types";
 import { COLOR_THEMES } from "../data/presets";
 import { sfx } from "../utils/audio";
-
-function renderInlineFormatting(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
-  return parts.map((part, index) => {
-    if (part.startsWith("**") && part.endsWith("**")) {
-      return (
-        <strong key={index} className="font-semibold text-white/95">
-          {part.slice(2, -2)}
-        </strong>
-      );
-    }
-    if (part.startsWith("`") && part.endsWith("`")) {
-      return (
-        <code key={index} className="px-1 py-0.5 rounded bg-white/10 font-mono text-[10px] text-cyan-300">
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    if (part.startsWith("*") && part.endsWith("*")) {
-      return <em key={index}>{part.slice(1, -1)}</em>;
-    }
-    return part;
-  });
-}
+import { renderInlineFormatting } from "./KineticText";
 
 function renderHistoryMarkdown(content: string, isDark: boolean): React.ReactNode {
   if (!content) return "Command executed successfully.";
@@ -64,6 +41,7 @@ function renderHistoryMarkdown(content: string, isDark: boolean): React.ReactNod
     .replace(/([^\n])\s+[-*•]\s+/g, "$1\n- ")
     .replace(/([^\n])\s+(\d+\.)\s+/g, "$1\n$2 ");
   const lines = normalized.split("\n");
+  const headingColor = isDark ? "text-white" : "text-slate-900";
   return (
     <div className="space-y-1.5 leading-relaxed text-[11px]">
       {lines.map((line, idx) => {
@@ -73,21 +51,21 @@ function renderHistoryMarkdown(content: string, isDark: boolean): React.ReactNod
         // Headers
         if (trimmed.startsWith("### ")) {
           return (
-            <h5 key={idx} className="font-semibold text-white/95 text-[11px] mt-1.5 pt-0.5">
+            <h5 key={idx} className={`font-semibold text-[11px] mt-1.5 pt-0.5 ${headingColor}`}>
               {trimmed.replace(/^###\s+/, "")}
             </h5>
           );
         }
         if (trimmed.startsWith("## ")) {
           return (
-            <h4 key={idx} className="font-bold text-white text-[12px] mt-2 pt-0.5 border-b border-white/10 pb-0.5">
+            <h4 key={idx} className={`font-bold text-[12px] mt-2 pt-0.5 border-b pb-0.5 ${headingColor} ${isDark ? "border-white/10" : "border-slate-200"}`}>
               {trimmed.replace(/^##\s+/, "")}
             </h4>
           );
         }
         if (trimmed.startsWith("# ")) {
           return (
-            <h3 key={idx} className="font-bold text-white text-[13px] mt-2.5 pt-0.5">
+            <h3 key={idx} className={`font-bold text-[13px] mt-2.5 pt-0.5 ${headingColor}`}>
               {trimmed.replace(/^#\s+/, "")}
             </h3>
           );
@@ -98,7 +76,7 @@ function renderHistoryMarkdown(content: string, isDark: boolean): React.ReactNod
           return (
             <div key={idx} className="flex items-start space-x-1.5 pl-3.5 opacity-90">
               <span className="w-1 h-1 rounded-full bg-slate-400 mt-1.5 shrink-0" />
-              <span className="leading-snug">{renderInlineFormatting(line.trim().replace(/^[-*•]\s+/, ""))}</span>
+              <span className="leading-snug">{renderInlineFormatting(line.trim().replace(/^[-*•]\s+/, ""), false, isDark)}</span>
             </div>
           );
         }
@@ -108,7 +86,7 @@ function renderHistoryMarkdown(content: string, isDark: boolean): React.ReactNod
           return (
             <div key={idx} className="flex items-start space-x-1.5 pl-1">
               <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 mt-1.5 shrink-0" />
-              <span className="leading-snug">{renderInlineFormatting(trimmed.replace(/^[-*•]\s+/, ""))}</span>
+              <span className="leading-snug">{renderInlineFormatting(trimmed.replace(/^[-*•]\s+/, ""), false, isDark)}</span>
             </div>
           );
         }
@@ -121,12 +99,12 @@ function renderHistoryMarkdown(content: string, isDark: boolean): React.ReactNod
               <span className="font-mono text-[10px] font-semibold text-indigo-400 mt-0.5 shrink-0">
                 {numMatch[1]}.
               </span>
-              <span className="leading-snug">{renderInlineFormatting(numMatch[2])}</span>
+              <span className="leading-snug">{renderInlineFormatting(numMatch[2], false, isDark)}</span>
             </div>
           );
         }
 
-        return <p key={idx} className="leading-snug">{renderInlineFormatting(trimmed)}</p>;
+        return <p key={idx} className="leading-snug">{renderInlineFormatting(trimmed, false, isDark)}</p>;
       })}
     </div>
   );

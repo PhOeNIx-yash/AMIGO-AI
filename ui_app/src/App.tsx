@@ -1504,10 +1504,10 @@ export default function App() {
 
                               {/* Main Central Spoken / Heading Text (for idle, listening, processing, working, completed) */}
                               {!isCompact && (
-                                <div className="w-full max-w-2xl sm:max-w-3xl md:max-w-4xl mx-auto px-4 drop-shadow-[0_4px_24px_rgba(0,0,0,0.85)] pointer-events-auto">
+                                <div className={`w-full max-w-2xl sm:max-w-3xl md:max-w-4xl mx-auto px-4 pointer-events-auto ${isDark ? "drop-shadow-[0_4px_24px_rgba(0,0,0,0.85)]" : ""}`}>
                                   {(state === "listening" || isListening) && liveTranscript ? (
                                     <div className="flex min-w-0 w-full flex-col items-center px-2 text-center">
-                                      <p className="w-full min-w-0 max-w-2xl break-words text-center text-xl font-semibold leading-snug text-slate-100 sm:text-2xl md:text-3xl whitespace-pre-wrap">
+                                      <p className={`w-full min-w-0 max-w-2xl break-words text-center text-xl font-semibold leading-snug sm:text-2xl md:text-3xl whitespace-pre-wrap ${isDark ? "text-slate-100" : "text-slate-900"}`}>
                                         {liveTranscript}
                                       </p>
                                     </div>
@@ -1574,25 +1574,25 @@ export default function App() {
 
                                           {/* Clean Action Icons & Roamies Feedback Loop: Copy, Listen, Good/Wrong reinforcement, Dismiss */}
                                           <div className={`flex flex-col ${isShortDirect ? "items-center" : "items-start"} mt-4 select-none`}>
-                                            <div className="flex items-center gap-2 opacity-50 hover:opacity-100 transition-opacity">
+                                            <div className={`flex items-center gap-2 transition-opacity ${isDark ? "opacity-50 hover:opacity-100" : "opacity-70 hover:opacity-100"}`}>
                                               <button
                                                 type="button"
                                                 onClick={() => handleCopyResponse(displayText)}
-                                                className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-[#f8fafc] hover:bg-white/[0.08] transition-colors"
+                                                className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${isDark ? "text-slate-400 hover:text-[#f8fafc] hover:bg-white/[0.08]" : "text-slate-600 hover:text-slate-900 hover:bg-black/[0.06]"}`}
                                                 title={copiedResponse ? "Copied" : "Copy text"}
                                               >
-                                                {copiedResponse ? <Check className="w-[15px] h-[15px] text-emerald-400" /> : <Copy className="w-[15px] h-[15px]" />}
+                                                {copiedResponse ? <Check className="w-[15px] h-[15px] text-emerald-500" /> : <Copy className="w-[15px] h-[15px]" />}
                                               </button>
                                               <button
                                                 type="button"
                                                 onClick={() => speakText(displayText)}
-                                                className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-[#f8fafc] hover:bg-white/[0.08] transition-colors"
+                                                className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${isDark ? "text-slate-400 hover:text-[#f8fafc] hover:bg-white/[0.08]" : "text-slate-600 hover:text-slate-900 hover:bg-black/[0.06]"}`}
                                                 title="Listen"
                                               >
                                                 <Volume2 className="w-[15px] h-[15px]" />
                                               </button>
 
-                                              <div className="w-[1px] h-3.5 bg-white/[0.12] mx-1" />
+                                              <div className={`w-[1px] h-3.5 mx-1 ${isDark ? "bg-white/[0.12]" : "bg-black/[0.12]"}`} />
 
                                               {/* Roamies v0.1.46 "Good" Reinforcement */}
                                               <button
@@ -1600,13 +1600,15 @@ export default function App() {
                                                 onClick={() => handleFeedback("good")}
                                                 className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
                                                   feedbackState === "good"
-                                                    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
-                                                    : "text-slate-400 hover:text-emerald-300 hover:bg-emerald-500/10"
+                                                    ? "bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 ring-1 ring-emerald-500/40"
+                                                    : isDark
+                                                      ? "text-slate-400 hover:text-emerald-300 hover:bg-emerald-500/10"
+                                                      : "text-slate-600 hover:text-emerald-600 hover:bg-emerald-500/10"
                                                 }`}
                                                 title="Good - accurate & helpful"
                                               >
                                                 {feedbackState === "good" ? (
-                                                  <Check className="w-[14px] h-[14px] text-emerald-400" />
+                                                  <Check className="w-[14px] h-[14px] text-emerald-500" />
                                                 ) : (
                                                   <ThumbsUp className="w-[14px] h-[14px]" />
                                                 )}
@@ -1618,20 +1620,22 @@ export default function App() {
                                                 onClick={() => setFeedbackState(feedbackState === "wrong_input" ? "idle" : "wrong_input")}
                                                 className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
                                                   feedbackState === "wrong_input" || feedbackState === "wrong_submitted"
-                                                    ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40"
-                                                    : "text-slate-400 hover:text-rose-300 hover:bg-rose-500/10"
+                                                    ? "bg-rose-500/20 text-rose-600 dark:text-rose-300 ring-1 ring-rose-500/40"
+                                                    : isDark
+                                                      ? "text-slate-400 hover:text-rose-300 hover:bg-rose-500/10"
+                                                      : "text-slate-600 hover:text-rose-600 hover:bg-rose-500/10"
                                                 }`}
                                                 title="Wrong - teach Amigo"
                                               >
                                                 <ThumbsDown className="w-[14px] h-[14px]" />
                                               </button>
 
-                                              <div className="w-[1px] h-3.5 bg-white/[0.12] mx-1" />
+                                              <div className={`w-[1px] h-3.5 mx-1 ${isDark ? "bg-white/[0.12]" : "bg-black/[0.12]"}`} />
 
                                               <button
                                                 type="button"
                                                 onClick={handleDismissResponse}
-                                                className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-[#f8fafc] hover:bg-white/[0.08] transition-colors"
+                                                className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${isDark ? "text-slate-400 hover:text-[#f8fafc] hover:bg-white/[0.08]" : "text-slate-600 hover:text-slate-900 hover:bg-black/[0.06]"}`}
                                                 title="Dismiss"
                                               >
                                                 <X className="w-[15px] h-[15px]" />
@@ -1640,7 +1644,7 @@ export default function App() {
 
                                             {/* Roamies Inline Correction Bar */}
                                             {feedbackState === "wrong_input" && (
-                                              <div className="w-full max-w-[460px] mt-2.5 px-3 py-1.5 rounded-full bg-black/60 border border-white/[0.12] shadow-2xl backdrop-blur-md flex items-center gap-2 animate-in fade-in zoom-in-95 duration-200">
+                                              <div className={`w-full max-w-[460px] mt-2.5 px-3 py-1.5 rounded-full border shadow-2xl backdrop-blur-md flex items-center gap-2 animate-in fade-in zoom-in-95 duration-200 ${isDark ? "bg-black/60 border-white/[0.12]" : "bg-white/95 border-black/[0.12]"}`}>
                                                 <input
                                                   type="text"
                                                   value={correctionInput}
@@ -1654,7 +1658,7 @@ export default function App() {
                                                   }}
                                                   autoFocus
                                                   placeholder="What should Amigo have done? (press Enter)"
-                                                  className="flex-1 bg-transparent text-[13px] text-[#f1f5f9] placeholder:text-slate-500 outline-none px-1"
+                                                  className={`flex-1 bg-transparent text-[13px] placeholder:text-slate-500 outline-none px-1 ${isDark ? "text-[#f1f5f9]" : "text-slate-900"}`}
                                                 />
                                                 <button
                                                   type="button"
@@ -1664,14 +1668,14 @@ export default function App() {
                                                     }
                                                   }}
                                                   disabled={!correctionInput.trim()}
-                                                  className="px-2.5 py-0.5 rounded-full text-[11.5px] font-medium bg-[#2dd4bf]/20 text-[#2dd4bf] hover:bg-[#2dd4bf]/30 disabled:opacity-40 transition-colors"
+                                                  className={`px-2.5 py-0.5 rounded-full text-[11.5px] font-medium disabled:opacity-40 transition-colors ${isDark ? "bg-[#2dd4bf]/20 text-[#2dd4bf] hover:bg-[#2dd4bf]/30" : "bg-teal-600 text-white hover:bg-teal-700"}`}
                                                 >
                                                   Teach
                                                 </button>
                                                 <button
                                                   type="button"
                                                   onClick={() => setFeedbackState("idle")}
-                                                  className="p-1 rounded-full text-slate-400 hover:text-slate-200 hover:bg-white/[0.08]"
+                                                  className={`p-1 rounded-full ${isDark ? "text-slate-400 hover:text-slate-200 hover:bg-white/[0.08]" : "text-slate-500 hover:text-slate-800 hover:bg-black/[0.06]"}`}
                                                 >
                                                   <X className="w-3.5 h-3.5" />
                                                 </button>
@@ -1850,7 +1854,7 @@ export default function App() {
                     animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
                     exit={{ opacity: 0, y: -16, filter: "blur(4px)" }}
                     transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-                    className={`relative flex-1 w-full min-h-0 flex flex-col overflow-hidden text-slate-100 ${isDark ? "bg-[#050507]" : "bg-white"
+                    className={`relative flex-1 w-full min-h-0 flex flex-col overflow-hidden ${isDark ? "bg-[#050507] text-slate-100" : "bg-white text-slate-900"
                       }`}
                   >
                     <ChatWorkspace
