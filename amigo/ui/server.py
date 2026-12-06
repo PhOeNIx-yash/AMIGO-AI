@@ -511,17 +511,9 @@ _UI_DIST_DIR = os.path.join(_PROJECT_ROOT, "ui_app", "dist")
 if not os.path.exists(_UI_DIST_DIR):
     _UI_DIST_DIR = os.path.join(os.path.dirname(__file__), "ui_app", "dist")
 
-_ROAMIES_UI_DIR = os.path.join(_PROJECT_ROOT, "roamies_ui")
-if not os.path.exists(_ROAMIES_UI_DIR):
-    _ROAMIES_UI_DIR = os.path.join(os.path.dirname(__file__), "roamies_ui")
-
 
 @app.route("/")
 def index():
-    prefer_classic = os.environ.get("AMIGO_UI", "").strip().lower() == "classic"
-    roamies_index = os.path.join(_ROAMIES_UI_DIR, "desktop.html")
-    if not prefer_classic and os.path.exists(roamies_index):
-        return _read_cached_html(roamies_index)
     dist_index = os.path.join(_UI_DIST_DIR, "index.html")
     if os.path.exists(dist_index):
         return _read_cached_html(dist_index)
@@ -531,52 +523,6 @@ def index():
         "service": "Amigo AI Engine & Windows 11 Voice Assistant Backend",
         "model": info.get("name", "Qwen 3.5 4B Instruct"),
     })
-
-
-@app.route("/classic")
-def classic_index():
-    dist_index = os.path.join(_UI_DIST_DIR, "index.html")
-    if os.path.exists(dist_index):
-        return _read_cached_html(dist_index)
-    return jsonify({"error": "Classic UI build not found"}), 404
-
-
-@app.route("/roamies")
-@app.route("/roamies/")
-def roamies_index():
-    roamies_html = os.path.join(_ROAMIES_UI_DIR, "desktop.html")
-    if os.path.exists(roamies_html):
-        return _read_cached_html(roamies_html)
-    return jsonify({"error": "Roamies UI not found"}), 404
-
-
-@app.route("/amigo-bridge.js")
-def serve_amigo_bridge():
-    return send_from_directory(_ROAMIES_UI_DIR, "amigo-bridge.js")
-
-
-@app.route("/roamies/<path:path>")
-def serve_roamies_static(path):
-    return send_from_directory(os.path.join(_ROAMIES_UI_DIR, "roamies"), path)
-
-
-@app.route("/onboarding/<path:path>")
-def serve_roamies_onboarding(path):
-    return send_from_directory(os.path.join(_ROAMIES_UI_DIR, "onboarding"), path)
-
-
-@app.route("/panel")
-@app.route("/panel/")
-def roamies_panel_index():
-    panel_html = os.path.join(_ROAMIES_UI_DIR, "panel", "index.html")
-    if os.path.exists(panel_html):
-        return _read_cached_html(panel_html)
-    return jsonify({"error": "Roamies panel not found"}), 404
-
-
-@app.route("/panel/<path:path>")
-def serve_roamies_panel_static(path):
-    return send_from_directory(os.path.join(_ROAMIES_UI_DIR, "panel"), path)
 
 
 @app.route("/assets/<path:path>")
@@ -668,6 +614,157 @@ def api_upload():
     })
 
 
+def _build_action_cards(
+    tool: str,
+    params: dict,
+    response_text: str,
+    url: str,
+    metadata: dict,
+    prompt: str,
+) -> list[dict]:
+    """Build structured UI ActionCardItem payloads for rich dashboard & chat rendering."""
+    cards: list[dict] = []
+    tool_low = (tool or "").lower()
+    meta = metadata if isinstance(metadata, dict) else {}
+
+    # 1. Confirmation card (e.g. close_app, system_control, change_setting)
+    if meta.get("requires_confirmation"):
+        pending_tool = meta.get("action_type") or tool_low
+        confirm_payload = {**params, "tool": pending_tool, "confirmed": True, "original_prompt": prompt}
+        cards.append({
+            "id": f"card-confirm-{uuid.uuid4().hex[:8]}",
+            "type": "confirmation",
+            "title": "Confirmation Required",
+            "subtitle": response_text or f"Confirm {pending_tool.replace('_', ' ')}",
+            "selected": True,
+            "badge": "Confirm",
+            "actionType": "execute",
+            "payload": confirm_payload,
+        })
+        return cards
+
+    # 2. Clarification choices
+    if tool_low == "clarification" or meta.get("requires_clarification"):
+        candidates = meta.get("candidates") or []
+        for idx, cand in enumerate(candidates[:4]):
+            cand_tool = cand.get("tool") if isinstance(cand, dict) else str(cand)
+            cand_label = (
+                cand.get("label") if isinstance(cand, dict) and cand.get("label")
+                else cand_tool.replace("_", " ").title()
+            )
+            cand_params = cand.get("params", {}) if isinstance(cand, dict) else {}
+            cards.append({
+                "id": f"card-clarify-{idx}-{uuid.uuid4().hex[:6]}",
+                "type": "general",
+                "title": cand_label,
+                "subtitle": f"Run {cand_tool.replace('_', ' ')}",
+                "selected": idx == 0,
+                "badge": "Option",
+                "actionType": "execute",
+                "payload": {**cand_params, "tool": cand_tool, "query": prompt, "original_prompt": prompt},
+            })
+        if cards:
+            return cards
+
+    # 3. Weather card
+    if tool_low in ("get_weather", "weather"):
+        city = meta.get("city") or (params or {}).get("city") or ""
+        w_data = get_weather_data(str(city))
+        if isinstance(w_data, dict) and w_data.get("success", True):
+            cards.append({
+                "id": f"card-weather-{uuid.uuid4().hex[:8]}",
+                "type": "weather",
+                "title": w_data.get("city") or city or "Local Weather",
+                "subtitle": w_data.get("condition", "Clear"),
+                "selected": True,
+                "badge": "Live Weather",
+                "payload": w_data,
+            })
+
+    # 4. Stock quote card
+    elif tool_low in ("stock_quote", "get_stock") and meta.get("price") is not None:
+        cards.append({
+            "id": f"card-stock-{uuid.uuid4().hex[:8]}",
+            "type": "stock",
+            "title": f"{meta.get('name', meta.get('symbol', 'Stock'))}",
+            "subtitle": meta.get("symbol", ""),
+            "url": meta.get("url") or url,
+            "selected": True,
+            "badge": meta.get("exchange") or "Market",
+            "payload": meta,
+        })
+
+    # 5. Media player card
+    elif tool_low in (
+        "play_youtube", "get_current_media", "play_media",
+        "pause_media", "next_track", "prev_track", "media_control",
+    ):
+        title = meta.get("title") or _current_media.get("title") or (params or {}).get("query") or "Now Playing"
+        artist = meta.get("artist") or _current_media.get("artist") or "Amigo Media"
+        status = meta.get("status") or _current_media.get("status") or "playing"
+        cards.append({
+            "id": f"card-media-{uuid.uuid4().hex[:8]}",
+            "type": "media",
+            "title": str(title),
+            "subtitle": str(artist),
+            "url": url or meta.get("url"),
+            "selected": True,
+            "badge": str(status).title(),
+            "payload": {
+                "title": title,
+                "artist": artist,
+                "status": status,
+                "volume": _current_media.get("volume", 50),
+                "url": url or meta.get("url"),
+            },
+        })
+
+    # 6. Timer card
+    elif tool_low == "set_timer" and meta.get("seconds"):
+        secs = int(meta["seconds"])
+        label = (params or {}).get("label") or "Timer"
+        mins, rem_s = divmod(secs, 60)
+        cards.append({
+            "id": f"card-timer-{uuid.uuid4().hex[:8]}",
+            "type": "timer",
+            "title": str(label),
+            "subtitle": f"{mins}m {rem_s}s countdown",
+            "selected": True,
+            "badge": "Timer",
+            "payload": {"tool": "set_timer", "seconds": secs, "duration_seconds": secs, "label": label},
+        })
+
+    # 7. Reminder card
+    elif tool_low in ("set_reminder", "list_reminders"):
+        reminders = meta.get("reminders")
+        if reminders is None:
+            reminders = get_active_data().get("reminders", [])
+        cards.append({
+            "id": f"card-reminder-{uuid.uuid4().hex[:8]}",
+            "type": "reminder",
+            "title": "Reminders" if tool_low == "list_reminders" else "Reminder Set",
+            "subtitle": f"{len(reminders)} active" if isinstance(reminders, list) else response_text,
+            "selected": True,
+            "badge": "Reminders",
+            "payload": {"reminders": reminders or []},
+        })
+
+    # 8. Link / Web search card when a URL is returned
+    elif url and str(url).startswith(("http://", "https://")):
+        cards.append({
+            "id": f"card-link-{uuid.uuid4().hex[:8]}",
+            "type": "link",
+            "title": (params or {}).get("query") or (params or {}).get("url") or "Open Resource",
+            "subtitle": str(url),
+            "url": str(url),
+            "selected": True,
+            "badge": tool_low.replace("_", " ").title(),
+            "actionType": "navigate",
+        })
+
+    return cards
+
+
 @app.route("/api/assistant/process", methods=["POST", "OPTIONS"])
 def api_assistant_process():
     if request.method == "OPTIONS":
@@ -726,15 +823,23 @@ def api_assistant_process():
     url = result.get("url", "")
     result_metadata = result.get("metadata", {})
 
-    action_cards = []
-    has_multiple_cards = bool(
-        tool == "clarification"
-        or result_metadata.get("requires_clarification")
-    )
-
     from amigo.utils.tts import normalize_text_for_tts
     response_text = _extract_text_from_json(response_text)
     speech_reply = normalize_text_for_tts(response_text) if tool not in _SILENT_TOOLS else ""
+
+    action_cards = _build_action_cards(
+        tool=tool,
+        params=params,
+        response_text=response_text,
+        url=url,
+        metadata=result_metadata,
+        prompt=prompt,
+    )
+    has_multiple_cards = bool(
+        tool == "clarification"
+        or result_metadata.get("requires_clarification")
+        or len(action_cards) > 1
+    )
 
     status = result_metadata.get("status") or "completed"
     headlines = {

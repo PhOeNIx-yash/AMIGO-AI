@@ -27,7 +27,8 @@ import {
 } from "../types";
 import { COLOR_THEMES, ColorThemeDefinition } from "../data/presets";
 import { speakText, sfx } from "../utils/audio";
-import { uploadFileToBackend, transcribeAudio } from "../services/assistantApi";
+import { uploadFileToBackend, transcribeAudio, executeBackendAction } from "../services/assistantApi";
+import { ActionCardDeck } from "./ActionCardDeck";
 import {
   DataVisualizationCard,
   ParsedTableData,
@@ -253,6 +254,21 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(({
                 }}
                 onCopy={() => sfx.playClick?.()}
               />
+            )}
+
+            {entry.response?.actionCards && entry.response.actionCards.length > 0 && (
+              <div className="pt-1">
+                <ActionCardDeck
+                  cards={entry.response.actionCards}
+                  colorTheme={themeNameForCard}
+                  isDark={isDark}
+                  compact
+                  onExecuteAction={async (card) => {
+                    await executeBackendAction(card);
+                    sfx.playSuccess?.();
+                  }}
+                />
+              </div>
             )}
 
             {/* Read-aloud toggle (Copy & Regenerate are already in StreamingResponse) */}

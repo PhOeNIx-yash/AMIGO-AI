@@ -20,6 +20,7 @@ import { VoiceControls } from "./components/VoiceControls";
 import { ChatWorkspace } from "./components/ChatWorkspace";
 import { KineticHeading, KineticStateBadge, TextAnimationStyle, normalizeAnimationStyle } from "./components/KineticText";
 import { IntentBridgeHUD, isActionIntent } from "./components/IntentBridgeHUD";
+import { ActionCardDeck } from "./components/ActionCardDeck";
 import { COLOR_THEMES, GREETING_PRESETS } from "./data/presets";
 import { speakText, sfx } from "./utils/audio";
 import {
@@ -1186,6 +1187,22 @@ export default function App() {
     } catch (e) { }
   }, []);
 
+  const handleExecuteActionCard = useCallback(async (card: any) => {
+    try {
+      const res = await executeBackendAction(card, backendConfig);
+      sfx.playSuccess();
+      if (res?.message) {
+        setDisplayText(stripReasoningTags(res.message));
+      }
+      setState("completed");
+    } catch (err: any) {
+      setErrorState({
+        title: "Action Failed",
+        detail: err?.message || "Could not execute action.",
+      });
+    }
+  }, [backendConfig]);
+
   // User selects a specific contact from the disambiguation list
   const handleSelectContact = (contact: ContactItem) => {
     setSelectedContact(contact);
@@ -1687,6 +1704,20 @@ export default function App() {
                                   )}
 
 
+
+                                  {/* 1. Rich Action / Visual Cards Deck */}
+                                  {(state === "completed" || state === "action_card") &&
+                                    !errorState &&
+                                    assistantData?.actionCards &&
+                                    assistantData.actionCards.length > 0 && (
+                                      <ActionCardDeck
+                                        key="action-card-deck"
+                                        cards={assistantData.actionCards}
+                                        colorTheme={colorTheme}
+                                        isDark={isDark}
+                                        onExecuteAction={handleExecuteActionCard}
+                                      />
+                                    )}
 
                                   {/* 2. Contact / Match Disambiguation Picker */}
                                   {state === "contact_picker" && assistantData && (
