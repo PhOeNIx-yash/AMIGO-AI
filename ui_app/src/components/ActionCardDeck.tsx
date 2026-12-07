@@ -1430,7 +1430,7 @@ export const ActionCardDeck: React.FC<ActionCardDeckProps> = ({
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.2 }}
-      className={`w-full ${compact ? "space-y-2.5" : "max-w-lg mx-auto my-2.5 space-y-3 pointer-events-auto z-30"}`}
+      className={`w-full ${compact ? "space-y-2.5" : "max-w-xl mx-auto mt-4 mb-2 space-y-3 pointer-events-auto z-30"}`}
     >
       <AnimatePresence mode="popLayout">
         {cards.map((card, index) => {

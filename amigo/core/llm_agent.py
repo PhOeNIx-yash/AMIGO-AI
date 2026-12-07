@@ -1,6 +1,6 @@
 """
 LLM-Based Agent for Amigo Voice Assistant.
-- Direct GGUF inference via llama-cpp-python on GPU (with CPU fallback)
+- Local GGUF inference via llama-server subprocess on GPU (with CPU fallback & crash auto-recovery)
 - Fast KV-cache reuse with static system prompt prefix and formatter state caching
 - Multi-turn conversation context (single & multi-step) and RAG profile integration
 - Real-time, non-destructive streaming sentence synthesis for TTS
@@ -18,17 +18,18 @@ import os
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import re
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generator, cast
+from typing import Any, Generator, cast
 
+import requests
 from pydantic import BaseModel, ConfigDict, Field
-
-if TYPE_CHECKING:
-    from llama_cpp.llama_types import ChatCompletionRequestMessage
 
 try:
     import pyperclip
@@ -48,14 +49,14 @@ for _cand in (_PROJECT_ROOT, _PROJECT_ROOT / "amigo"):
 
 def _env_int(name: str, default: int) -> int:
     try:
-        return int(os.getenv(name, default))
+        return int(os.getenv(name, str(default)))
     except (ValueError, TypeError):
         return default
 
 
 def _env_float(name: str, default: float) -> float:
     try:
-        return float(os.getenv(name, default))
+        return float(os.getenv(name, str(default)))
     except (ValueError, TypeError):
         return default
 
@@ -67,12 +68,20 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _derive_model_name(filename: str) -> str:
+    env_name = os.getenv("AMIGO_MODEL_NAME", "").strip()
+    if env_name:
+        return env_name
+    stem = Path(filename).stem
+    return stem.replace("-", " ").replace("_", " ").strip() or "Local LLM"
+
+
 _cuda_dirs_setup: bool = False
 _cuda_setup_lock = threading.Lock()
 
 
 def _setup_cuda_dll_directory() -> None:
-    """Ensure CUDA and cuBLAS runtime DLLs as well as llama_cpp backends are accessible on Windows."""
+    """Ensure CUDA/cuBLAS runtime DLLs and llama backends are accessible on Windows."""
     global _cuda_dirs_setup
     if _cuda_dirs_setup or sys.platform != "win32":
         return
@@ -182,9 +191,15 @@ class AgentSettings(BaseModel):
             os.getenv("AMIGO_MODEL_DIR", os.path.join(os.path.dirname(__file__), "..", "..", "models"))
         )
     )
-    active_model_key: str = Field(default_factory=lambda: os.getenv("AMIGO_ACTIVE_MODEL", "qwen3.5-4b-instruct"))
-    default_repo: str = Field(default_factory=lambda: os.getenv("AMIGO_MODEL_REPO", "unsloth/Qwen3.5-4B-GGUF"))
-    default_filename: str = Field(default_factory=lambda: os.getenv("AMIGO_MODEL_FILENAME", "Qwen3.5-4B-Q4_K_M.gguf"))
+    active_model_key: str = Field(default_factory=lambda: os.getenv("AMIGO_ACTIVE_MODEL", "ternary-bonsai-2-9b-pq2_0-mtp"))
+    default_repo: str = Field(default_factory=lambda: os.getenv("AMIGO_MODEL_REPO", "prism-ml/Ternary-Bonsai-2-9B-gguf"))
+    default_filename: str = Field(
+        default_factory=lambda: os.getenv("AMIGO_MODEL_FILENAME", "Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf")
+    )
+    fallback_filename: str = Field(
+        default_factory=lambda: os.getenv("AMIGO_MODEL_FALLBACK_FILENAME", "Ternary-Bonsai-2-9B-PQ2_0.gguf")
+    )
+    enable_mtp: str = Field(default_factory=lambda: os.getenv("AMIGO_ENABLE_MTP", "auto").strip().lower())
     min_model_bytes: int = Field(default_factory=lambda: _env_int("AMIGO_MIN_MODEL_BYTES", 500_000_000))
     min_mmproj_bytes: int = Field(default_factory=lambda: _env_int("AMIGO_MIN_MMPROJ_BYTES", 50_000_000))
     model_retry_seconds: float = Field(default_factory=lambda: _env_float("AMIGO_MODEL_RETRY_SECONDS", 60.0))
@@ -223,12 +238,16 @@ _internet_status_cache: dict[str, Any] = {
 
 _RE_THINK_OPEN = re.compile(r"<think>", flags=re.IGNORECASE)
 _RE_THINK_CLOSE = re.compile(r"</think>", flags=re.IGNORECASE)
+_RE_CTX_OVERFLOW = re.compile(
+    r"(?:exceed|overflow|too\s+long|n_ctx|context\s*(?:window|size|length))",
+    flags=re.IGNORECASE,
+)
 
 _last_screen_text = ""
 _last_screen_time = 0.0
 
 _STATIC_VOICE_SYSTEM_PROMPT = (
-    "You are Amigo, a friendly, intelligent, and capable personal AI voice assistant on the user's Windows PC.\n"
+    "You are Amigo, a friendly, intelligent, and capable personal AI voice assistant on the user's computer.\n"
     "Core Instructions:\n"
     "- State the direct answer or solution immediately in the first sentence.\n"
     "- In [Mode: Voice], keep responses conversational and concise (1-3 spoken sentences) unless the user specifically asks for detailed explanations, lists, or steps.\n"
@@ -391,9 +410,6 @@ def build_turn_runtime_context(
         doc_context,
         pending_confirmation.strip(),
     )
-    # Fast-path cache check BEFORE performing any RAG/disk/screen I/O.
-    # Short TTL (min of turn_context_ttl and 4s) reuses context within the same turn
-    # (router -> response) while staying fresh across separate turns.
     fast_ttl = min(SETTINGS.turn_context_ttl, 4.0)
     with _turn_context_lock:
         if _turn_context_cache is not None:
@@ -418,7 +434,7 @@ def build_turn_runtime_context(
     if active_ctx:
         ctx_blocks.append(active_ctx)
 
-    state: dict = {}
+    state: dict[str, Any] = {}
     try:
         state = rag_engine.get_active_state(clean_expired=False) or {}
     except Exception as exc:
@@ -461,9 +477,9 @@ def build_unified_history_messages(
     conversation_history: list | None = None,
     max_turns: int = 3,
     for_router: bool = False,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     history = conversation_history if conversation_history is not None else rag_engine.get_recent_conversations(count=max_turns)
-    formatted: list[dict] = []
+    formatted: list[dict[str, Any]] = []
     for turn in history[-max_turns:]:
         u = str(turn.get("user") or turn.get("user_query") or turn.get("query") or "").strip()
         a = str(turn.get("assistant") or turn.get("assistant_reply") or turn.get("response") or "").strip()
@@ -498,9 +514,10 @@ def _build_ai_messages(
     doc_context: str = "",
     conversation_history: list | None = None,
     is_voice: bool = True,
-) -> list[dict]:
-    messages: list[dict] = [{"role": "system", "content": get_static_system_prompt()}]
-    if doc_context and doc_context.lstrip().startswith("[Attached "):
+    is_attached_doc: bool = False,
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = [{"role": "system", "content": get_static_system_prompt()}]
+    if is_attached_doc:
         use_memory = False
     if use_memory:
         history_count = 3 if is_voice else 5
@@ -523,14 +540,14 @@ def _build_ai_messages(
 # ── Model Configuration & Lifecycle ────────────────────────────
 
 MODEL_DIR = SETTINGS.model_dir
-MODEL_NAME = "Qwen 3.5 4B Instruct"
 MODEL_FILENAME = SETTINGS.default_filename
+MODEL_NAME = _derive_model_name(MODEL_FILENAME)
 MODEL_PATH = os.path.join(MODEL_DIR, MODEL_FILENAME)
-MODEL_TARGETS = [
+MODEL_TARGETS: list[tuple[str, str]] = [
     (SETTINGS.default_repo, SETTINGS.default_filename),
-    ("lmstudio-community/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf"),
-    ("openresearchtools/Qwen3.5-4B-Instruct-GGUF", "Q4_K_M.gguf"),
 ]
+if SETTINGS.fallback_filename and SETTINGS.fallback_filename != SETTINGS.default_filename:
+    MODEL_TARGETS.append((SETTINGS.default_repo, SETTINGS.fallback_filename))
 
 STOP_TOKENS = ["<eos>", "<turn|>", "<|turn|>", "<|endoftext|>", "<|im_end|>", "<|im_start|>", "<|eot_id|>"]
 
@@ -542,7 +559,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         filename=MODEL_FILENAME,
         path=MODEL_PATH,
         targets=tuple(MODEL_TARGETS),
-        size_gb=2.55,
+        size_gb=2.68,
     ),
 }
 
@@ -594,10 +611,10 @@ AVAILABLE_MODELS: dict[str, dict[str, Any]] = {
 }
 
 _active_model_key = SETTINGS.active_model_key
-_local_llm_instance = None
+_local_llm_instance: _PrismLlamaServerClient | None = None
 _applied_thinking_state: bool | None = None
 _model_load_failed = False
-_model_load_error = None
+_model_load_error: str | None = None
 _model_load_failed_at = 0.0
 _PHYSICAL_CORES: int | None = None
 _LLM_CONFIG: dict[str, Any] | None = None
@@ -655,18 +672,33 @@ def _get_physical_cores() -> int:
     return _PHYSICAL_CORES
 
 
+def _detect_gpu_backend() -> str:
+    """Detect available hardware acceleration backend across Windows, Linux, and macOS."""
+    llama_dir = os.environ.get("LLAMA_CPP_LIB_PATH") or os.path.join(str(_PROJECT_ROOT), "amigo", "lib", "llama")
+    backend_probes = (
+        ("CUDA", ("ggml-cuda.dll", "libggml-cuda.so")),
+        ("Metal", ("libggml-metal.dylib",)),
+        ("Vulkan", ("ggml-vulkan.dll", "libggml-vulkan.so")),
+    )
+    for label, files in backend_probes:
+        if any(os.path.isfile(os.path.join(llama_dir, f)) for f in files):
+            return label
+    if sys.platform == "darwin":
+        return "Metal"
+    return "CPU"
+
+
+def _has_cuda_backend() -> bool:
+    """Backward-compatible helper indicating whether GPU acceleration is available."""
+    return _detect_gpu_backend() != "CPU"
+
+
 def _get_llm_config() -> dict[str, Any]:
     global _LLM_CONFIG
     with _CONFIG_LOCK:
         if _LLM_CONFIG is not None:
             return _LLM_CONFIG
-        has_gpu = False
-        try:
-            import llama_cpp
-
-            has_gpu = bool(llama_cpp.llama_supports_gpu_offload())
-        except Exception as exc:
-            logger.debug("[LLM Config] Failed to query GPU offload support: %s", exc)
+        has_gpu = _has_cuda_backend()
         cores = _get_physical_cores()
         default_threads = min(4, max(2, cores // 2)) if has_gpu else max(1, cores - 1)
         n_gpu_layers = _env_int("AMIGO_LLM_N_GPU_LAYERS", -1 if has_gpu else 0)
@@ -683,8 +715,8 @@ def _get_llm_config() -> dict[str, Any]:
             "embedding": False,
             "offload_kqv": gpu_active,
             "flash_attn": gpu_active,
-            "type_k": 2 if gpu_active else 0,
-            "type_v": 2 if gpu_active else 0,
+            "type_k": 8 if gpu_active else 0,
+            "type_v": 8 if gpu_active else 0,
             "numa": False,
         }
     return _LLM_CONFIG
@@ -750,23 +782,266 @@ def ensure_model_downloaded() -> str:
     filename = spec.filename or SETTINGS.default_filename
     logger.info("Downloading %s (%s) to %s...", spec.name, filename, path)
     os.makedirs(MODEL_DIR, exist_ok=True)
-    try:
-        url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
-        subprocess.run(
-            ["curl.exe", "-4", "-L", "-C", "-", "--retry", "5", "--retry-delay", "2", "-o", path, url],
-            check=True,
-        )
-        return path
-    except Exception as e:
-        logger.warning("curl download failed (%s), trying hf_hub_download...", e)
-        from huggingface_hub import hf_hub_download
+    curl_bin = shutil.which("curl.exe" if sys.platform == "win32" else "curl")
+    if curl_bin:
+        try:
+            url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
+            subprocess.run(
+                [curl_bin, "-4", "-L", "-C", "-", "--retry", "5", "--retry-delay", "2", "-o", path, url],
+                check=True,
+            )
+            return path
+        except Exception as e:
+            logger.warning("curl download failed (%s), trying hf_hub_download...", e)
 
-        return hf_hub_download(
-            repo_id=repo,
-            filename=filename,
-            local_dir=MODEL_DIR,
-            local_dir_use_symlinks=False,
+    from huggingface_hub import hf_hub_download
+
+    return hf_hub_download(
+        repo_id=repo,
+        filename=filename,
+        local_dir=MODEL_DIR,
+        local_dir_use_symlinks=False,
+    )
+
+
+def _find_llama_server_exe() -> str:
+    exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+    candidates = [
+        os.path.join(os.environ.get("LLAMA_CPP_LIB_PATH", ""), exe_name),
+        os.path.join(str(_PROJECT_ROOT), "amigo", "lib", "llama", exe_name),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    which_path = shutil.which(exe_name)
+    if which_path:
+        return which_path
+    raise FileNotFoundError(f"{exe_name} not found in amigo/lib/llama or PATH")
+
+
+def _pick_free_port(preferred: int = 8081) -> int:
+    for port in (preferred, 0):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", port))
+                return int(s.getsockname()[1])
+        except OSError:
+            continue
+    return 8081
+
+
+def _should_use_mtp(model_path: str) -> bool:
+    mode = SETTINGS.enable_mtp
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if mode in ("0", "false", "no", "off"):
+        return False
+    return "mtp" in os.path.basename(model_path).lower()
+
+
+class _SSEStreamWrapper:
+    """Generator-compatible SSE stream with .close() for llama-server /v1/chat/completions."""
+
+    def __init__(self, resp: requests.Response):
+        self._resp = resp
+
+    def __iter__(self) -> Generator[dict[str, Any], None, None]:
+        try:
+            for raw_line in self._resp.iter_lines(decode_unicode=True):
+                if not raw_line or not raw_line.startswith("data:"):
+                    continue
+                payload = raw_line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    yield json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+
+
+class _PrismLlamaServerClient:
+    """Manages a local llama-server child process with a llama-cpp-python-compatible API."""
+
+    def __init__(
+        self,
+        model_path: str,
+        n_ctx: int,
+        n_gpu_layers: int,
+        n_threads: int,
+        n_threads_batch: int,
+        n_batch: int,
+        n_ubatch: int,
+        flash_attn: bool,
+        use_mmap: bool,
+        type_k: int,
+        mmproj_path: str = "",
+    ):
+        server_exe = _find_llama_server_exe()
+        preferred_port = _env_int("AMIGO_LLAMA_SERVER_PORT", 8081)
+        self.port = _pick_free_port(preferred_port)
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.enable_thinking = False
+        self._session = requests.Session()
+        self._log_path = os.path.join(tempfile.gettempdir(), f"amigo_llama_server_{self.port}.log")
+        self._log_fh = open(self._log_path, "w", encoding="utf-8", errors="replace")
+
+        use_mtp = _should_use_mtp(model_path)
+        cmd = [
+            server_exe,
+            "-m", model_path,
+            "--host", "127.0.0.1",
+            "--port", str(self.port),
+            "-c", str(n_ctx),
+            "-t", str(n_threads),
+            "-tb", str(n_threads_batch),
+            "-b", str(n_batch),
+            "-ub", str(n_ubatch),
+            "-ngl", "all" if n_gpu_layers < 0 else str(n_gpu_layers),
+            "-fa", "on" if flash_attn else "off",
+            "--no-webui",
+        ]
+        if n_gpu_layers != 0 and type_k in (2, 8):
+            kv_type = "q8_0" if (type_k == 8 or use_mtp) else "q4_0"
+            cmd.extend(["-ctk", kv_type, "-ctv", kv_type])
+        if not use_mmap:
+            cmd.append("--no-mmap")
+        if mmproj_path and _is_valid_model_file(mmproj_path, SETTINGS.min_mmproj_bytes):
+            cmd.extend(["--mmproj", mmproj_path])
+        else:
+            cmd.append("--no-mmproj")
+        if use_mtp:
+            cmd.extend([
+                "--spec-type", "draft-mtp",
+                "--spec-draft-n-max", "2",
+                "--spec-draft-n-min", "0",
+                "--spec-draft-p-min", "0",
+            ])
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=self._log_fh,
+            stderr=subprocess.STDOUT,
+            creationflags=creationflags,
         )
+        self._wait_until_ready()
+
+    def is_alive(self) -> bool:
+        proc = getattr(self, "_proc", None)
+        return proc is not None and proc.poll() is None
+
+    def _wait_until_ready(self, timeout_s: float = 120.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            rc = self._proc.poll()
+            if rc is not None:
+                tail = ""
+                try:
+                    self._log_fh.flush()
+                    with open(self._log_path, "r", encoding="utf-8", errors="replace") as fh:
+                        tail = fh.read()[-800:]
+                except Exception:
+                    pass
+                self.close()
+                raise RuntimeError(f"llama-server exited with code {rc}: {tail.strip()}")
+            try:
+                r = self._session.get(f"{self.base_url}/health", timeout=1.0)
+                if r.status_code == 200:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(0.15)
+        self.close()
+        raise TimeoutError(f"Timed out waiting for llama-server on port {self.port}")
+
+    def create_chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int = 512,
+        temperature: float = 0.3,
+        top_p: float = 0.95,
+        min_p: float = 0.05,
+        repeat_penalty: float = 1.15,
+        stop: list[str] | None = None,
+        stream: bool = False,
+        response_format: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        **_,
+    ) -> dict[str, Any] | _SSEStreamWrapper:
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "min_p": min_p,
+            "repeat_penalty": repeat_penalty,
+            "stream": bool(stream),
+            "chat_template_kwargs": {"enable_thinking": bool(self.enable_thinking)},
+        }
+        if stop:
+            payload["stop"] = stop
+        if response_format is not None:
+            payload["response_format"] = response_format
+        if tools is not None:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+
+        if stream:
+            resp = self._session.post(
+                f"{self.base_url}/v1/chat/completions",
+                json=payload,
+                stream=True,
+                timeout=(10, 300),
+            )
+            resp.raise_for_status()
+            return _SSEStreamWrapper(resp)
+
+        resp = self._session.post(
+            f"{self.base_url}/v1/chat/completions",
+            json=payload,
+            timeout=(10, 300),
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"llama-server error {resp.status_code}: {resp.text[:400]}")
+        return resp.json()
+
+    def reset(self) -> None:
+        return None
+
+    def close(self) -> None:
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        try:
+            self._session.close()
+        except Exception:
+            pass
+        try:
+            self._log_fh.close()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_log_path", None) and os.path.exists(self._log_path):
+                os.remove(self._log_path)
+        except OSError:
+            pass
 
 
 def _setup_chat_formatter(llm, thinking_override: bool | None = None) -> None:
@@ -774,38 +1049,9 @@ def _setup_chat_formatter(llm, thinking_override: bool | None = None) -> None:
     target_thinking = is_thinking_enabled() if thinking_override is None else bool(thinking_override)
     if _applied_thinking_state is target_thinking:
         return
-
-    try:
-        from llama_cpp import llama_chat_format
-
-        base_formatter = getattr(llm, "_amigo_base_formatter", None)
-        if base_formatter is None:
-            handler = llm.chat_handler or getattr(llm, "_chat_handlers", {}).get(llm.chat_format)
-            if handler and getattr(handler, "__closure__", None):
-                for c in handler.__closure__:
-                    formatter = c.cell_contents
-                    if hasattr(formatter, "template"):
-                        base_formatter = formatter
-                        llm._amigo_base_formatter = base_formatter
-                        break
-
-        if base_formatter is not None:
-
-            class _Formatter:
-                def __init__(self, base, enable_thinking: bool):
-                    self.base = base
-                    self.enable_thinking = enable_thinking
-
-                def __call__(self, *args, **kwargs):
-                    kwargs["enable_thinking"] = self.enable_thinking
-                    return self.base(*args, **kwargs)
-
-            llm.chat_handler = llama_chat_format.chat_formatter_to_chat_completion_handler(
-                _Formatter(base_formatter, target_thinking)
-            )
+    if hasattr(llm, "enable_thinking"):
+        llm.enable_thinking = target_thinking
         _applied_thinking_state = target_thinking
-    except Exception as e:
-        logger.debug("[Chat Formatter Setup] %s", e)
 
 
 def _release_llm_instance_locked() -> None:
@@ -832,13 +1078,23 @@ def init_local_llm(force_reload: bool = False):
     if not force_reload:
         with _llm_lock:
             if _local_llm_instance is not None:
-                return _local_llm_instance
-            if _model_load_failed and (time.time() - _model_load_failed_at) < SETTINGS.model_retry_seconds:
+                if _local_llm_instance.is_alive():
+                    return _local_llm_instance
+                logger.warning("[Local AI Engine] llama-server process exited unexpectedly; restarting...")
+                with _CONFIG_LOCK:
+                    with _inference_lock:
+                        _release_llm_instance_locked()
+            elif _model_load_failed and (time.time() - _model_load_failed_at) < SETTINGS.model_retry_seconds:
                 return None
 
     with _llm_lock:
-        if not force_reload and _local_llm_instance is not None:
+        if not force_reload and _local_llm_instance is not None and _local_llm_instance.is_alive():
             return _local_llm_instance
+
+        if force_reload and _local_llm_instance is not None:
+            with _CONFIG_LOCK:
+                with _inference_lock:
+                    _release_llm_instance_locked()
 
         try:
             model_file = get_model_path()
@@ -848,48 +1104,39 @@ def init_local_llm(force_reload: bool = False):
                 _model_load_error = f"Model file not found: {model_file}"
                 return None
 
-            from llama_cpp import Llama
-
             config = dict(_get_llm_config())
-            kwargs = {
+            models = _discover_models()
+            active_spec = models.get(_active_model_key) or next(iter(models.values()))
+            server_kwargs = {
                 "model_path": model_file,
                 "n_ctx": config["n_ctx"],
                 "n_gpu_layers": config["n_gpu_layers"],
-                "main_gpu": 0,
                 "n_threads": config["n_threads"],
                 "n_threads_batch": config["n_threads_batch"],
                 "n_batch": config["n_batch"],
                 "n_ubatch": config["n_ubatch"],
                 "flash_attn": config["flash_attn"],
                 "use_mmap": config["use_mmap"],
-                "logits_all": False,
-                "embedding": False,
-                "offload_kqv": config["offload_kqv"],
-                "type_k": config.get("type_k", 8 if config["offload_kqv"] else 0),
-                "type_v": config.get("type_v", 8 if config["offload_kqv"] else 0),
-                "numa": False,
-                "verbose": False,
+                "type_k": config.get("type_k", 2 if config["offload_kqv"] else 0),
+                "mmproj_path": getattr(active_spec, "mmproj_path", ""),
             }
-            models = _discover_models()
-            active_spec = models.get(_active_model_key) or next(iter(models.values()))
             try:
-                instance = Llama(**kwargs)
-                device_label = "GPU offload" if kwargs["n_gpu_layers"] != 0 else "CPU"
+                instance = _PrismLlamaServerClient(**server_kwargs)
+                device_label = "GPU offload" if server_kwargs["n_gpu_layers"] != 0 else "CPU"
                 logger.info(
-                    "[Local AI Engine] Initialized %s (%s, n_gpu_layers=%s, n_ctx=%s)",
+                    "[Local AI Engine] Initialized llama-server %s (%s, n_gpu_layers=%s, n_ctx=%s, port=%s)",
                     active_spec.name,
                     device_label,
-                    kwargs["n_gpu_layers"],
-                    kwargs["n_ctx"],
+                    server_kwargs["n_gpu_layers"],
+                    server_kwargs["n_ctx"],
+                    instance.port,
                 )
             except Exception as gpu_err:
                 logger.warning("[Local AI Engine] GPU load failed (%s), falling back to CPU", gpu_err)
-                kwargs["n_gpu_layers"] = 0
-                kwargs["offload_kqv"] = False
-                kwargs["flash_attn"] = False
-                kwargs["type_k"] = 0
-                kwargs["type_v"] = 0
-                instance = Llama(**kwargs)
+                server_kwargs["n_gpu_layers"] = 0
+                server_kwargs["flash_attn"] = False
+                server_kwargs["type_k"] = 0
+                instance = _PrismLlamaServerClient(**server_kwargs)
 
             _applied_thinking_state = None
             _setup_chat_formatter(instance)
@@ -932,15 +1179,17 @@ def warmup_router_prefix() -> float:
 
 def get_available_models() -> dict[str, dict[str, Any]]:
     models = _discover_models()
-    snapshot: dict[str, dict[str, Any]] = {}
-    for k, spec in models.items():
-        snapshot[k] = {
+    snapshot: dict[str, dict[str, Any]] = {
+        k: {
             **spec.model_dump(),
             "targets": list(spec.targets),
             "downloaded": _is_valid_model_file(spec.path),
         }
-    AVAILABLE_MODELS.clear()
-    AVAILABLE_MODELS.update(snapshot)
+        for k, spec in models.items()
+    }
+    with _models_cache_lock:
+        AVAILABLE_MODELS.clear()
+        AVAILABLE_MODELS.update(snapshot)
     return snapshot
 
 
@@ -979,13 +1228,8 @@ def set_active_model(model_key: str | None = None) -> bool:
 def get_active_model_info() -> dict[str, Any]:
     models = _discover_models()
     spec = models.get(_active_model_key) or next(iter(models.values()))
-    has_gpu = False
-    try:
-        import llama_cpp
-
-        has_gpu = bool(llama_cpp.llama_supports_gpu_offload())
-    except Exception as exc:
-        logger.debug("[Model Info] Failed to check GPU offload: %s", exc)
+    backend = _detect_gpu_backend()
+    has_gpu = backend != "CPU"
     return {
         "key": spec.key,
         "name": spec.name,
@@ -994,7 +1238,7 @@ def get_active_model_info() -> dict[str, Any]:
         "downloaded": _is_valid_model_file(spec.path),
         "size_gb": spec.size_gb,
         "vision_ready": is_vision_ready(),
-        "accelerator": "NVIDIA(CUDA)" if has_gpu else "CPU",
+        "accelerator": backend,
         "gpu_offload": has_gpu,
         "flash_attn": has_gpu,
     }
@@ -1046,16 +1290,16 @@ def sanitize_for_tts(text: str) -> str:
 def _prepare_chat_messages(
     system_prompt: str,
     prompt: str | list[dict],
-) -> list["ChatCompletionRequestMessage"]:
+) -> list[dict[str, Any]]:
     if isinstance(prompt, list):
         if prompt and prompt[0].get("role") == "system":
-            return cast(list["ChatCompletionRequestMessage"], prompt)
+            return cast(list[dict[str, Any]], prompt)
         messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + prompt
-        return cast(list["ChatCompletionRequestMessage"], messages)
+        return cast(list[dict[str, Any]], messages)
     return [{"role": "system", "content": system_prompt}, {"role": "user", "content": str(prompt)}]
 
 
-def _shrink_messages_for_context(messages: list[dict], max_chars: int = 12000) -> list[dict]:
+def _shrink_messages_for_context(messages: list[dict[str, Any]], max_chars: int = 12000) -> list[dict[str, Any]]:
     """Progressively trim older turns first, then preserve head+tail of the latest turn on context overflow."""
     if not messages:
         return messages
@@ -1074,6 +1318,10 @@ def _shrink_messages_for_context(messages: list[dict], max_chars: int = 12000) -
             other_msgs[0]["content"] = f"{content[:half]}\n...[truncated]...\n{content[-half:]}"
 
     return system_msgs + other_msgs
+
+
+def _is_context_overflow_error(exc: Exception) -> bool:
+    return bool(_RE_CTX_OVERFLOW.search(str(exc)))
 
 
 def _safe_reset_llm(llm) -> None:
@@ -1136,17 +1384,21 @@ def query_local_llm(
 
         try:
             active_llm = _local_llm_instance
-            if active_llm is None:
-                if raise_on_error:
-                    raise RuntimeError("language model unloaded during query")
-                return "I'm having trouble initializing the AI engine."
+            if active_llm is None or not active_llm.is_alive():
+                _inference_lock.release()
+                active_llm = init_local_llm(force_reload=True)
+                _inference_lock.acquire()
+                if active_llm is None:
+                    if raise_on_error:
+                        raise RuntimeError("language model unavailable after restart")
+                    return "I'm having trouble initializing the AI engine."
 
             _setup_chat_formatter(active_llm, thinking_override=thinking)
             try:
                 res = active_llm.create_chat_completion(**kwargs, stream=False)
             except Exception as e:
                 _safe_reset_llm(active_llm)
-                if "exceed context window" in str(e).lower():
+                if _is_context_overflow_error(e):
                     kwargs["messages"] = _shrink_messages_for_context(kwargs["messages"])
                     if kwargs.get("max_tokens", 0) > 128:
                         kwargs["max_tokens"] = 128
@@ -1154,7 +1406,8 @@ def query_local_llm(
                 else:
                     raise
         finally:
-            _inference_lock.release()
+            if _inference_lock.locked():
+                _inference_lock.release()
 
         if not isinstance(res, dict):
             raise TypeError("LLM returned stream for non-streaming query")
@@ -1185,7 +1438,7 @@ def query_local_llm(
 
 def _iter_stream_chunks(
     active_llm,
-    messages: list[dict],
+    messages: list[dict[str, Any]],
     max_tokens: int,
     temperature: float,
     top_p: float,
@@ -1247,7 +1500,7 @@ def query_local_llm_stream(
 
         with _inference_lock:
             active_llm = _local_llm_instance
-            if active_llm is None:
+            if active_llm is None or not active_llm.is_alive():
                 yield "I'm having trouble initializing the AI engine."
                 return
 
@@ -1265,7 +1518,7 @@ def query_local_llm_stream(
                 )
             except Exception as e:
                 _safe_reset_llm(active_llm)
-                if "exceed context window" in str(e).lower():
+                if _is_context_overflow_error(e):
                     shrunk_messages = _shrink_messages_for_context(prepared_messages)
                     yield from _iter_stream_chunks(
                         active_llm,
@@ -1357,6 +1610,7 @@ def get_ai_response(
     is_voice: bool = True,
     conversation_history: list | None = None,
     max_tokens: int | None = None,
+    is_attached_doc: bool = False,
 ) -> str:
     """Query the local model with multi-turn memory, web, or document context."""
     _thread_local.last_thought = ""
@@ -1370,6 +1624,7 @@ def get_ai_response(
         doc_context=doc_context,
         conversation_history=conversation_history,
         is_voice=is_voice,
+        is_attached_doc=is_attached_doc,
     )
     thinking_active = is_thinking_enabled()
     limit = max_tokens or (
@@ -1400,6 +1655,7 @@ def get_ai_response_stream(
     interruption_event: threading.Event | None = None,
     is_voice: bool = True,
     conversation_history: list | None = None,
+    is_attached_doc: bool = False,
 ) -> Generator[str, None, None]:
     """Stream sentence chunks from the local model with full context."""
     if not query or not query.strip():
@@ -1413,6 +1669,7 @@ def get_ai_response_stream(
         doc_context=doc_context,
         conversation_history=conversation_history,
         is_voice=is_voice,
+        is_attached_doc=is_attached_doc,
     )
     thinking_active = is_thinking_enabled()
     max_tokens = SETTINGS.thinking_max_tokens if thinking_active else SETTINGS.stream_max_tokens
@@ -1511,7 +1768,7 @@ if __name__ == "__main__":
     port = _env_int("AMIGO_SERVER_PORT", 5000)
     print("==================================================")
     print("   AMIGO VOICE ASSISTANT - UI DASHBOARD SERVER   ")
-    print(f"   [ {_info['name'].upper()} | {_info.get('tts_engine', 'SUPERTONIC 3 (44.1KHZ)').upper()} | RAG + AGENTIC ]")
+    print(f"   [ {_info['name'].upper()} | {_info.get('tts_engine', 'TTS').upper()} | RAG + AGENTIC ]")
     print("==================================================")
     initialize_amigo_async()
     launch_server(port=port, open_browser=True)

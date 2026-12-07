@@ -294,9 +294,11 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
         ref={containerRef}
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
-        className={`flex flex-wrap items-center justify-center gap-x-[0.3em] gap-y-1 w-full max-w-[680px] mx-auto text-center py-1 select-text text-xl sm:text-2xl font-medium leading-relaxed tracking-tight ${
+        className={`flex flex-wrap items-center justify-center gap-x-[0.3em] gap-y-1 w-full max-w-xl mx-auto text-center py-1 select-text tracking-tight ${
+          className || "text-xl sm:text-2xl font-medium leading-relaxed"
+        } ${
           activeStyle === "calm_breathe" ? "motion-safe:animate-calm-float" : ""
-        } ${className}`}
+        }`}
       >
           {words.map((word, idx) => {
             const delay = Math.min(0.35, idx * (words.length > 18 ? 0.016 : 0.026));
@@ -355,12 +357,14 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
         initial={{ opacity: 0, y: 6, scale: 0.99 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-        className={`w-full max-w-[680px] mx-auto text-center py-1 select-text ${
+        className={`w-full max-w-xl mx-auto text-center py-1 select-text ${
           activeStyle === "calm_breathe" ? "motion-safe:animate-calm-float" : ""
-        } ${className}`}
+        }`}
       >
         <p
-          className={`text-xl sm:text-2xl font-medium leading-relaxed tracking-tight whitespace-pre-wrap break-words ${textPrimary}`}
+          className={`tracking-tight whitespace-pre-wrap break-words ${
+            className || "text-xl sm:text-2xl font-medium leading-relaxed"
+          } ${textPrimary}`}
         >
           {renderInlineFormatting(text.trim(), true, isDark)}
         </p>
@@ -375,7 +379,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
       variants={staggerContainer}
       initial="hidden"
       animate="visible"
-      className={`w-full max-w-[680px] mx-auto text-left py-1 space-y-2.5 select-text ${textPrimary} ${className}`}
+      className={`w-full max-w-xl mx-auto text-left py-1 space-y-2.5 select-text ${textPrimary} ${className}`}
     >
         {lines.map((rawLine, idx) => {
           const line = rawLine.trim();

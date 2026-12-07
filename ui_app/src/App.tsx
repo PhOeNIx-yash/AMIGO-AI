@@ -1487,7 +1487,7 @@ export default function App() {
                                   isCompact
                                     ? "h-0 opacity-0 overflow-hidden mb-0 scale-75"
                                     : hasActionCards
-                                      ? "h-[9.5rem] sm:h-[10.5rem] shrink-0 mb-2 sm:mb-3 scale-[0.78]"
+                                      ? "h-[11rem] sm:h-[11.5rem] shrink-0 mb-2 sm:mb-3 scale-[0.76]"
                                       : "h-[15rem] sm:h-[16rem] shrink-0 mb-4 sm:mb-6 scale-100"
                                 }`}
                                 title={state === "idle" ? "Click orb to cycle greeting" : undefined}
@@ -1550,23 +1550,24 @@ export default function App() {
                                     const isCompletedResponse = Boolean(displayText && !isGreeting && state === "completed");
 
                                     if (isCompletedResponse) {
+                                      const rawTrimmed = displayText.trim();
                                       const isShortDirect = (() => {
-                                        if (!displayText) return true;
-                                        const raw = displayText.trim();
-                                        if (raw.length > 240) return false;
-                                        const hasTable = /(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)/.test(raw);
+                                        if (!rawTrimmed) return true;
+                                        if (rawTrimmed.length > 420) return false;
+                                        const hasTable = /(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)/.test(rawTrimmed);
                                         if (hasTable) return false;
-                                        if (/^[•\-*]\s+|\b^\d+\.\s+/m.test(raw)) return false;
+                                        if (/^#{1,6}\s+|^[•\-*]\s+|\b^\d+\.\s+|```/m.test(rawTrimmed)) return false;
                                         return true;
                                       })();
+                                      const isCompactHeroText = rawTrimmed.length <= 140;
 
                                       return (
                                         <div
-                                          className={`w-full ${isShortDirect ? "max-w-[700px] text-center" : "max-w-[680px] text-left"} mx-auto`}
+                                          className={`w-full ${isShortDirect ? "max-w-xl text-center" : "max-w-xl text-left"} mx-auto`}
                                         >
                                           <div
                                             ref={responseContainerRef}
-                                            className={`relative flex flex-col ${isShortDirect ? "items-center justify-start text-center" : "items-start justify-start text-left"} w-full select-text max-h-[46vh] overflow-y-auto no-scrollbar`}
+                                            className={`relative flex flex-col ${isShortDirect ? "items-center justify-start text-center" : "items-start justify-start text-left"} w-full select-text max-h-[44vh] overflow-y-auto no-scrollbar`}
                                             style={
                                               !isShortDirect && hasResponseOverflow
                                                 ? {
@@ -1586,11 +1587,16 @@ export default function App() {
                                               colorTheme={colorTheme}
                                               animationStyle={textAnimationStyle}
                                               isHero={isShortDirect}
+                                              className={
+                                                isShortDirect && !isCompactHeroText
+                                                  ? "text-base sm:text-lg font-normal leading-relaxed"
+                                                  : undefined
+                                              }
                                             />
                                           </div>
 
-                                          {/* Clean Frosted Action Dock: Copy, Listen, Good/Wrong reinforcement, Dismiss */}
-                                          <div className={`flex flex-col ${isShortDirect ? "items-center" : "items-start"} mt-4 select-none`}>
+                                          {/* Clean Frosted Action Dock: always centered along stage axis */}
+                                          <div className="flex flex-col items-center mt-4 select-none">
                                             <div
                                               className={`inline-flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-md transition-all duration-200 ${
                                                 isDark

@@ -129,7 +129,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   return (
     <header
       id="windows-11-titlebar"
-      className={`relative z-50 flex items-center justify-between px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-300 border-b select-none ${
+      className={`relative z-50 w-full shrink-0 min-w-0 flex items-center justify-between gap-2 px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-300 border-b select-none ${
         viewMode === "chat"
           ? isDark
             ? "bg-[#050507]/90 border-white/[0.08] text-slate-100 backdrop-blur-md"
@@ -140,7 +140,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       }`}
     >
       {/* Left: Brand Identity & Subsystem Live Radar */}
-      <div className="flex items-center space-x-3">
+      <div className="flex items-center space-x-3 min-w-0">
         {/* App Brand Identity & Backend Connection Status */}
         <div className="flex items-center space-x-2">
           <div
@@ -231,7 +231,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </div>
 
       {/* Right Controls: Chat Mode Switcher & Settings Button */}
-      <div className="flex items-center space-x-2">
+      <div className="flex items-center space-x-2 shrink-0">
         {/* Chat Mode / Assistant Mode Toggle Button with sliding pill */}
         <div
           className={`relative flex items-center p-0.5 rounded-lg border text-xs ${
