@@ -32,7 +32,7 @@ import {
   clearAssistantHistory,
   stripReasoningTags,
 } from "./services/assistantApi";
-import { Sparkles, ChevronUp, Shuffle, Copy, Check, Volume2, X, ThumbsUp, ThumbsDown, CloudSun, TrendingUp, Timer, Music, Bell } from "lucide-react";
+import { Sparkles, ChevronUp, Shuffle, Copy, Check, Volume2, X, ThumbsUp, ThumbsDown } from "lucide-react";
 import { ErrorState } from "@/components/ui/error-state";
 
 // Lazy load heavy panels and modals for optimal bundle splitting
@@ -1785,54 +1785,6 @@ export default function App() {
                                   )}
 
 
-
-                                  {/* 0. Interactive Idle Quick-Action Pills */}
-                                  {state === "idle" && !errorState && (
-                                    <motion.div
-                                      key="idle-quick-chips"
-                                      initial={{ opacity: 0, y: 8 }}
-                                      animate={{ opacity: 1, y: 0 }}
-                                      exit={{ opacity: 0, y: -6 }}
-                                      transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-                                      className="mt-5 flex flex-wrap items-center justify-center gap-2 max-w-xl mx-auto pointer-events-auto"
-                                    >
-                                      {[
-                                        { label: "Weather", prompt: "What's the weather right now?", Icon: CloudSun },
-                                        { label: "Apple Stock", prompt: "What's the stock price of AAPL?", Icon: TrendingUp },
-                                        { label: "5m Timer", prompt: "Set a 5 minute timer", Icon: Timer },
-                                        { label: "Now Playing", prompt: "What's currently playing?", Icon: Music },
-                                        { label: "Reminders", prompt: "Show my reminders", Icon: Bell },
-                                      ].map((chip, idx) => {
-                                        const ChipIcon = chip.Icon;
-                                        return (
-                                          <motion.button
-                                            key={chip.label}
-                                            type="button"
-                                            initial={{ opacity: 0, y: 6 }}
-                                            animate={{ opacity: 1, y: 0 }}
-                                            transition={{ duration: 0.18, delay: 0.03 + idx * 0.035 }}
-                                            whileHover={{ y: -2, scale: 1.03 }}
-                                            whileTap={{ scale: 0.96 }}
-                                            onClick={() => {
-                                              sfx.playClick?.();
-                                              handleProcessCommand(chip.prompt);
-                                            }}
-                                            className={`group/chip inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border backdrop-blur-md transition-colors cursor-pointer ${
-                                              isDark
-                                                ? "bg-white/[0.04] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.09] hover:border-white/[0.22]"
-                                                : "bg-white/85 border-slate-200/85 text-slate-600 hover:text-slate-900 hover:bg-white hover:border-slate-300 shadow-xs"
-                                            }`}
-                                          >
-                                            <ChipIcon
-                                              className="w-3.5 h-3.5 opacity-75 group-hover/chip:opacity-100 transition-opacity"
-                                              style={{ color: activeThemeObj.accent || activeThemeObj.primary }}
-                                            />
-                                            <span>{chip.label}</span>
-                                          </motion.button>
-                                        );
-                                      })}
-                                    </motion.div>
-                                  )}
 
                                   {/* 1. Rich Action / Visual Cards Deck */}
                                   {(state === "completed" || state === "action_card") &&

@@ -446,7 +446,6 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
   const stageRef = useRef<HTMLDivElement>(null);
   const coreRef = useRef<HTMLDivElement>(null);
   const glowRef = useRef<HTMLDivElement>(null);
-  const ringRef = useRef<HTMLDivElement>(null);
   const audioTargetRef = useRef(0);
   const audioSmoothRef = useRef(0);
   const tiltTargetRef = useRef({ x: 0, y: 0 });
@@ -538,10 +537,6 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
       if (glowRef.current) {
         glowRef.current.style.transform = `translate3d(${(tx * 1.4).toFixed(2)}px, ${(ty * 1.4).toFixed(2)}px, 0) scale(${glowScale.toFixed(3)})`;
       }
-      if (ringRef.current) {
-        const ringScale = 1.0 + audioSmoothRef.current * 0.18 + Math.sin(now / 1600) * 0.02;
-        ringRef.current.style.transform = `scale(${ringScale.toFixed(3)}) translateZ(0)`;
-      }
       raf = requestAnimationFrame(updateVisuals);
     };
     raf = requestAnimationFrame(updateVisuals);
@@ -567,25 +562,15 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
         compact ? "compact opacity-0 scale-75 pointer-events-none" : "opacity-100 scale-100"
       } ${isInteractive ? "cursor-pointer pointer-events-auto" : "pointer-events-none"}`}
     >
-      {/* Pure GPU-composited Soft Multi-Stop Radial Aura (no expensive CSS blur() filter) */}
+      {/* Pure GPU-composited Volumetric Radial Aura (tight luminous core + soft outer bloom) */}
       <div
         ref={glowRef}
-        className="absolute w-[22rem] h-[22rem] sm:w-[26rem] sm:h-[26rem] rounded-full pointer-events-none transition-opacity duration-500 overflow-visible will-change-transform"
+        className="absolute w-[22rem] h-[22rem] sm:w-[25rem] sm:h-[25rem] rounded-full pointer-events-none transition-opacity duration-500 overflow-visible will-change-transform"
         style={{
           background: isDark
-            ? `radial-gradient(circle, ${orbColor}42 0%, ${orbColor}22 28%, ${orbColor}0c 52%, transparent 72%)`
-            : `radial-gradient(circle, ${orbColor}30 0%, ${orbColor}16 28%, ${orbColor}06 52%, transparent 72%)`,
-          opacity: state === "listening" ? 1.0 : state === "processing" || state === "working" ? 0.92 : 0.8,
-        }}
-      />
-
-      {/* Subtle Orbital Energy Halo Ring */}
-      <div
-        ref={ringRef}
-        className="absolute w-[14.5rem] h-[14.5rem] sm:w-[16rem] sm:h-[16rem] rounded-full pointer-events-none transition-colors duration-500 will-change-transform"
-        style={{
-          border: `1px solid ${orbColor}${state === "listening" ? "55" : state === "processing" || state === "working" ? "38" : "1c"}`,
-          boxShadow: `inset 0 0 28px ${orbColor}${state === "listening" ? "26" : "0f"}`,
+            ? `radial-gradient(circle, ${orbColor}4d 0%, ${orbColor}26 24%, ${orbColor}0d 48%, transparent 70%)`
+            : `radial-gradient(circle, ${orbColor}36 0%, ${orbColor}18 26%, ${orbColor}06 50%, transparent 70%)`,
+          opacity: state === "listening" ? 1.0 : state === "processing" || state === "working" ? 0.92 : 0.85,
         }}
       />
 
@@ -594,10 +579,10 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
         <span
           key={id}
           aria-hidden="true"
-          className="orb-ripple-ring absolute w-[14rem] h-[14rem] rounded-full pointer-events-none"
+          className="orb-ripple-ring absolute w-[12.5rem] h-[12.5rem] rounded-full pointer-events-none"
           style={{
-            border: `1.5px solid ${orbColor}80`,
-            boxShadow: `0 0 20px ${orbColor}40`,
+            border: `1.5px solid ${orbColor}75`,
+            boxShadow: `0 0 18px ${orbColor}40`,
           }}
         />
       ))}
@@ -615,8 +600,8 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
           render={orbConfig.render}
           tilt={orbConfig.tilt}
           size={compact ? 120 : 210}
-          density={compact ? 0.58 : 0.52}
-          dotSize={1.26}
+          density={compact ? 0.75 : 0.85}
+          dotSize={0.86}
           speed={orbConfig.speed}
           paused={Boolean(isPaused)}
           label={ariaLabel}
