@@ -1000,7 +1000,14 @@ _last_spoken_time = 0.0
 _speech_dedup_lock = threading.Lock()
 
 
-def speak(text: str, block: bool = False, request_id: str | None = None, broadcast_chat: bool = False, voice: str | None = None) -> None:
+def speak(
+    text: str,
+    block: bool = False,
+    request_id: str | None = None,
+    broadcast_chat: bool = False,
+    voice: str | None = None,
+    interrupt: bool = True,
+) -> None:
     if not text or not isinstance(text, str):
         return
     global _last_spoken_text, _last_spoken_time
@@ -1013,6 +1020,9 @@ def speak(text: str, block: bool = False, request_id: str | None = None, broadca
             return
         _last_spoken_text = clean
         _last_spoken_time = now
+
+    if interrupt:
+        stop_speaking(update_idle=False)
 
     with _speech_generation_lock:
         generation = _speech_generation
@@ -1028,7 +1038,7 @@ def speak(text: str, block: bool = False, request_id: str | None = None, broadca
         _speech_queue.put(item)
 
 
-def stop_speaking() -> None:
+def stop_speaking(update_idle: bool = True) -> None:
     global _speech_generation, _pending_playback_chunks
     with _speech_generation_lock:
         for evt in _generation_stop_events.values():
@@ -1057,7 +1067,8 @@ def stop_speaking() -> None:
         with _state_lock:
             _pending_playback_chunks = max(0, _pending_playback_chunks - drained_playback)
 
-    _update_state("idle")
+    if update_idle:
+        _update_state("idle")
 
 
 # ────────────────────────────────────────────────────────────────

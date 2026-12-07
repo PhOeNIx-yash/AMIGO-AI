@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import unittest
 
 from amigo.core import llm_agent
@@ -22,6 +24,21 @@ class TestLlmAgentModelConfig(unittest.TestCase):
         self.assertNotIn("lfm-3-omni", llm_agent.AVAILABLE_MODELS)
         self.assertNotIn("nemotron-3.5-bolt", llm_agent.AVAILABLE_MODELS)
         self.assertNotIn("nemotron-dory-1.0", llm_agent.AVAILABLE_MODELS)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object test")
+    def test_kill_on_close_job_terminates_child(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            job = llm_agent._attach_kill_on_close_job(proc)
+            self.assertIsNotNone(job)
+            self.assertIsNone(proc.poll())
+            llm_agent._close_win32_handle(job)
+            proc.wait(timeout=3.0)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
 
 
 if __name__ == "__main__":

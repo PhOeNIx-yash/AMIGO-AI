@@ -47,6 +47,106 @@ const staggerItem: Variants = {
   },
 };
 
+const LATEX_SYMBOLS: Record<string, string> = {
+  "\\times": "×",
+  "\\div": "÷",
+  "\\pm": "±",
+  "\\mp": "∓",
+  "\\cdot": "·",
+  "\\approx": "≈",
+  "\\neq": "≠",
+  "\\ne": "≠",
+  "\\leq": "≤",
+  "\\le": "≤",
+  "\\geq": "≥",
+  "\\ge": "≥",
+  "\\infty": "∞",
+  "\\rightarrow": "→",
+  "\\to": "→",
+  "\\leftarrow": "←",
+  "\\Rightarrow": "⇒",
+  "\\alpha": "α",
+  "\\beta": "β",
+  "\\gamma": "γ",
+  "\\delta": "δ",
+  "\\theta": "θ",
+  "\\lambda": "λ",
+  "\\mu": "μ",
+  "\\pi": "π",
+  "\\sigma": "σ",
+  "\\phi": "φ",
+  "\\omega": "ω",
+  "\\Delta": "Δ",
+  "\\Sigma": "Σ",
+  "\\Omega": "Ω",
+  "\\%": "%",
+  "\\$": "$",
+};
+
+const SUPERSCRIPTS: Record<string, string> = {
+  "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+  "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+  "+": "⁺", "-": "⁻", "n": "ⁿ", "i": "ⁱ",
+};
+
+const SUBSCRIPTS: Record<string, string> = {
+  "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+  "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+  "+": "₊", "-": "₋",
+};
+
+function _toScript(s: string, map: Record<string, string>, fallbackPrefix: string): string {
+  const chars = [...s];
+  return chars.every((c) => c in map) ? chars.map((c) => map[c]).join("") : `${fallbackPrefix}${s}`;
+}
+
+function _unwrapCommand(expr: string, cmd: string): string {
+  const re = new RegExp(`\\\\${cmd}\\s*\\{([^{}]*)\\}`, "g");
+  let prev = "";
+  let out = expr;
+  while (out !== prev) {
+    prev = out;
+    out = out.replace(re, "$1");
+  }
+  return out;
+}
+
+export function formatLatexMath(raw: string): string {
+  let s = raw.trim();
+  s = s.replace(/\\left\b|\\right\b/g, "");
+  for (const cmd of ["text", "mathrm", "mathbf", "mathit", "textbf", "operatorname"]) {
+    s = _unwrapCommand(s, cmd);
+  }
+  // Convert \frac{a}{b} iteratively for nested expressions
+  let prev = "";
+  while (s !== prev) {
+    prev = s;
+    s = s.replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, "($1) / ($2)");
+    s = s.replace(/\\sqrt\s*\{([^{}]+)\}/g, "√($1)");
+  }
+  for (const [cmd, sym] of Object.entries(LATEX_SYMBOLS)) {
+    s = s.split(cmd).join(sym);
+  }
+  s = s.replace(/\^\{([^{}]+)\}/g, (_, g) => _toScript(g.trim(), SUPERSCRIPTS, "^"));
+  s = s.replace(/\^([0-9+\-ni])/g, (_, g) => _toScript(g, SUPERSCRIPTS, "^"));
+  s = s.replace(/_\{([^{}]+)\}/g, (_, g) => _toScript(g.trim(), SUBSCRIPTS, "_"));
+  s = s.replace(/_([0-9+\-])/g, (_, g) => _toScript(g, SUBSCRIPTS, "_"));
+  s = s.replace(/[{}]/g, "");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+export function splitMarkdownLines(text: string): string[] {
+  if (!text) return [];
+  // Collapse multi-line $$ ... $$ or \[ ... \] math blocks onto single lines before splitting
+  const normalized = text
+    .replace(/\$\$([\s\S]*?)\$\$/g, (_, body) => `\n$$ ${body.replace(/\s*\n\s*/g, " ").trim()} $$\n`)
+    .replace(/\\\[([\s\S]*?)\\\]/g, (_, body) => `\n$$ ${body.replace(/\s*\n\s*/g, " ").trim()} $$\n`);
+  return normalized
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0);
+}
+
 export function renderInlineFormatting(
   text: string,
   _heroMode = false,
@@ -55,11 +155,48 @@ export function renderInlineFormatting(
   if (!text) return null;
 
   const tokens = text.split(
-    /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^\)]+\)|https?:\/\/[^\s\)]+)/g
+    /(\$\$[^$]+\$\$|\\\[[^\]]+\\\]|\\\([^\)]+\\\)|(?<!\$)\$(?!\s|\d+(?:[.,]\d+)?(?:\s|$))[^\n$]+?\$(?!\$)|`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^\)]+\)|https?:\/\/[^\s\)]+)/g
   );
 
   return tokens.map((part, index) => {
     if (!part) return null;
+
+    if (
+      (part.startsWith("$$") && part.endsWith("$$") && part.length > 4) ||
+      (part.startsWith("\\[") && part.endsWith("\\]") && part.length > 4)
+    ) {
+      const inner = formatLatexMath(part.slice(2, -2));
+      return (
+        <span
+          key={index}
+          className={`inline-block px-2.5 py-1 my-0.5 rounded-lg font-mono text-[0.92em] font-medium border ${
+            isDark
+              ? "bg-white/[0.06] text-slate-100 border-white/[0.12]"
+              : "bg-slate-100 text-slate-900 border-slate-200"
+          }`}
+        >
+          {inner}
+        </span>
+      );
+    }
+
+    if (
+      (part.startsWith("\\(") && part.endsWith("\\)") && part.length > 4) ||
+      (part.startsWith("$") && part.endsWith("$") && part.length > 2)
+    ) {
+      const sliceLen = part.startsWith("\\(") ? 2 : 1;
+      const inner = formatLatexMath(part.slice(sliceLen, -sliceLen));
+      return (
+        <span
+          key={index}
+          className={`inline-block px-1.5 py-0.2 rounded font-mono text-[0.9em] ${
+            isDark ? "text-indigo-200 bg-white/[0.05]" : "text-indigo-700 bg-indigo-50"
+          }`}
+        >
+          {inner}
+        </span>
+      );
+    }
 
     if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
       return (
@@ -189,16 +326,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
   }, [text, turnId]);
 
   const tableData = useMemo(() => (text ? parseMarkdownTable(text) : null), [text]);
-  const lines = useMemo(
-    () =>
-      text
-        ? text
-            .split(/\r?\n/)
-            .map((l) => l.trimEnd())
-            .filter((l) => l.trim().length > 0)
-        : [],
-    [text]
-  );
+  const lines = useMemo(() => splitMarkdownLines(text), [text]);
 
   const isShortHero =
     isHero !== undefined
@@ -206,7 +334,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
       : Boolean(text && text.trim().length <= 220 && !tableData && lines.length <= 1);
 
   const hasInlineMarkdown = Boolean(
-    text && /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^\)]+\)|https?:\/\/)/.test(text)
+    text && /(`[^`]+`|\*\*[^*]+\*\*|\$\$|\\\[|\\\(|(?<!\$)\$(?!\s|\d)|\ [^\]]+\]\([^\)]+\)|https?:\/\/)/.test(text)
   );
 
   const words = useMemo(
@@ -383,6 +511,24 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
     >
         {lines.map((rawLine, idx) => {
           const line = rawLine.trim();
+          const blockMathMatch = line.match(/^(?:\$\$(.+)\$\$|\\\[(.+)\\\])$/);
+          if (blockMathMatch) {
+            const mathText = formatLatexMath(blockMathMatch[1] || blockMathMatch[2] || "");
+            return (
+              <motion.div
+                key={idx}
+                variants={staggerItem}
+                className={`w-full px-3.5 py-2 rounded-xl border font-mono text-[15px] text-center overflow-x-auto ${
+                  isDark
+                    ? "bg-white/[0.05] border-white/[0.1] text-slate-100"
+                    : "bg-slate-100/90 border-slate-200 text-slate-900"
+                }`}
+              >
+                {mathText}
+              </motion.div>
+            );
+          }
+
           const headingMatch = line.match(/^#{1,6}\s+(.+)$/);
           if (headingMatch) {
             return (

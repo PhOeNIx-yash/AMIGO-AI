@@ -678,7 +678,7 @@ export default function App() {
     if (centralArea) {
       centralArea.scrollTop = 0;
     }
-  }, [displayText, turnId]);
+  }, [displayText, turnId, state]);
 
   // Real-time bidirectional SSE sync with Amigo Python voice loop & server events
   useEffect(() => {
@@ -1498,7 +1498,7 @@ export default function App() {
                                   colorTheme={colorTheme}
                                   isDark={isDark}
                                   compact={isCompact}
-                                  isPaused={showBackendModal || showSettings || showHistory || !isMainUiFocused}
+                                  isPaused={showBackendModal || showSettings || showHistory}
                                   thinkingOrbStyle={thinkingOrbStyle}
                                   webSearchOrbStyle={webSearchOrbStyle}
                                   activeIntent={liveIntent || assistantData?.intent}

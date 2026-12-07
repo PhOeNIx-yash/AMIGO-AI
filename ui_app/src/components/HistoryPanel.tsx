@@ -33,14 +33,11 @@ import {
 import { HistoryEntry, ColorTheme } from "../types";
 import { COLOR_THEMES } from "../data/presets";
 import { sfx } from "../utils/audio";
-import { renderInlineFormatting } from "./KineticText";
+import { renderInlineFormatting, splitMarkdownLines } from "./KineticText";
 
 function renderHistoryMarkdown(content: string, isDark: boolean): React.ReactNode {
   if (!content) return "Command executed successfully.";
-  const normalized = content
-    .replace(/([^\n])\s+[-*•]\s+/g, "$1\n- ")
-    .replace(/([^\n])\s+(\d+\.)\s+/g, "$1\n$2 ");
-  const lines = normalized.split("\n");
+  const lines = splitMarkdownLines(content);
   const headingColor = isDark ? "text-white" : "text-slate-900";
   return (
     <div className="space-y-1.5 leading-relaxed text-[11px]">
@@ -465,7 +462,7 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
       else next.add(id);
       try {
         localStorage.setItem("amigo_pinned_history_ids", JSON.stringify(Array.from(next)));
-      } catch {}
+      } catch { }
       return next;
     });
   };
@@ -576,11 +573,10 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
           animate={{ x: 0 }}
           exit={{ x: "-100%" }}
           transition={{ duration: 0.2, ease: "easeOut" }}
-          className={`absolute top-0 left-0 bottom-0 z-40 w-80 sm:w-96 flex flex-col border-r shadow-2xl transition-colors duration-150 antialiased transform-gpu [contain:content] ${
-            isDark
-              ? "border-white/10 text-slate-100"
-              : "border-black/10 text-slate-900"
-          }`}
+          className={`absolute top-0 left-0 bottom-0 z-40 w-80 sm:w-96 flex flex-col border-r shadow-2xl transition-colors duration-150 antialiased transform-gpu [contain:content] ${isDark
+            ? "border-white/10 text-slate-100"
+            : "border-black/10 text-slate-900"
+            }`}
           style={{
             background: isDark
               ? `radial-gradient(ellipse 120% 70% at 0% 0%, ${theme.primary}15 0%, #0c0c18 65%)`
@@ -588,357 +584,349 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
             borderColor: isDark ? `${theme.primary}22` : `${theme.primary}15`,
           }}
         >
-        {/* Header */}
-        <div
-          className="flex items-center justify-between px-4 py-3.5 border-b"
-          style={{ borderColor: isDark ? `${theme.primary}18` : `${theme.primary}12` }}
-        >
-          <div className="flex items-center space-x-2">
-            <div
-              className="p-1.5 rounded-lg text-white"
-              style={{ background: theme.gradient }}
-            >
-              <HistoryIcon className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="text-xs font-semibold tracking-wide uppercase">
-                Activity History
-              </h2>
-              <p className="text-[10px] opacity-50">
-                {history.length} logged command{history.length === 1 ? "" : "s"}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center space-x-1.5">
-            <DeleteButton
-              size="sm"
-              onConfirm={onClearHistory}
-              disabled={history.length === 0}
-              title="Clear All History"
-            />
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-lg opacity-60 hover:opacity-100 hover:bg-white/10 transition-colors"
-              title="Close Panel"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* Search Filter Bar */}
-        {history.length > 0 && (
+          {/* Header */}
           <div
-            className="p-3 pb-1 border-b"
+            className="flex items-center justify-between px-4 py-3.5 border-b"
             style={{ borderColor: isDark ? `${theme.primary}18` : `${theme.primary}12` }}
           >
+            <div className="flex items-center space-x-2">
+              <div
+                className="p-1.5 rounded-lg text-white"
+                style={{ background: theme.gradient }}
+              >
+                <HistoryIcon className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-xs font-semibold tracking-wide uppercase">
+                  Activity History
+                </h2>
+                <p className="text-[10px] opacity-50">
+                  {history.length} logged command{history.length === 1 ? "" : "s"}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center space-x-1.5">
+              <DeleteButton
+                size="sm"
+                onConfirm={onClearHistory}
+                disabled={history.length === 0}
+                title="Clear All History"
+              />
+              <button
+                onClick={onClose}
+                className="p-1.5 rounded-lg opacity-60 hover:opacity-100 hover:bg-white/10 transition-colors"
+                title="Close Panel"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Search Filter Bar */}
+          {history.length > 0 && (
             <div
-              className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs border ${
-                isDark
+              className="p-3 pb-1 border-b"
+              style={{ borderColor: isDark ? `${theme.primary}18` : `${theme.primary}12` }}
+            >
+              <div
+                className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs border ${isDark
                   ? "bg-white/5 text-white"
                   : "bg-black/5 text-slate-900"
-              }`}
-              style={{ borderColor: isDark ? `${theme.primary}22` : `${theme.primary}18` }}
-            >
-              <Search className="w-3.5 h-3.5 opacity-40 flex-shrink-0" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search past commands..."
-                className="w-full bg-transparent focus:outline-none placeholder:opacity-40"
-              />
-              {searchQuery && (
-                <button onClick={() => setSearchQuery("")} className="opacity-40 hover:opacity-100">
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-            {/* Custom Fluent Filter Dropdown */}
-            <div className="relative mt-2" ref={dropdownRef}>
-              <button
-                type="button"
-                id="history-intent-filter-btn"
-                onClick={() => setIsDropdownOpen(!isDropdownOpen)}
-                className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium border transition-all duration-200 ${
-                  isDark
+                  }`}
+                style={{ borderColor: isDark ? `${theme.primary}22` : `${theme.primary}18` }}
+              >
+                <Search className="w-3.5 h-3.5 opacity-40 flex-shrink-0" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search past commands..."
+                  className="w-full bg-transparent focus:outline-none placeholder:opacity-40"
+                />
+                {searchQuery && (
+                  <button onClick={() => setSearchQuery("")} className="opacity-40 hover:opacity-100">
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+              {/* Custom Fluent Filter Dropdown */}
+              <div className="relative mt-2" ref={dropdownRef}>
+                <button
+                  type="button"
+                  id="history-intent-filter-btn"
+                  onClick={() => setIsDropdownOpen(!isDropdownOpen)}
+                  className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium border transition-all duration-200 ${isDark
                     ? "bg-white/[0.04] hover:bg-white/[0.08] text-slate-200"
                     : "bg-black/[0.04] hover:bg-black/[0.07] text-slate-800"
-                }`}
-                style={
-                  isDropdownOpen
-                    ? {
+                    }`}
+                  style={
+                    isDropdownOpen
+                      ? {
                         borderColor: `${theme.primary}70`,
                         boxShadow: `0 0 0 2px ${theme.primary}25`,
                         backgroundColor: isDark ? `${theme.primary}10` : `${theme.primary}08`,
                       }
-                    : { borderColor: isDark ? `${theme.primary}20` : `${theme.primary}15` }
-                }
-              >
-                <div className="flex items-center space-x-2 truncate">
-                  <span className="opacity-50 text-[11px]">Filter:</span>
-                  <span className="capitalize font-semibold text-xs">
-                    {intentFilter === "all" ? "All activity" : intentFilter.replaceAll("_", " ")}
-                  </span>
-                </div>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 opacity-60 transition-transform duration-200 flex-shrink-0 ${
-                    isDropdownOpen ? "rotate-180" : ""
-                  }`}
-                />
-              </button>
+                      : { borderColor: isDark ? `${theme.primary}20` : `${theme.primary}15` }
+                  }
+                >
+                  <div className="flex items-center space-x-2 truncate">
+                    <span className="opacity-50 text-[11px]">Filter:</span>
+                    <span className="capitalize font-semibold text-xs">
+                      {intentFilter === "all" ? "All activity" : intentFilter.replaceAll("_", " ")}
+                    </span>
+                  </div>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 opacity-60 transition-transform duration-200 flex-shrink-0 ${isDropdownOpen ? "rotate-180" : ""
+                      }`}
+                  />
+                </button>
 
-              {/* Floating Glassmorphic Dropdown Menu */}
-              <AnimatePresence>
-                {isDropdownOpen && (
-                  <motion.div
-                    initial={{ opacity: 0, y: -6, scale: 0.97 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: -6, scale: 0.97 }}
-                    transition={{ duration: 0.15, ease: "easeOut" }}
-                    className={`absolute left-0 right-0 top-full mt-1.5 z-50 rounded-xl p-1.5 shadow-2xl border backdrop-blur-lg max-h-56 overflow-y-auto ${
-                      isDark
+                {/* Floating Glassmorphic Dropdown Menu */}
+                <AnimatePresence>
+                  {isDropdownOpen && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -6, scale: 0.97 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -6, scale: 0.97 }}
+                      transition={{ duration: 0.15, ease: "easeOut" }}
+                      className={`absolute left-0 right-0 top-full mt-1.5 z-50 rounded-xl p-1.5 shadow-2xl border backdrop-blur-lg max-h-56 overflow-y-auto ${isDark
                         ? "bg-[#111022]/98 text-slate-200 shadow-black/80 ring-1 ring-white/10"
                         : "bg-white/98 text-slate-800 shadow-slate-400/40 ring-1 ring-black/5"
-                    }`}
-                    style={{ borderColor: isDark ? `${theme.primary}30` : `${theme.primary}20` }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIntentFilter("all");
-                        setIsDropdownOpen(false);
-                      }}
-                      className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs transition-colors ${
-                        intentFilter === "all"
+                        }`}
+                      style={{ borderColor: isDark ? `${theme.primary}30` : `${theme.primary}20` }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIntentFilter("all");
+                          setIsDropdownOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs transition-colors ${intentFilter === "all"
                           ? "font-semibold"
                           : isDark
-                          ? "hover:bg-white/10 text-slate-300"
-                          : "hover:bg-black/5 text-slate-700"
-                      }`}
-                      style={
-                        intentFilter === "all"
-                          ? {
+                            ? "hover:bg-white/10 text-slate-300"
+                            : "hover:bg-black/5 text-slate-700"
+                          }`}
+                        style={
+                          intentFilter === "all"
+                            ? {
                               backgroundColor: isDark ? `${theme.primary}22` : `${theme.primary}12`,
                               color: isDark ? (theme.accent || theme.primary) : theme.primary,
                             }
-                          : {}
-                      }
-                    >
-                      <span>All activity</span>
-                      {intentFilter === "all" && (
-                        <Check className="w-3.5 h-3.5 flex-shrink-0" style={{ color: theme.accent || theme.primary }} />
-                      )}
-                    </button>
+                            : {}
+                        }
+                      >
+                        <span>All activity</span>
+                        {intentFilter === "all" && (
+                          <Check className="w-3.5 h-3.5 flex-shrink-0" style={{ color: theme.accent || theme.primary }} />
+                        )}
+                      </button>
 
-                    {intentOptions.map((intent) => {
-                      const isSelected = intentFilter === intent;
-                      return (
-                        <button
-                          key={intent}
-                          type="button"
-                          onClick={() => {
-                            setIntentFilter(intent);
-                            setIsDropdownOpen(false);
-                          }}
-                          className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs capitalize transition-colors ${
-                            isSelected
+                      {intentOptions.map((intent) => {
+                        const isSelected = intentFilter === intent;
+                        return (
+                          <button
+                            key={intent}
+                            type="button"
+                            onClick={() => {
+                              setIntentFilter(intent);
+                              setIsDropdownOpen(false);
+                            }}
+                            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs capitalize transition-colors ${isSelected
                               ? "font-semibold"
                               : isDark
-                              ? "hover:bg-white/10 text-slate-300"
-                              : "hover:bg-black/5 text-slate-700"
-                          }`}
-                          style={
-                            isSelected
-                              ? {
+                                ? "hover:bg-white/10 text-slate-300"
+                                : "hover:bg-black/5 text-slate-700"
+                              }`}
+                            style={
+                              isSelected
+                                ? {
                                   backgroundColor: isDark ? `${theme.primary}22` : `${theme.primary}12`,
                                   color: isDark ? (theme.accent || theme.primary) : theme.primary,
                                 }
-                              : {}
-                          }
-                        >
-                          <span className="truncate">{intent.replaceAll("_", " ")}</span>
-                          {isSelected && (
-                            <Check className="w-3.5 h-3.5 flex-shrink-0" style={{ color: theme.accent || theme.primary }} />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-          </div>
-        )}
-
-        {/* Scrollable History List */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-2.5 no-scrollbar">
-          {filteredHistory.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3 opacity-60">
-              <div className="p-3 rounded-full bg-white/5">
-                <Clock className="w-6 h-6 opacity-80" style={{ color: theme.accent || theme.primary }} />
-              </div>
-              <div>
-                <p className="text-xs font-medium">No commands found</p>
-                <p className="text-[11px] opacity-70 mt-1 max-w-[200px]">
-                  {searchQuery
-                    ? "No past voice commands match your search query."
-                    : "Speak or enter a command using the microphone below to build your history."}
-                </p>
+                                : {}
+                            }
+                          >
+                            <span className="truncate">{intent.replaceAll("_", " ")}</span>
+                            {isSelected && (
+                              <Check className="w-3.5 h-3.5 flex-shrink-0" style={{ color: theme.accent || theme.primary }} />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
             </div>
-          ) : (
-            filteredHistory.map((item) => {
-              const isExpanded = expandedId === item.id;
-              const detailsText =
-                item.response.executionSummary?.details ||
-                item.response.executionSummary?.secondaryDetails ||
-                item.response.speechReply ||
-                "";
+          )}
 
-              return (
-                <div
-                  key={item.id}
-                  className={`group relative rounded-xl p-3 border transition-colors duration-150 cursor-pointer ${
-                    isDark
+          {/* Scrollable History List */}
+          <div className="flex-1 overflow-y-auto p-3 space-y-2.5 no-scrollbar">
+            {filteredHistory.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3 opacity-60">
+                <div className="p-3 rounded-full bg-white/5">
+                  <Clock className="w-6 h-6 opacity-80" style={{ color: theme.accent || theme.primary }} />
+                </div>
+                <div>
+                  <p className="text-xs font-medium">No commands found</p>
+                  <p className="text-[11px] opacity-70 mt-1 max-w-[200px]">
+                    {searchQuery
+                      ? "No past voice commands match your search query."
+                      : "Speak or enter a command using the microphone below to build your history."}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              filteredHistory.map((item) => {
+                const isExpanded = expandedId === item.id;
+                const detailsText =
+                  item.response.executionSummary?.details ||
+                  item.response.executionSummary?.secondaryDetails ||
+                  item.response.speechReply ||
+                  "";
+
+                return (
+                  <div
+                    key={item.id}
+                    className={`group relative rounded-xl p-3 border transition-colors duration-150 cursor-pointer ${isDark
                       ? isExpanded
                         ? "bg-white/[0.08] shadow-lg"
                         : "bg-white/[0.04] hover:bg-white/[0.07]"
                       : isExpanded
-                      ? "bg-white shadow-md"
-                      : "bg-white/80 hover:bg-white shadow-sm"
-                  }`}
-                  style={{
-                    borderColor: isExpanded
-                      ? `${theme.primary}60`
-                      : isDark
-                      ? `${theme.primary}20`
-                      : `${theme.primary}18`,
-                    boxShadow: isExpanded ? `0 4px 20px -2px ${theme.primary}20` : undefined,
-                  }}
-                  onClick={() => {
-                    toggleExpand(item.id);
-                  }}
-                >
-                  {/* Top Row: Intent, Time & Pin */}
-                  <div className="flex items-center justify-between text-[11px] mb-1.5">
-                    <div className="flex items-center space-x-1.5 min-w-0 pr-1">
-                      {getIntentIcon(item.response.intent)}
-                      <span className="capitalize opacity-75 font-mono truncate">
-                        {item.response.intent?.replace(/_/g, " ") || "Command"}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
-                      {item.response.metadata?.status && (
-                        <span className={`text-[10px] ${item.response.metadata.status === "completed" ? "text-emerald-400" : "text-rose-400"}`}>
-                          {item.response.metadata.status}
+                        ? "bg-white shadow-md"
+                        : "bg-white/80 hover:bg-white shadow-sm"
+                      }`}
+                    style={{
+                      borderColor: isExpanded
+                        ? `${theme.primary}60`
+                        : isDark
+                          ? `${theme.primary}20`
+                          : `${theme.primary}18`,
+                      boxShadow: isExpanded ? `0 4px 20px -2px ${theme.primary}20` : undefined,
+                    }}
+                    onClick={() => {
+                      toggleExpand(item.id);
+                    }}
+                  >
+                    {/* Top Row: Intent, Time & Pin */}
+                    <div className="flex items-center justify-between text-[11px] mb-1.5">
+                      <div className="flex items-center space-x-1.5 min-w-0 pr-1">
+                        {getIntentIcon(item.response.intent)}
+                        <span className="capitalize opacity-75 font-mono truncate">
+                          {item.response.intent?.replace(/_/g, " ") || "Command"}
                         </span>
-                      )}
-                      {typeof item.response.metadata?.duration_ms === "number" && (
-                        <span className="text-[10px] opacity-50">{Math.round(item.response.metadata.duration_ms)}ms</span>
-                      )}
-                      <span className="opacity-50 text-[10px]">{formatTime(item.timestamp)}</span>
-                      <button
-                        type="button"
-                        aria-label={pinnedIds.has(item.id) ? "Unpin result" : "Pin result"}
-                        onClick={(e) => togglePin(item.id, e)}
-                        className={`rounded-md p-0.5 transition-colors ${
-                          pinnedIds.has(item.id) ? "text-amber-400" : "opacity-30 hover:opacity-80"
-                        }`}
-                        title={pinnedIds.has(item.id) ? "Unpin result" : "Pin result"}
-                      >
-                        <Pin className="h-3 w-3" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Prompt Text with Line Clamp */}
-                  <p className={`text-xs font-semibold leading-snug ${isExpanded ? "" : "line-clamp-2"}`}>
-                    "{formatPromptDisplay(item.prompt)}"
-                  </p>
-
-                  {/* Brief snippet when collapsed */}
-                  {!isExpanded && detailsText && (
-                    <p className="text-[11px] opacity-60 mt-1 line-clamp-1">
-                      {detailsText}
-                    </p>
-                  )}
-
-                  {/* Expanded Full Details Accordion */}
-                  <AnimatePresence>
-                    {isExpanded && (
-                      <motion.div
-                        initial={{ opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: "auto" }}
-                        exit={{ opacity: 0, height: 0 }}
-                        transition={{ duration: 0.2 }}
-                        className="mt-2.5 pt-2.5 border-t border-white/10 text-xs space-y-2"
-                      >
-                        <div
-                          className="p-2.5 rounded-lg bg-black/20 dark:bg-white/5 border leading-relaxed text-[11px] opacity-95 max-h-96 overflow-y-auto"
-                          style={{ borderColor: isDark ? `${theme.primary}20` : `${theme.primary}15` }}
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        {item.response.metadata?.status && (
+                          <span className={`text-[10px] ${item.response.metadata.status === "completed" ? "text-emerald-400" : "text-rose-400"}`}>
+                            {item.response.metadata.status}
+                          </span>
+                        )}
+                        {typeof item.response.metadata?.duration_ms === "number" && (
+                          <span className="text-[10px] opacity-50">{Math.round(item.response.metadata.duration_ms)}ms</span>
+                        )}
+                        <span className="opacity-50 text-[10px]">{formatTime(item.timestamp)}</span>
+                        <button
+                          type="button"
+                          aria-label={pinnedIds.has(item.id) ? "Unpin result" : "Pin result"}
+                          onClick={(e) => togglePin(item.id, e)}
+                          className={`rounded-md p-0.5 transition-colors ${pinnedIds.has(item.id) ? "text-amber-400" : "opacity-30 hover:opacity-80"
+                            }`}
+                          title={pinnedIds.has(item.id) ? "Unpin result" : "Pin result"}
                         >
-                          {renderHistoryMarkdown(detailsText, isDark)}
-                        </div>
-
-                        <div className="flex items-center justify-between pt-1">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              sfx.playClick();
-                              onSelectHistoryEntry(item);
-                            }}
-                            className="flex items-center space-x-1 px-2 py-1 rounded-md text-white transition-all text-[10px] font-medium shadow-sm active:scale-95"
-                            style={{ background: theme.gradient }}
-                          >
-                            <Sparkles className="w-2.5 h-2.5" />
-                            <span>Open on stage</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              sfx.playClick();
-                              onReRunCommand(item.prompt);
-                            }}
-                            className="flex items-center space-x-1 px-2.5 py-1 rounded-md text-white transition-all text-[10px] font-medium shadow-sm active:scale-95"
-                            style={{ background: theme.gradient }}
-                            title="Re-execute this command"
-                          >
-                            <Play className="w-2.5 h-2.5 fill-current" />
-                            <span>Re-run</span>
-                          </button>
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-
-                  {/* Toggle Indicator */}
-                  {!isExpanded && (
-                    <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-white/5">
-                      <span className="text-[10px] opacity-50 flex items-center space-x-1">
-                        <span>Tap to view details</span>
-                      </span>
-                      <ChevronRight className="w-3 h-3 opacity-40 group-hover:opacity-80 transition-opacity" />
+                          <Pin className="h-3 w-3" />
+                        </button>
+                      </div>
                     </div>
-                  )}
-                </div>
-              );
-            })
-          )}
-        </div>
 
-        {/* Footer info */}
-        <div
-          className="p-3 border-t text-center text-[10px] opacity-40"
-          style={{ borderColor: isDark ? `${theme.primary}18` : `${theme.primary}12` }}
-        >
-          History auto-syncs with Amigo Memory
-        </div>
-      </motion.aside>
+                    {/* Prompt Text with Line Clamp */}
+                    <p className={`text-xs font-semibold leading-snug ${isExpanded ? "" : "line-clamp-2"}`}>
+                      "{formatPromptDisplay(item.prompt)}"
+                    </p>
+
+                    {/* Brief snippet when collapsed */}
+                    {!isExpanded && detailsText && (
+                      <p className="text-[11px] opacity-60 mt-1 line-clamp-1">
+                        {detailsText}
+                      </p>
+                    )}
+
+                    {/* Expanded Full Details Accordion */}
+                    <AnimatePresence>
+                      {isExpanded && (
+                        <motion.div
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: "auto" }}
+                          exit={{ opacity: 0, height: 0 }}
+                          transition={{ duration: 0.2 }}
+                          className="mt-2.5 pt-2.5 border-t border-white/10 text-xs space-y-2"
+                        >
+                          <div
+                            className="p-2.5 rounded-lg bg-black/20 dark:bg-white/5 border leading-relaxed text-[11px] opacity-95 max-h-96 overflow-y-auto"
+                            style={{ borderColor: isDark ? `${theme.primary}20` : `${theme.primary}15` }}
+                          >
+                            {renderHistoryMarkdown(detailsText, isDark)}
+                          </div>
+
+                          <div className="flex items-center justify-between pt-1">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                sfx.playClick();
+                                onSelectHistoryEntry(item);
+                              }}
+                              className="flex items-center space-x-1 px-2 py-1 rounded-md text-white transition-all text-[10px] font-medium shadow-sm active:scale-95"
+                              style={{ background: theme.gradient }}
+                            >
+                              <Sparkles className="w-2.5 h-2.5" />
+                              <span>Open on stage</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                sfx.playClick();
+                                onReRunCommand(item.prompt);
+                              }}
+                              className="flex items-center space-x-1 px-2.5 py-1 rounded-md text-white transition-all text-[10px] font-medium shadow-sm active:scale-95"
+                              style={{ background: theme.gradient }}
+                              title="Re-execute this command"
+                            >
+                              <Play className="w-2.5 h-2.5 fill-current" />
+                              <span>Re-run</span>
+                            </button>
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+
+                    {/* Toggle Indicator */}
+                    {!isExpanded && (
+                      <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-white/5">
+                        <span className="text-[10px] opacity-50 flex items-center space-x-1">
+                          <span>Tap to view details</span>
+                        </span>
+                        <ChevronRight className="w-3 h-3 opacity-40 group-hover:opacity-80 transition-opacity" />
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Footer info */}
+          <div
+            className="p-3 border-t text-center text-[10px] opacity-40"
+            style={{ borderColor: isDark ? `${theme.primary}18` : `${theme.primary}12` }}
+          >
+            History auto-syncs with Amigo Memory
+          </div>
+        </motion.aside>
       )}
     </AnimatePresence>
   );

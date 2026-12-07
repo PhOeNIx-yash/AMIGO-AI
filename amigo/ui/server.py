@@ -412,16 +412,38 @@ def _normalize_llm_markdown(t: str) -> str:
     if not t:
         return t
     t = t.replace("\r\n", "\n")
+
+    # Protect fenced code blocks and LaTeX math ($...$, $$...$$, \[...\], \(...\))
+    # from bullet/list/table regexes so minus signs and operators are never mangled.
+    protected: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(protected)
+        protected.append(match.group(0))
+        return f"\x00PROT{idx}\x00"
+
+    t = re.sub(
+        r"```[\s\S]*?```|\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\$)\$(?!\s|\d+(?:[.,]\d+)?(?:\s|$))[^\n$]+?\$(?!\$)",
+        _stash,
+        t,
+    )
+
     has_table = bool(re.search(r"(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)", t))
     if has_table:
         t = re.sub(r"\|\s*\|+", "|\n|", t)
         t = re.sub(r"^([^|\n]+?)\s*(\|\s*[^|\n]+\|)", r"\1\n\n\2", t, flags=re.MULTILINE)
         t = re.sub(r"(\|\s*)(#{1,6}\s+)", r"\1\n\n\2", t)
         t = re.sub(r"(\|)\s*([A-Za-z*#][^|\n]*)$", r"\1\n\n\2", t, flags=re.MULTILINE)
-    t = re.sub(r"^[•*–—]\s*", "- ", t, flags=re.MULTILINE)
-    t = re.sub(r"([.!?;:\)\]])\s+[-*•–—]\s+([A-Za-z0-9*])", r"\1\n- \2", t)
-    t = re.sub(r"([0-9A-Za-z_\]\)\$])\s+[-*•–—]\s+([A-Z][a-z])", r"\1\n- \2", t)
+
+    # Only convert actual bullet markers (must be followed by whitespace, never **bold**)
+    t = re.sub(r"^[•–—]\s*", "- ", t, flags=re.MULTILINE)
+    t = re.sub(r"^\*\s+", "- ", t, flags=re.MULTILINE)
+    # Only split inline bullets after sentence-ending punctuation, never inside math/hyphens
+    t = re.sub(r"([.!?;:])\s+[-•–—]\s+([A-Za-z0-9*])", r"\1\n- \2", t)
     t = re.sub(r"([^\n])\s+(\d+\.)\s+([A-Za-z0-9*])", r"\1\n\2 \3", t)
+
+    for idx, original in enumerate(protected):
+        t = t.replace(f"\x00PROT{idx}\x00", original)
     return t
 
 
@@ -442,6 +464,7 @@ def _process_query(
     2. Injects attached file/image context into compatible tool actions without polluting router JSON.
     3. Delegates execution and chaining to `tool_registry.execute_actions`.
     """
+    stop_speaking()
     set_assistant_state("processing")
     clean_user_query = (display_prompt or query).strip()
     history = rag_engine.get_recent_conversations(6 if is_voice else 10)
@@ -1044,6 +1067,7 @@ def api_action_execute():
     tool = payload.get("tool") or data.get("type", "chat")
     if tool in UI_TOOL_HANDLERS:
         try:
+            stop_speaking()
             history = rag_engine.get_recent_conversations(6)
             query_text = data.get("title") or payload.get("query") or payload.get("path") or tool
             spoken, url, metadata = execute_tool(

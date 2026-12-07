@@ -867,6 +867,93 @@ class _SSEStreamWrapper:
             pass
 
 
+def _attach_kill_on_close_job(proc: subprocess.Popen[Any]) -> int | None:
+    """Bind a child process to a Windows Job Object so OS kill/crash of Amigo also kills llama-server."""
+    if sys.platform != "win32":
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if not proc_handle:
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wt.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wt.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wt.DWORD),
+                ("SchedulingClass", wt.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+        k32.CreateJobObjectW.restype = wt.HANDLE
+        k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD]
+        k32.SetInformationJobObject.restype = wt.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+        k32.AssignProcessToJobObject.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
+            return None
+        if not k32.AssignProcessToJobObject(job, int(proc_handle)):
+            k32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception as exc:
+        logger.debug("[Local AI Engine] Failed to attach llama-server to Windows Job Object: %s", exc)
+        return None
+
+
+def _close_win32_handle(handle: int | None) -> None:
+    if not handle or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        k32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
 class _PrismLlamaServerClient:
     """Manages a local llama-server child process with a llama-cpp-python-compatible API."""
 
@@ -926,12 +1013,14 @@ class _PrismLlamaServerClient:
             ])
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        self._job_handle: int | None = None
         self._proc = subprocess.Popen(
             cmd,
             stdout=self._log_fh,
             stderr=subprocess.STDOUT,
             creationflags=creationflags,
         )
+        self._job_handle = _attach_kill_on_close_job(self._proc)
         self._wait_until_ready()
 
     def is_alive(self) -> bool:
@@ -1027,8 +1116,11 @@ class _PrismLlamaServerClient:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=2.0)
                 except Exception:
                     pass
+        _close_win32_handle(getattr(self, "_job_handle", None))
+        self._job_handle = None
         try:
             self._session.close()
         except Exception:
