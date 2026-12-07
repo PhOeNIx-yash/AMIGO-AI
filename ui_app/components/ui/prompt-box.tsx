@@ -50,15 +50,15 @@ const LIFT = [0.32, 0.72, 0, 1] as const
 const RISE = 32
 
 const swapVariants: Variants = {
-    enter: { y: 6, opacity: 0, filter: 'blur(4px)' },
-    center: { y: 0, opacity: 1, filter: 'blur(0px)' },
-    exit: { y: -6, opacity: 0, filter: 'blur(4px)' },
+    enter: { y: 6, opacity: 0 },
+    center: { y: 0, opacity: 1 },
+    exit: { y: -6, opacity: 0 },
 }
 
 const iconVariants: Variants = {
-    enter: { scale: 0.4, opacity: 0, filter: 'blur(4px)' },
-    center: { scale: 1, opacity: 1, filter: 'blur(0px)' },
-    exit: { scale: 0.4, opacity: 0, filter: 'blur(4px)' },
+    enter: { scale: 0.6, opacity: 0 },
+    center: { scale: 1, opacity: 1 },
+    exit: { scale: 0.6, opacity: 0 },
 }
 
 const toRgb = (color: string | undefined): RGB => {
@@ -177,17 +177,27 @@ function PromptBox({
         setLevel(next)
     })
 
-    // the height stays put while words rise out, so the box doesn't shrink under them
+    const lastHeightRef = useRef(LINE)
+
+    // the height stays put while words rise out; only reflow & animate when line height actually changes
     useLayoutEffect(() => {
         const el = textareaRef.current
         const field = fieldRef.current
         if (!el || !field || ghost) {
             return
         }
-        el.style.height = '0px'
-        const next = Math.min(Math.max(el.scrollHeight, LINE), MAX_HEIGHT)
-        el.style.height = `${next}px`
-        animate(field, { height: next }, reduced ? INSTANT : GROW)
+        let next = LINE
+        if (value) {
+            el.style.height = '0px'
+            next = Math.min(Math.max(el.scrollHeight, LINE), MAX_HEIGHT)
+            el.style.height = `${next}px`
+        } else {
+            el.style.height = `${LINE}px`
+        }
+        if (next !== lastHeightRef.current) {
+            lastHeightRef.current = next
+            animate(field, { height: next }, reduced ? INSTANT : GROW)
+        }
     }, [value, ghost, fieldWidth, reduced])
 
     useEffect(() => {
@@ -239,11 +249,11 @@ function PromptBox({
             ? words.map((word, i) =>
                   animate(
                       word,
-                      { y: -RISE, opacity: 0, filter: 'blur(4px)' },
-                      { duration: 0.4, delay: i * step, ease: LIFT },
+                      { y: -RISE, opacity: 0 },
+                      { duration: 0.35, delay: i * step, ease: LIFT },
                   ),
               )
-            : [animate(layer.firstElementChild ?? layer, { y: -8, opacity: 0, filter: 'blur(4px)' }, { duration: 0.35, ease: LIFT })]
+            : [animate(layer.firstElementChild ?? layer, { y: -8, opacity: 0 }, { duration: 0.3, ease: LIFT })]
 
         Promise.all(flights).then(() => {
             if (cancelled) {

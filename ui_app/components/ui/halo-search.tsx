@@ -99,6 +99,7 @@ export interface HaloSearchInputProps
   rightSlot?: React.ReactNode
   isListening?: boolean
   listeningText?: string
+  showAvatar?: boolean
 }
 
 function XIcon({ className }: { className?: string }) {
@@ -285,13 +286,11 @@ function SearchTrailingAction({
   )
 }
 
-/** Overlay placeholder with overflow truncation protection. */
+/** Overlay placeholder with smooth GPU reveal (single element, zero per-glyph DOM churn). */
 function AnimatedPlaceholder({
   text,
   animateKey,
   reduceMotion,
-  staggerSec = PLACEHOLDER_STAGGER_SEC,
-  charDurationSec = PLACEHOLDER_CHAR_DURATION_SEC,
 }: {
   text: string
   animateKey: number
@@ -299,15 +298,6 @@ function AnimatedPlaceholder({
   staggerSec?: number
   charDurationSec?: number
 }) {
-  const chars = useMemo(() => {
-    const counts = new Map<string, number>()
-    return Array.from(text, (char) => {
-      const count = counts.get(char) ?? 0
-      counts.set(char, count + 1)
-      return { char, key: `${char}-${count}` }
-    })
-  }, [text])
-
   if (reduceMotion) {
     return (
       <span className="pointer-events-none absolute inset-y-0 left-0 pr-10 flex items-center text-muted-foreground select-none truncate overflow-hidden">
@@ -318,35 +308,13 @@ function AnimatedPlaceholder({
 
   return (
     <motion.span
-      animate="visible"
+      animate={{ opacity: 1, y: 0 }}
       className="pointer-events-none absolute inset-y-0 left-0 pr-10 flex items-center text-muted-foreground select-none truncate overflow-hidden"
-      initial="hidden"
+      initial={{ opacity: 0, y: 3 }}
       key={animateKey}
-      variants={{
-        hidden: {},
-        visible: {
-          transition: {
-            staggerChildren: staggerSec,
-          },
-        },
-      }}
+      transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
     >
-      {chars.map((glyph) => (
-        <motion.span
-          className="inline-block whitespace-pre"
-          key={glyph.key}
-          transition={{
-            duration: charDurationSec,
-            ease: "easeOut",
-          }}
-          variants={{
-            hidden: { opacity: 0 },
-            visible: { opacity: 1 },
-          }}
-        >
-          {glyph.char}
-        </motion.span>
-      ))}
+      {text}
     </motion.span>
   )
 }
@@ -372,6 +340,7 @@ export const HaloSearchInput = forwardRef<
     rightSlot,
     isListening = false,
     listeningText = "",
+    showAvatar = false,
     disabled,
     readOnly,
     id,
@@ -646,108 +615,64 @@ export const HaloSearchInput = forwardRef<
 
   return (
     <div className={cn("relative w-full max-w-2xl", className)}>
-      {/* Outer container */}
-      <div className="relative rounded-full p-px">
-        {/* Animated GPU-composited gradient glow layer */}
-        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-full">
-          <motion.div
-            animate={{
-              opacity: borderGlow.opacityIdle,
-            }}
-            className={cn(
-              "absolute inset-x-0 bottom-0",
-              isLoading ? "h-full" : "h-1/2"
-            )}
-            transition={{ duration: 0.25, ease: "easeOut" }}
-          >
-            {/* Main flowing gradient blob */}
-            <motion.div
-              animate={
-                shouldAnimateGlow
-                  ? { x: borderGlow.xPrimary }
-                  : { x: "25%" }
-              }
-              className={cn(
-                "absolute -bottom-4",
-                isLoading ? "inset-y-0 h-full w-64 blur-2xl" : "h-16 w-48 blur-xl"
-              )}
-              style={{
-                background: borderGlow.primaryBg,
-                transform: "translateZ(0)",
-                willChange: shouldAnimateGlow ? "transform" : "auto",
-              }}
-              transition={{
-                duration: borderGlow.durationMain,
-                repeat: shouldAnimateGlow ? Number.POSITIVE_INFINITY : 0,
-                ease: "easeInOut",
-              }}
-            />
-            {/* Secondary accent */}
-            <motion.div
-              animate={
-                shouldAnimateGlow
-                  ? { x: borderGlow.xSecondary }
-                  : { x: "50%" }
-              }
-              className={cn(
-                "absolute -bottom-3",
-                isLoading ? "inset-y-0 h-full w-48 blur-xl" : "h-12 w-32 blur-lg"
-              )}
-              style={{
-                background: borderGlow.secondaryBg,
-                transform: "translateZ(0)",
-                willChange: shouldAnimateGlow ? "transform" : "auto",
-              }}
-              transition={{
-                duration: borderGlow.durationSec,
-                repeat: shouldAnimateGlow ? Number.POSITIVE_INFINITY : 0,
-                ease: "easeInOut",
-              }}
-            />
-            {/* Tertiary accent */}
-            <motion.div
-              animate={
-                shouldAnimateGlow
-                  ? { x: borderGlow.xTertiary }
-                  : { x: "40%" }
-              }
-              className={cn(
-                "absolute -bottom-2",
-                isLoading ? "inset-y-0 h-full w-36 blur-xl" : "h-10 w-24 blur-lg"
-              )}
-              style={{
-                background: borderGlow.tertiaryBg,
-                transform: "translateZ(0)",
-                willChange: shouldAnimateGlow ? "transform" : "auto",
-              }}
-              transition={{
-                duration: borderGlow.durationTer,
-                repeat: shouldAnimateGlow ? Number.POSITIVE_INFINITY : 0,
-                ease: "easeInOut",
-              }}
-            />
-          </motion.div>
-        </div>
+      {/* Outer luminous rim container */}
+      <div className="group/bar relative rounded-full p-[1.5px] transition-all duration-300">
+        {/* Soft ambient under-glow (GPU-composited radial gradient without blur-xl pass) */}
+        <motion.div
+          aria-hidden="true"
+          animate={{
+            opacity: isListening ? 0.9 : isLoading ? 0.78 : isFocused ? 0.65 : 0.25,
+            scale: isFocused || isListening ? 1.015 : 1,
+          }}
+          transition={{ duration: 0.3, ease: "easeOut" }}
+          className="pointer-events-none absolute -inset-3 rounded-full will-change-transform"
+          style={{
+            background: isListening
+              ? "radial-gradient(ellipse at center, rgba(244,63,94,0.34) 0%, rgba(225,29,72,0.12) 45%, transparent 72%)"
+              : "radial-gradient(ellipse at center, rgba(56,189,248,0.24) 0%, rgba(99,102,241,0.14) 45%, transparent 72%)",
+          }}
+        />
+
+        {/* Crisp animated 1px gradient rim */}
+        <div
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute inset-0 rounded-full transition-opacity duration-300",
+            isFocused || isLoading || isListening ? "opacity-100" : "opacity-55 group-hover/bar:opacity-85"
+          )}
+          style={{
+            background: isListening
+              ? "linear-gradient(135deg, rgba(244,63,94,0.75), rgba(251,113,133,0.35), rgba(225,29,72,0.75))"
+              : isFocused || isLoading
+              ? "linear-gradient(135deg, rgba(56,189,248,0.65), rgba(129,140,248,0.45), rgba(45,212,191,0.65))"
+              : "linear-gradient(135deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06) 50%, rgba(56,189,248,0.24))",
+          }}
+        />
 
         {/* Universal glassmorphic input container */}
         <div
           className={cn(
-            "relative flex items-center gap-2 sm:gap-3 rounded-full px-3 sm:px-4 py-2 sm:py-2.5",
-            "backdrop-blur-xl backdrop-saturate-150",
-            "border border-slate-200/50 dark:border-white/15",
-            "bg-white/60 dark:bg-slate-900/60",
-            "shadow-[0_8px_32px_rgba(0,0,0,0.06),inset_0_1px_1px_rgba(255,255,255,0.7)] dark:shadow-[0_8px_32px_rgba(0,0,0,0.4),inset_0_1px_1px_rgba(255,255,255,0.12)]",
-            "transition-[background,border-color,box-shadow] duration-200",
-            isFocused && "border-slate-300 dark:border-white/25 shadow-[0_0_20px_rgba(0,212,255,0.2)]"
+            "relative flex items-center gap-2 sm:gap-2.5 rounded-full px-2.5 sm:px-3 py-2 sm:py-2.5",
+            "backdrop-blur-xl",
+            "bg-white/92 dark:bg-[#0b101b]/92",
+            "shadow-[0_12px_36px_rgba(0,0,0,0.08),inset_0_1px_0_rgba(255,255,255,0.85)] dark:shadow-[0_16px_44px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.09)]",
+            "transition-[background,box-shadow] duration-200"
           )}
         >
+          {/* Top specular hairline */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-white/30 to-transparent opacity-60"
+          />
           {leftSlot}
 
-          <AiBlobWarpAvatar
-            isLoading={isLoading}
-            isListening={isListening}
-            isTypingBurst={isTypingBurst}
-          />
+          {showAvatar && (
+            <AiBlobWarpAvatar
+              isLoading={isLoading}
+              isListening={isListening}
+              isTypingBurst={isTypingBurst}
+            />
+          )}
 
           {/* Screen reader live region */}
           <div aria-atomic="true" aria-live="polite" className="sr-only">
@@ -970,20 +895,20 @@ export function DeletedTextBlurReveal({
                 animate={
                   animatedIndexSet === null || animatedIndexSet.has(glyph.order)
                     ? {
-                        opacity: 0.04,
-                        filter: "blur(8px)",
-                        y: -1,
+                        opacity: 0,
+                        scale: 0.85,
+                        y: -3,
                       }
                     : {
                         opacity: 1,
-                        filter: "blur(0px)",
+                        scale: 1,
                         y: 0,
                       }
                 }
-                className="inline-block"
+                className="inline-block will-change-transform"
                 initial={{
                   opacity: 1,
-                  filter: "blur(0px)",
+                  scale: 1,
                   y: 0,
                 }}
                 key={glyph.key}

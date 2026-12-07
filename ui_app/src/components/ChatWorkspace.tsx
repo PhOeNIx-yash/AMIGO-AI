@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { motion } from "motion/react";
 import {
   Sparkles,
   Mic,
@@ -155,8 +156,8 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(({
   const [copiedTurn, setCopiedTurn] = useState(false);
 
   const rawReply =
-    entry.response?.speechReply ||
     entry.response?.executionSummary?.details ||
+    entry.response?.speechReply ||
     "";
   const isError =
     entry.status === "error" || entry.response?.executionSummary?.status === "error";
@@ -232,7 +233,7 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(({
                     <StreamingResponse
                       key={`text-${sIdx}`}
                       text={seg.text}
-                      status={isLatest && isLoading ? "streaming" : "done"}
+                      status="done"
                       ink={themeAccent}
                       onRetry={() => {
                         sfx.playClick?.();
@@ -246,7 +247,7 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(({
             ) : (
               <StreamingResponse
                 text={normalizedText}
-                status={isLatest && isLoading ? "streaming" : "done"}
+                status="done"
                 ink={themeAccent}
                 onRetry={() => {
                   sfx.playClick?.();
@@ -639,17 +640,32 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
           )}
 
-          {/* Minimalist Empty State */}
+          {/* Interactive Empty State */}
           {messages.length === 0 && !isLoading && !pendingPrompt && (
-            <div className="py-16 flex flex-col items-center justify-center text-center space-y-4">
-              <div
-                className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
-                  isDark ? "bg-white/[0.06]" : "bg-slate-100"
-                }`}
-              >
-                <Sparkles className="w-6 h-6" style={{ color: themeAccent }} />
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+              className="py-14 flex flex-col items-center justify-center text-center space-y-5"
+            >
+              <div className="relative">
+                <div
+                  className="absolute -inset-3 rounded-full opacity-50 pointer-events-none"
+                  style={{
+                    background: `radial-gradient(circle, ${themeAccent}35 0%, transparent 70%)`,
+                  }}
+                />
+                <div
+                  className={`relative w-14 h-14 rounded-2xl flex items-center justify-center border shadow-lg ${
+                    isDark
+                      ? "bg-white/[0.06] border-white/[0.12]"
+                      : "bg-slate-50 border-slate-200/80"
+                  }`}
+                >
+                  <Sparkles className="w-6 h-6" style={{ color: themeAccent }} />
+                </div>
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight">
                   {greeting.headline}
                 </h2>
@@ -657,7 +673,28 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   {greeting.subtitle}
                 </p>
               </div>
-            </div>
+              <div className="flex flex-wrap items-center justify-center gap-2 max-w-lg pt-1">
+                {[
+                  "Compare NVDA vs AMD stock",
+                  "Summarize my notes",
+                  "What's the weather today?",
+                  "Build a weekly study plan table",
+                ].map((suggestion) => (
+                  <button
+                    key={suggestion}
+                    type="button"
+                    onClick={() => handleSend(suggestion)}
+                    className={`px-3.5 py-1.5 rounded-full text-xs font-medium border transition-all cursor-pointer active:scale-95 ${
+                      isDark
+                        ? "bg-white/[0.04] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.09] hover:border-white/[0.2]"
+                        : "bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-white hover:border-slate-300 shadow-xs"
+                    }`}
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
+            </motion.div>
           )}
 
           {/* Thread Messages */}

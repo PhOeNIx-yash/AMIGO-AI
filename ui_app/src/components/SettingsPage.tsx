@@ -974,7 +974,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                           <h2 className="text-sm font-semibold">Local Knowledge Base (RAG)</h2>
                           <p className={`text-xs ${mutedText}`}>
                             {ragStatus
-                              ? `${ragStatus.documents} documents · ${ragStatus.conversations} conversations · ${ragStatus.chunks} chunks`
+                              ? `${ragStatus.documents ?? 0} documents · ${ragStatus.conversations ?? 0} conversations · ${ragStatus.total ?? 0} total indexed`
                               : "Loading index status..."}
                           </p>
                         </div>

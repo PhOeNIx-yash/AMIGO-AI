@@ -32,7 +32,7 @@ import {
   clearAssistantHistory,
   stripReasoningTags,
 } from "./services/assistantApi";
-import { Sparkles, ChevronUp, Shuffle, Copy, Check, Volume2, X, ThumbsUp, ThumbsDown } from "lucide-react";
+import { Sparkles, ChevronUp, Shuffle, Copy, Check, Volume2, X, ThumbsUp, ThumbsDown, CloudSun, TrendingUp, Timer, Music, Bell } from "lucide-react";
 import { ErrorState } from "@/components/ui/error-state";
 
 // Lazy load heavy panels and modals for optimal bundle splitting
@@ -152,6 +152,19 @@ export default function App() {
   const [showHistory, setShowHistory] = useState<boolean>(false);
   const [showSettings, setShowSettings] = useState<boolean>(false);
   const [showBackendModal, setShowBackendModal] = useState<boolean>(false);
+  const [hasOpenedHistory, setHasOpenedHistory] = useState<boolean>(false);
+  const [hasOpenedSettings, setHasOpenedSettings] = useState<boolean>(false);
+  const [hasOpenedBackend, setHasOpenedBackend] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (showHistory) setHasOpenedHistory(true);
+  }, [showHistory]);
+  useEffect(() => {
+    if (showSettings) setHasOpenedSettings(true);
+  }, [showSettings]);
+  useEffect(() => {
+    if (showBackendModal) setHasOpenedBackend(true);
+  }, [showBackendModal]);
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     if (typeof window !== "undefined") {
       const saved = localStorage.getItem("amigo_view_mode");
@@ -462,7 +475,7 @@ export default function App() {
         if (!initialRestoreDoneRef.current && reversed.length > 0 && !activePromptRef.current) {
           initialRestoreDoneRef.current = true;
           const latest = reversed[0];
-          const reply = latest.response.speechReply || latest.response.executionSummary?.details;
+          const reply = latest.response.executionSummary?.details || latest.response.speechReply;
           if (reply) {
             setDisplayText((current) => {
               const isGreeting = GREETING_PRESETS.some((g) => g.text === current) || current === greetingText;
@@ -564,7 +577,6 @@ export default function App() {
   // Reinforcement feedback states ("Good or Wrong" learning loop)
   const [feedbackState, setFeedbackState] = useState<"idle" | "good" | "wrong_input" | "wrong_submitted">("idle");
   const [correctionInput, setCorrectionInput] = useState<string>("");
-  const [isHoveringResponse, setIsHoveringResponse] = useState<boolean>(false);
 
   // Reset feedback state on new turn
   useEffect(() => {
@@ -608,7 +620,7 @@ export default function App() {
   } | null>(null);
   const [isRetrying, setIsRetrying] = useState<boolean>(false);
 
-  const handleDismissResponse = () => {
+  const handleDismissResponse = useCallback(() => {
     sfx.playClick();
     setState("idle");
     setActivePrompt("");
@@ -616,7 +628,38 @@ export default function App() {
     setDisplayText(greetingText);
     setErrorState(null);
     setIsRetrying(false);
-  };
+  }, [greetingText]);
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K focuses input, Escape closes overlays or dismisses completed view
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        const target =
+          (document.getElementById("voice-text-input") as HTMLElement | null) ||
+          (document.querySelector('[data-slot="prompt-box-input"]') as HTMLElement | null);
+        target?.focus();
+        return;
+      }
+      if (e.key === "Escape") {
+        if (showBackendModal) {
+          setShowBackendModal(false);
+        } else if (showSettings) {
+          setShowSettings(false);
+        } else if (showHistory) {
+          setShowHistory(false);
+        } else if (
+          viewMode === "assistant" &&
+          (errorState || state === "completed") &&
+          !(document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement)
+        ) {
+          handleDismissResponse();
+        }
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [showBackendModal, showSettings, showHistory, viewMode, errorState, state, handleDismissResponse]);
 
   // Hard reset scroll position and dynamically detect overflow for smooth bottom fade
   useEffect(() => {
@@ -987,8 +1030,8 @@ export default function App() {
         }
       }
 
-      // Update center stage with the full real assistant response text
-      const resultText = data.speechReply || data.executionSummary?.details || data.displayTitle || effectivePrompt;
+      // Update center stage with the full formatted assistant response text
+      const resultText = data.executionSummary?.details || data.speechReply || data.displayTitle || effectivePrompt;
       setDisplayText(stripReasoningTags(resultText));
 
       // Append to command history
@@ -1094,7 +1137,7 @@ export default function App() {
     const responseData = entry.response;
     setAssistantData(responseData);
     setSelectedContact(entry.selectedContact);
-    const fullText = responseData.speechReply || responseData.executionSummary?.details || responseData.displayTitle || entry.prompt;
+    const fullText = responseData.executionSummary?.details || responseData.speechReply || responseData.displayTitle || entry.prompt;
     setDisplayText(fullText);
     // Check for generated content in history
     if (responseData.showGeneratedPanel && responseData.generatedContent) {
@@ -1317,104 +1360,137 @@ export default function App() {
             {/* Primary Workspace Area with Visualizer, Dynamic Content & History Sidebar */}
             <main className="relative flex-1 flex flex-col justify-between items-center z-10 w-full min-h-0 overflow-hidden">
 
-              {/* Full Settings Page */}
-              <Suspense fallback={null}>
-                <SettingsPage
-                  isOpen={showSettings}
-                  onClose={() => setShowSettings(false)}
-                  isDark={isDark}
-                  onToggleTheme={() => setIsDark(!isDark)}
-                  colorTheme={colorTheme}
-                  onChangeColorTheme={setColorTheme}
-                  visualizerMode={visualizerMode}
-                  onChangeVisualizerMode={setVisualizerMode}
-                  thinkingOrbStyle={thinkingOrbStyle}
-                  onChangeThinkingOrbStyle={setThinkingOrbStyle}
-                  webSearchOrbStyle={webSearchOrbStyle}
-                  onChangeWebSearchOrbStyle={setWebSearchOrbStyle}
-                  textAnimationStyle={textAnimationStyle}
-                  onChangeTextAnimationStyle={setTextAnimationStyle}
-                  greetingText={greetingText}
-                  onChangeGreetingText={setGreetingText}
-                  autoCycleGreetings={autoCycleGreetings}
-                  onToggleAutoCycleGreetings={() => setAutoCycleGreetings(!autoCycleGreetings)}
-                  autoCycleInterval={autoCycleInterval}
-                  onChangeAutoCycleInterval={setAutoCycleInterval}
-                  pluginMode={pluginMode}
-                  onChangePluginMode={setPluginMode}
-                  soundEnabled={soundEnabled}
-                  onToggleSound={handleToggleSound}
-                  backendConfig={backendConfig}
-                  onSaveBackendConfig={handleSaveBackendConfig}
-                  historyCount={history.length}
-                  onClearHistory={handleClearHistory}
-                  onResetAssistant={handleReset}
-                />
-              </Suspense>
+              {/* Full Settings Page (truly lazy-mounted on first open) */}
+              {(hasOpenedSettings || showSettings) && (
+                <Suspense fallback={null}>
+                  <SettingsPage
+                    isOpen={showSettings}
+                    onClose={() => setShowSettings(false)}
+                    isDark={isDark}
+                    onToggleTheme={() => setIsDark(!isDark)}
+                    colorTheme={colorTheme}
+                    onChangeColorTheme={setColorTheme}
+                    visualizerMode={visualizerMode}
+                    onChangeVisualizerMode={setVisualizerMode}
+                    thinkingOrbStyle={thinkingOrbStyle}
+                    onChangeThinkingOrbStyle={setThinkingOrbStyle}
+                    webSearchOrbStyle={webSearchOrbStyle}
+                    onChangeWebSearchOrbStyle={setWebSearchOrbStyle}
+                    textAnimationStyle={textAnimationStyle}
+                    onChangeTextAnimationStyle={setTextAnimationStyle}
+                    greetingText={greetingText}
+                    onChangeGreetingText={setGreetingText}
+                    autoCycleGreetings={autoCycleGreetings}
+                    onToggleAutoCycleGreetings={() => setAutoCycleGreetings(!autoCycleGreetings)}
+                    autoCycleInterval={autoCycleInterval}
+                    onChangeAutoCycleInterval={setAutoCycleInterval}
+                    pluginMode={pluginMode}
+                    onChangePluginMode={setPluginMode}
+                    soundEnabled={soundEnabled}
+                    onToggleSound={handleToggleSound}
+                    backendConfig={backendConfig}
+                    onSaveBackendConfig={handleSaveBackendConfig}
+                    historyCount={history.length}
+                    onClearHistory={handleClearHistory}
+                    onResetAssistant={handleReset}
+                  />
+                </Suspense>
+              )}
 
-              {/* History Sidebar Panel */}
-              <Suspense fallback={null}>
-                <HistoryPanel
-                  isOpen={showHistory}
-                  onClose={handleCloseHistory}
-                  history={history}
-                  onReRunCommand={handleReRunHistoryCommand}
-                  onSelectHistoryEntry={handleSelectHistoryEntry}
-                  onClearHistory={handleClearHistory}
-                  isDark={isDark}
-                  colorTheme={colorTheme}
-                />
-              </Suspense>
+              {/* History Sidebar Panel (truly lazy-mounted on first open) */}
+              {(hasOpenedHistory || showHistory) && (
+                <Suspense fallback={null}>
+                  <HistoryPanel
+                    isOpen={showHistory}
+                    onClose={handleCloseHistory}
+                    history={history}
+                    onReRunCommand={handleReRunHistoryCommand}
+                    onSelectHistoryEntry={handleSelectHistoryEntry}
+                    onClearHistory={handleClearHistory}
+                    isDark={isDark}
+                    colorTheme={colorTheme}
+                  />
+                </Suspense>
+              )}
 
-              {/* Backend Connection Modal */}
-              <Suspense fallback={null}>
-                <BackendSettingsModal
-                  isOpen={showBackendModal}
-                  onClose={() => setShowBackendModal(false)}
-                  config={backendConfig}
-                  onSaveConfig={handleSaveBackendConfig}
-                  isDark={isDark}
-                  colorTheme={colorTheme}
-                />
-              </Suspense>
+              {/* Backend Connection Modal (truly lazy-mounted on first open) */}
+              {(hasOpenedBackend || showBackendModal) && (
+                <Suspense fallback={null}>
+                  <BackendSettingsModal
+                    isOpen={showBackendModal}
+                    onClose={() => setShowBackendModal(false)}
+                    config={backendConfig}
+                    onSaveConfig={handleSaveBackendConfig}
+                    isDark={isDark}
+                    colorTheme={colorTheme}
+                  />
+                </Suspense>
+              )}
 
               {/* View Switcher: Assistant Mode (3D Orb & Voice) vs Chat Mode (ChatGPT Layout with Graphs & Tables) */}
-              <AnimatePresence mode="wait">
+              <AnimatePresence mode="popLayout" initial={false}>
                 {viewMode === "assistant" ? (
                   <motion.div
                     key="assistant-view"
-                    initial={{ opacity: 0, scale: 0.98, filter: "blur(4px)" }}
-                    animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, scale: 0.98, filter: "blur(4px)" }}
-                    transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+                    initial={{ opacity: 0, scale: 0.99 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.99 }}
+                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
                     className={`relative flex-1 w-full min-h-0 flex flex-col justify-between items-center overflow-hidden ${
                       isDark ? "bg-[#050507]" : "bg-white"
                     }`}
-                    style={
-                      isDark
-                        ? {
-                            backgroundImage: `radial-gradient(ellipse 70% 45% at 50% 0%, ${activeThemeObj.accent || activeThemeObj.primary || "#38bdf8"}16 0%, transparent 70%)`,
-                          }
-                        : undefined
-                    }
                   >
+                    {/* Living state-aware ambient aura backdrop (GPU-composited, zero blur filters) */}
+                    {(() => {
+                      const auraColor =
+                        state === "listening"
+                          ? "#06b6d4"
+                          : state === "processing" || state === "working"
+                          ? activeThemeObj.secondary || "#6366f1"
+                          : state === "completed"
+                          ? "#10b981"
+                          : activeThemeObj.accent || activeThemeObj.primary || "#38bdf8";
+                      return (
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-0 transition-opacity duration-700"
+                          style={{
+                            background: isDark
+                              ? `radial-gradient(ellipse 68% 44% at 50% 24%, ${auraColor}1e 0%, ${auraColor}08 42%, transparent 72%)`
+                              : `radial-gradient(ellipse 68% 44% at 50% 24%, ${auraColor}18 0%, ${auraColor}06 42%, transparent 72%)`,
+                          }}
+                        />
+                      );
+                    })()}
                     {/* State-driven Thinking Orb & Central Display layer */}
                     {(() => {
                       const isCompact = state === "contact_picker";
+                      const hasActionCards = Boolean(
+                        (state === "completed" || state === "action_card") &&
+                        !errorState &&
+                        assistantData?.actionCards &&
+                        assistantData.actionCards.length > 0
+                      );
                       return (
                         <div className="relative flex-1 w-full min-h-0 flex flex-col items-center justify-start overflow-hidden">
                           {/* Central Display Area with Orb above & Spoken / Greeting text cleanly below */}
                           <div
                             id="central-display-area"
-                            className="relative z-20 flex-1 min-h-0 w-full max-w-4xl flex flex-col items-center justify-start px-4 pt-8 sm:pt-12 md:pt-14 pb-8 overflow-y-auto overflow-x-hidden smooth-scroll-container bg-transparent transition-opacity duration-200"
+                            className={`relative z-20 flex-1 min-h-0 w-full max-w-4xl flex flex-col items-center justify-start px-4 ${
+                              hasActionCards ? "pt-3 sm:pt-5 pb-14" : "pt-8 sm:pt-12 md:pt-14 pb-12"
+                            } overflow-y-auto overflow-x-hidden no-scrollbar smooth-scroll-container bg-transparent`}
                           >
-                            <div className="w-full flex flex-col items-center justify-start transition-opacity duration-200 max-w-2xl overflow-visible">
-                              {/* 3D Orb Avatar (Positioned above text, never covered) */}
+                            <div className="w-full flex flex-col items-center justify-start max-w-2xl overflow-visible">
+                              {/* 3D Orb Avatar (Positioned above text, scales smoothly via GPU transform) */}
                               <div
-                                className={`relative flex items-center justify-center transition-all duration-500 ease-out select-none overflow-visible ${isCompact ? "h-0 opacity-0 overflow-hidden mb-0" : "h-[15rem] sm:h-[16rem] shrink-0 mb-4 sm:mb-6"
-                                  } ${state === "idle" ? "cursor-pointer active:scale-95 transition-transform" : ""}`}
-                                onClick={state === "idle" ? handleShuffleGreeting : undefined}
-                                title={state === "idle" ? "Click to change greeting phrase" : undefined}
+                                className={`relative flex items-center justify-center transition-[transform,opacity] duration-300 ease-out select-none overflow-visible will-change-transform ${
+                                  isCompact
+                                    ? "h-0 opacity-0 overflow-hidden mb-0 scale-75"
+                                    : hasActionCards
+                                      ? "h-[9.5rem] sm:h-[10.5rem] shrink-0 mb-2 sm:mb-3 scale-[0.78]"
+                                      : "h-[15rem] sm:h-[16rem] shrink-0 mb-4 sm:mb-6 scale-100"
+                                }`}
+                                title={state === "idle" ? "Click orb to cycle greeting" : undefined}
                               >
                                 <OrbVisualizer
                                   mode={visualizerMode}
@@ -1427,6 +1503,7 @@ export default function App() {
                                   webSearchOrbStyle={webSearchOrbStyle}
                                   activeIntent={liveIntent || assistantData?.intent}
                                   activePrompt={activePrompt}
+                                  onClick={state === "idle" ? handleShuffleGreeting : undefined}
                                 />
                               </div>
 
@@ -1485,8 +1562,6 @@ export default function App() {
 
                                       return (
                                         <div
-                                          onMouseEnter={() => setIsHoveringResponse(true)}
-                                          onMouseLeave={() => setIsHoveringResponse(false)}
                                           className={`w-full ${isShortDirect ? "max-w-[700px] text-center" : "max-w-[680px] text-left"} mx-auto`}
                                         >
                                           <div
@@ -1514,9 +1589,15 @@ export default function App() {
                                             />
                                           </div>
 
-                                          {/* Clean Action Icons & Feedback Loop: Copy, Listen, Good/Wrong reinforcement, Dismiss */}
+                                          {/* Clean Frosted Action Dock: Copy, Listen, Good/Wrong reinforcement, Dismiss */}
                                           <div className={`flex flex-col ${isShortDirect ? "items-center" : "items-start"} mt-4 select-none`}>
-                                            <div className={`flex items-center gap-2 transition-opacity ${isDark ? "opacity-50 hover:opacity-100" : "opacity-70 hover:opacity-100"}`}>
+                                            <div
+                                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-md transition-all duration-200 ${
+                                                isDark
+                                                  ? "bg-white/[0.04] border-white/[0.08] opacity-75 hover:opacity-100 hover:border-white/[0.14]"
+                                                  : "bg-white/80 border-slate-200/80 shadow-xs opacity-85 hover:opacity-100"
+                                              }`}
+                                            >
                                               <button
                                                 type="button"
                                                 onClick={() => handleCopyResponse(displayText)}
@@ -1705,6 +1786,54 @@ export default function App() {
 
 
 
+                                  {/* 0. Interactive Idle Quick-Action Pills */}
+                                  {state === "idle" && !errorState && (
+                                    <motion.div
+                                      key="idle-quick-chips"
+                                      initial={{ opacity: 0, y: 8 }}
+                                      animate={{ opacity: 1, y: 0 }}
+                                      exit={{ opacity: 0, y: -6 }}
+                                      transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+                                      className="mt-5 flex flex-wrap items-center justify-center gap-2 max-w-xl mx-auto pointer-events-auto"
+                                    >
+                                      {[
+                                        { label: "Weather", prompt: "What's the weather right now?", Icon: CloudSun },
+                                        { label: "Apple Stock", prompt: "What's the stock price of AAPL?", Icon: TrendingUp },
+                                        { label: "5m Timer", prompt: "Set a 5 minute timer", Icon: Timer },
+                                        { label: "Now Playing", prompt: "What's currently playing?", Icon: Music },
+                                        { label: "Reminders", prompt: "Show my reminders", Icon: Bell },
+                                      ].map((chip, idx) => {
+                                        const ChipIcon = chip.Icon;
+                                        return (
+                                          <motion.button
+                                            key={chip.label}
+                                            type="button"
+                                            initial={{ opacity: 0, y: 6 }}
+                                            animate={{ opacity: 1, y: 0 }}
+                                            transition={{ duration: 0.18, delay: 0.03 + idx * 0.035 }}
+                                            whileHover={{ y: -2, scale: 1.03 }}
+                                            whileTap={{ scale: 0.96 }}
+                                            onClick={() => {
+                                              sfx.playClick?.();
+                                              handleProcessCommand(chip.prompt);
+                                            }}
+                                            className={`group/chip inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium border backdrop-blur-md transition-colors cursor-pointer ${
+                                              isDark
+                                                ? "bg-white/[0.04] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.09] hover:border-white/[0.22]"
+                                                : "bg-white/85 border-slate-200/85 text-slate-600 hover:text-slate-900 hover:bg-white hover:border-slate-300 shadow-xs"
+                                            }`}
+                                          >
+                                            <ChipIcon
+                                              className="w-3.5 h-3.5 opacity-75 group-hover/chip:opacity-100 transition-opacity"
+                                              style={{ color: activeThemeObj.accent || activeThemeObj.primary }}
+                                            />
+                                            <span>{chip.label}</span>
+                                          </motion.button>
+                                        );
+                                      })}
+                                    </motion.div>
+                                  )}
+
                                   {/* 1. Rich Action / Visual Cards Deck */}
                                   {(state === "completed" || state === "action_card") &&
                                     !errorState &&
@@ -1806,10 +1935,10 @@ export default function App() {
                 ) : (
                   <motion.div
                     key="chat-view"
-                    initial={{ opacity: 0, y: 16, filter: "blur(4px)" }}
-                    animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                    exit={{ opacity: 0, y: -16, filter: "blur(4px)" }}
-                    transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -8 }}
+                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
                     className={`relative flex-1 w-full min-h-0 flex flex-col overflow-hidden ${isDark ? "bg-[#050507] text-slate-100" : "bg-white text-slate-900"
                       }`}
                   >

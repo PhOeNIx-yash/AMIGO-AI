@@ -429,31 +429,31 @@ export const IntentBridgeHUD: React.FC<IntentBridgeHUDProps> = ({
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 14, scale: 0.94, filter: "blur(6px)" }}
-      animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
-      exit={{ opacity: 0, y: 8, scale: 0.95, filter: "blur(4px)" }}
-      transition={{ type: "spring", stiffness: 380, damping: 28 }}
+      initial={{ opacity: 0, y: 12, scale: 0.95 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: 8, scale: 0.95 }}
+      transition={{ type: "spring", stiffness: 400, damping: 28 }}
       whileHover={{ scale: 1.015 }}
-      className="relative pointer-events-auto select-none"
+      className="relative pointer-events-auto select-none will-change-transform"
     >
-      {/* Ambient Radial Backlight Glow */}
+      {/* Ambient Radial Backlight Glow (compositor-only, no extra blur filter) */}
       <div
-        className="absolute -inset-1.5 rounded-full opacity-35 blur-xl pointer-events-none transition-all duration-500"
+        className="absolute -inset-3 rounded-full opacity-45 pointer-events-none transition-opacity duration-500"
         style={{
           background: isSuccess
-            ? "radial-gradient(ellipse at center, rgba(16, 185, 129, 0.45), transparent 70%)"
+            ? "radial-gradient(ellipse at center, rgba(16, 185, 129, 0.28) 0%, transparent 70%)"
             : isFailed
-            ? "radial-gradient(ellipse at center, rgba(245, 158, 11, 0.45), transparent 70%)"
-            : `radial-gradient(ellipse at center, ${theme.glow}, ${actionInfo.glowColor}, transparent 70%)`,
+            ? "radial-gradient(ellipse at center, rgba(245, 158, 11, 0.28) 0%, transparent 70%)"
+            : `radial-gradient(ellipse at center, ${theme.glow} 0%, transparent 70%)`,
         }}
       />
 
       {/* Main Glass HUD Capsule */}
       <div
-        className={`relative flex items-center gap-2.5 sm:gap-3 px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-full border backdrop-blur-lg shadow-2xl transition-colors duration-300 ${
+        className={`relative flex items-center gap-2.5 sm:gap-3 px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-full border backdrop-blur-md shadow-2xl transition-colors duration-300 ${
           isDark
-            ? "bg-slate-950/85 border-white/12 text-slate-100 shadow-black/60"
-            : "bg-white/85 border-slate-200/90 text-slate-800 shadow-slate-300/40"
+            ? "bg-slate-950/88 border-white/12 text-slate-100 shadow-black/60"
+            : "bg-white/90 border-slate-200/90 text-slate-800 shadow-slate-300/40"
         }`}
       >
         {/* Top-rim highlight shimmer */}
@@ -497,7 +497,7 @@ export const IntentBridgeHUD: React.FC<IntentBridgeHUDProps> = ({
 
         {/* 2. Fluid Neural Energy Conduit (GPU Accelerated SVG Laser) */}
         <div className="relative flex items-center justify-center w-10 sm:w-14 h-5 select-none pointer-events-none flex-shrink-0">
-          <svg width="100%" height="4" className="absolute overflow-visible" style={{ filter: "drop-shadow(0 0 3px rgba(255,255,255,0.4))" }}>
+          <svg width="100%" height="4" className="absolute overflow-visible">
             {/* Background Track */}
             <line 
               x1="0" y1="2" x2="100%" y2="2" 

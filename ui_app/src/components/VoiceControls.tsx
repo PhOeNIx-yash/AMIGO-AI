@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import {
   Mic,
-  Send,
+  ArrowUp,
   Loader2,
   Square,
   Radio,
@@ -38,7 +38,7 @@ interface VoiceControlsProps {
   loadingText?: string;
 }
 
-export const VoiceControls: React.FC<VoiceControlsProps> = ({
+export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(({
   onProcessCommand,
   isListening,
   onSetListening,
@@ -52,12 +52,24 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
   loadingText = "Searching...",
 }) => {
   const [inputText, setInputText] = useState("");
-  const [isFocused, setIsFocused] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState("");
   const liveTranscriptRef = useRef("");
+  const micAuraRef = useRef<HTMLSpanElement | null>(null);
   const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+
+  // Audio-reactive mic halo (zero React re-renders)
+  useEffect(() => {
+    if (!isListening) return;
+    return audioBus.subscribe((level) => {
+      if (micAuraRef.current) {
+        const clamped = Math.min(Math.max(level, 0), 1);
+        micAuraRef.current.style.transform = `scale(${(1 + clamped * 0.65).toFixed(2)}) translateZ(0)`;
+        micAuraRef.current.style.opacity = `${(0.35 + clamped * 0.55).toFixed(2)}`;
+      }
+    });
+  }, [isListening]);
 
   // File attachment & popover state
   const [attachment, setAttachment] = useState<AttachmentItem | null>(null);
@@ -806,8 +818,17 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
-            className="w-full flex justify-center"
+            className={`relative w-full flex justify-center rounded-full transition-all duration-200 ${
+              isDraggingOver
+                ? "ring-2 ring-sky-400/75 ring-offset-2 ring-offset-transparent scale-[1.01]"
+                : ""
+            }`}
           >
+            {isDraggingOver && (
+              <div className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full text-[11px] font-medium bg-sky-500 text-white shadow-lg">
+                Drop file to attach
+              </div>
+            )}
             <HaloSearchInput
               id="voice-text-input"
               name="amigo_search_query_prompt"
@@ -818,7 +839,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
                 setIsSubmitting(false);
                 setIsTranscribing(false);
               }}
-              placeholder={attachment ? `Ask about ${attachment.filename}...` : "Ask anything or search"}
+              placeholder={attachment ? `Ask about ${attachment.filename}...` : "Ask anything or search (Ctrl+K)"}
               isLoading={isSearching}
               loadingText={isTranscribing ? "Listening to your voice..." : (loadingText || "Searching...")}
               isListening={isListening}
@@ -826,10 +847,8 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
               disabled={disabled || isListening}
               className="w-full max-w-3xl"
               onFocus={() => {
-                setIsFocused(true);
-                setTimeout(() => window.scrollTo(0, 0), 50);
+                if (window.scrollY !== 0) window.scrollTo(0, 0);
               }}
-              onBlur={() => setIsFocused(false)}
           leftSlot={
             /* GPU-composited Spring-animated Attachment Menu */
             <div className="relative z-30 flex items-center flex-shrink-0" ref={menuRef}>
@@ -933,8 +952,8 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
                   isMenuOpen
                     ? "border-transparent text-white shadow-lg"
                     : isDark
-                    ? "border-white/15 text-slate-200 hover:text-white hover:bg-white/10"
-                    : "border-black/10 text-slate-700 hover:text-black hover:bg-black/5"
+                    ? "bg-white/[0.06] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.12]"
+                    : "bg-slate-100/80 border-slate-200/80 text-slate-600 hover:text-slate-900 hover:bg-slate-200/70"
                 }`}
                 style={
                   isMenuOpen
@@ -960,21 +979,19 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
           rightSlot={
             /* Action Group: Microphone + Submit Button */
             <div className="flex items-center space-x-1 sm:space-x-1.5 flex-shrink-0">
-              {/* Fluid Microphone Button with Concentric Rings */}
+              {/* Fluid Microphone Button with Audio-Reactive Halo */}
               <div className="relative flex items-center justify-center">
                 {isListening && (
                   <>
-                    <motion.span
-                      initial={{ scale: 0.85, opacity: 0.8 }}
-                      animate={{ scale: 1.6, opacity: 0 }}
-                      transition={{ repeat: Infinity, duration: 1.6, ease: "easeOut" }}
-                      className="absolute inset-0 rounded-full bg-rose-500/50 pointer-events-none"
+                    <span
+                      ref={micAuraRef}
+                      className="absolute inset-0 rounded-full bg-rose-500/45 pointer-events-none transition-transform duration-75 will-change-transform"
                     />
                     <motion.span
-                      initial={{ scale: 0.85, opacity: 0.9 }}
-                      animate={{ scale: 1.35, opacity: 0 }}
-                      transition={{ repeat: Infinity, duration: 1.6, ease: "easeOut", delay: 0.4 }}
-                      className="absolute inset-0 rounded-full bg-red-400/60 pointer-events-none"
+                      initial={{ scale: 0.9, opacity: 0.7 }}
+                      animate={{ scale: 1.65, opacity: 0 }}
+                      transition={{ repeat: Infinity, duration: 1.6, ease: "easeOut" }}
+                      className="absolute inset-0 rounded-full bg-rose-400/50 pointer-events-none"
                     />
                   </>
                 )}
@@ -985,12 +1002,12 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
                   onClick={handleToggleListening}
                   disabled={disabled || isTranscribing}
                   aria-label={isListening ? "Stop listening" : "Start voice listening"}
-                  className={`relative w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-300 flex items-center justify-center active:scale-95 hover:-translate-y-0.5 z-10 overflow-hidden border ${
+                  className={`relative w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-200 flex items-center justify-center active:scale-95 z-10 overflow-hidden border cursor-pointer ${
                     isListening
                       ? "text-white shadow-lg border-transparent"
                       : isDark
-                      ? "hover:brightness-125"
-                      : "hover:brightness-95"
+                      ? "bg-white/[0.06] border-white/[0.1] text-slate-200 hover:text-white hover:bg-white/[0.12]"
+                      : "bg-slate-100/80 border-slate-200/80 text-slate-700 hover:text-slate-900 hover:bg-slate-200/70"
                   }`}
                   style={
                     isListening
@@ -998,11 +1015,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
                           background: "linear-gradient(135deg, #f43f5e 0%, #e11d48 50%, #be123c 100%)",
                           boxShadow: "0 0 25px rgba(244, 63, 94, 0.75), inset 0 1px 1px rgba(255, 255, 255, 0.4)",
                         }
-                      : {
-                          backgroundColor: isDark ? `${theme.primary}25` : `${theme.primary}15`,
-                          borderColor: `${theme.primary}50`,
-                          color: theme.accent || theme.primary,
-                        }
+                      : undefined
                   }
                   title={isListening ? "Stop listening" : "Click to speak voice command"}
                 >
@@ -1028,12 +1041,12 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
                   isAttachmentPending
                 }
                 aria-label="Send message"
-                className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-200 active:scale-95 hover:-translate-y-0.5 flex items-center justify-center flex-shrink-0 ${
+                className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-200 active:scale-95 flex items-center justify-center flex-shrink-0 border ${
                   (inputText.trim() || attachment) && !isAttachmentPending
-                    ? "text-white shadow-md cursor-pointer hover:brightness-110"
+                    ? "border-transparent text-white shadow-md cursor-pointer hover:brightness-110"
                     : isDark
-                    ? "cursor-not-allowed border"
-                    : "cursor-not-allowed border"
+                    ? "bg-white/[0.04] border-white/[0.08] text-slate-500 cursor-not-allowed"
+                    : "bg-slate-100/60 border-slate-200/70 text-slate-400 cursor-not-allowed"
                 }`}
                 style={
                   (inputText.trim() || attachment) && !isAttachmentPending
@@ -1041,11 +1054,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
                         background: theme.gradient,
                         boxShadow: `0 4px 14px ${theme.glow}, inset 0 1px 1px rgba(255,255,255,0.35)`,
                       }
-                    : {
-                        backgroundColor: isDark ? `${theme.primary}12` : `${theme.primary}0a`,
-                        borderColor: `${theme.primary}25`,
-                        color: `${theme.primary}60`,
-                      }
+                    : undefined
                 }
                 title={
                   isAttachmentPending
@@ -1055,7 +1064,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
                     : "Send message (Enter)"
                 }
               >
-                <Send className="w-3.5 h-3.5" />
+                <ArrowUp className="w-4 h-4" strokeWidth={2.25} />
               </button>
             </div>
           }
@@ -1069,4 +1078,6 @@ export const VoiceControls: React.FC<VoiceControlsProps> = ({
       </div>
     </div>
   );
-};
+});
+
+VoiceControls.displayName = "VoiceControls";

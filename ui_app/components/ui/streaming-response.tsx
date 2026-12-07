@@ -30,8 +30,8 @@ const rowVariants: Variants = {
 }
 
 const itemVariants: Variants = {
-    hidden: { opacity: 0, y: 4, filter: 'blur(4px)' },
-    show: { opacity: 1, y: 0, filter: 'blur(0px)', transition: SWAP },
+    hidden: { opacity: 0, y: 4 },
+    show: { opacity: 1, y: 0, transition: SWAP },
 }
 
 type Inline =
@@ -212,7 +212,7 @@ function wordEnds(text: string, final: boolean) {
 
 const fresh = { at: 0, n: 0 }
 
-function Word({ animate, ink, children }: { animate: boolean; ink?: string; children: React.ReactNode }) {
+function Word({ animate, children }: { animate: boolean; ink?: string; children: React.ReactNode }) {
     const ref = useRef<HTMLSpanElement>(null)
 
     useLayoutEffect(() => {
@@ -220,7 +220,7 @@ function Word({ animate, ink, children }: { animate: boolean; ink?: string; chil
         if (!el || !animate) {
             return
         }
-        // words that mount in the same frame stagger in reading order
+        // words that mount in the same frame stagger in reading order using compositor-only props
         const now = performance.now()
         if (now - fresh.at > 8) {
             fresh.at = now
@@ -228,23 +228,19 @@ function Word({ animate, ink, children }: { animate: boolean; ink?: string; chil
         }
         const delay = Math.min(fresh.n * STAGGER_MS, MAX_STAGGER_MS)
         fresh.n += 1
-        el.animate([{ filter: 'blur(5px)' }, { filter: 'blur(0px)' }], {
-            duration: SHARPEN_MS,
-            delay,
-            easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)',
-            fill: 'backwards',
-        })
-        el.animate([{ opacity: 0 }, { opacity: 1 }], {
-            duration: DEVELOP_MS,
-            delay,
-            easing: 'cubic-bezier(0.25, 0.6, 0.35, 1)',
-            fill: 'backwards',
-        })
-        if (ink) {
-            const settled = getComputedStyle(el).color
-            el.animate([{ color: ink }, { color: settled }], { duration: DEVELOP_MS, delay, easing: 'ease-out', fill: 'backwards' })
-        }
-    }, [animate, ink])
+        el.animate(
+            [
+                { opacity: 0, transform: 'translateY(3px)' },
+                { opacity: 1, transform: 'translateY(0px)' },
+            ],
+            {
+                duration: SHARPEN_MS,
+                delay,
+                easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)',
+                fill: 'backwards',
+            },
+        )
+    }, [animate])
 
     return <span ref={ref}>{children}</span>
 }
@@ -413,9 +409,9 @@ function SwapIcon({ on, off, onIcon }: { on: boolean; off: React.ReactNode; onIc
                 <motion.span
                     key={on ? 'on' : 'off'}
                     className="col-start-1 row-start-1 grid place-items-center"
-                    initial={{ scale: 0.5, opacity: 0, filter: 'blur(3px)' }}
-                    animate={{ scale: 1, opacity: 1, filter: 'blur(0px)' }}
-                    exit={{ scale: 0.5, opacity: 0, filter: 'blur(3px)' }}
+                    initial={{ scale: 0.5, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    exit={{ scale: 0.5, opacity: 0 }}
                     transition={reduced ? INSTANT : SWAP}
                 >
                     {on ? onIcon : off}

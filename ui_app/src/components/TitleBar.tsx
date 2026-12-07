@@ -1,9 +1,9 @@
 import React from "react";
+import { motion } from "motion/react";
 import {
   Sparkles,
   History,
   Settings,
-  Server,
   MessageSquare,
 } from "lucide-react";
 import { ColorTheme, PluginMode, VisualizerMode, ViewMode } from "../types";
@@ -131,10 +131,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       id="windows-11-titlebar"
       className={`relative z-50 flex items-center justify-between px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-300 border-b select-none ${
         viewMode === "chat"
-          ? "bg-black border-white/[0.08] text-slate-100"
+          ? isDark
+            ? "bg-[#050507]/90 border-white/[0.08] text-slate-100 backdrop-blur-md"
+            : "bg-white/90 border-slate-200/80 text-slate-900 backdrop-blur-md"
           : isDark
           ? "bg-black/25 border-white/[0.06] text-slate-200 backdrop-blur-md"
-          : "bg-white/60 border-black/[0.05] text-slate-800 backdrop-blur-md"
+          : "bg-white/70 border-black/[0.05] text-slate-800 backdrop-blur-md"
       }`}
     >
       {/* Left: Brand Identity & Subsystem Live Radar */}
@@ -161,7 +163,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                     : "bg-rose-500/15 text-rose-400 border-rose-500/30 hover:bg-rose-500/25"
                 }`}
               >
-                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? "bg-emerald-400" : "bg-rose-400"}`} />
+                <span className="relative flex h-1.5 w-1.5">
+                  {isOnline && (
+                    <span className="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                  )}
+                  <span className={`relative inline-flex rounded-full h-1.5 w-1.5 ${isOnline ? "bg-emerald-400" : "bg-rose-400"}`} />
+                </span>
                 <span>{isOnline ? "Online" : "Offline"}</span>
                 {isBackendCustom && (
                   <span className="w-1.5 h-1.5 rounded-full bg-cyan-400" title="Custom Endpoint" />
@@ -175,7 +182,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                     : "bg-rose-500/15 text-rose-400 border-rose-500/30"
                 }`}
               >
-                <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? "bg-emerald-400" : "bg-rose-400"}`} />
+                <span className="relative flex h-1.5 w-1.5">
+                  {isOnline && (
+                    <span className="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                  )}
+                  <span className={`relative inline-flex rounded-full h-1.5 w-1.5 ${isOnline ? "bg-emerald-400" : "bg-rose-400"}`} />
+                </span>
                 <span>{isOnline ? "Online" : "Offline"}</span>
               </span>
             )}
@@ -220,9 +232,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
       {/* Right Controls: Chat Mode Switcher & Settings Button */}
       <div className="flex items-center space-x-2">
-        {/* Chat Mode / Assistant Mode Toggle Button */}
+        {/* Chat Mode / Assistant Mode Toggle Button with sliding pill */}
         <div
-          className={`flex items-center p-0.5 rounded-lg border text-xs backdrop-blur-md ${
+          className={`relative flex items-center p-0.5 rounded-lg border text-xs ${
             isDark ? "bg-white/[0.04] border-white/[0.08]" : "bg-black/[0.04] border-black/[0.08]"
           }`}
         >
@@ -238,14 +250,21 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                 else onToggleViewMode?.();
               }
             }}
-            className={`px-2 py-1 rounded-md flex items-center space-x-1.5 transition-all duration-200 text-xs ${
+            className={`relative z-10 px-2.5 py-1 rounded-md flex items-center space-x-1.5 transition-colors duration-200 text-xs cursor-pointer ${
               viewMode === "assistant"
-                ? "text-white font-semibold shadow-sm"
+                ? "text-white font-semibold"
                 : `opacity-70 hover:opacity-100 ${isDark ? "text-slate-300" : "text-slate-700"}`
             }`}
-            style={viewMode === "assistant" ? { backgroundColor: theme.primary } : {}}
             title="Assistant Mode (Voice & 3D Orb)"
           >
+            {viewMode === "assistant" && (
+              <motion.span
+                layoutId="view-mode-active-pill"
+                transition={{ type: "spring", stiffness: 460, damping: 32 }}
+                className="absolute inset-0 rounded-md shadow-sm -z-10"
+                style={{ backgroundColor: theme.primary }}
+              />
+            )}
             <Sparkles className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Assistant</span>
           </button>
@@ -262,14 +281,21 @@ export const TitleBar: React.FC<TitleBarProps> = ({
                 else onToggleViewMode?.();
               }
             }}
-            className={`px-2 py-1 rounded-md flex items-center space-x-1.5 transition-all duration-200 text-xs ${
+            className={`relative z-10 px-2.5 py-1 rounded-md flex items-center space-x-1.5 transition-colors duration-200 text-xs cursor-pointer ${
               viewMode === "chat"
-                ? "text-white font-semibold shadow-sm"
+                ? "text-white font-semibold"
                 : `opacity-70 hover:opacity-100 ${isDark ? "text-slate-300" : "text-slate-700"}`
             }`}
-            style={viewMode === "chat" ? { backgroundColor: theme.primary } : {}}
             title="Chat Mode (ChatGPT Layout with Graphs & Tables)"
           >
+            {viewMode === "chat" && (
+              <motion.span
+                layoutId="view-mode-active-pill"
+                transition={{ type: "spring", stiffness: 460, damping: 32 }}
+                className="absolute inset-0 rounded-md shadow-sm -z-10"
+                style={{ backgroundColor: theme.primary }}
+              />
+            )}
             <MessageSquare className="w-3.5 h-3.5" />
             <span>Chat</span>
           </button>

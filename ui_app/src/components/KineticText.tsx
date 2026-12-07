@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect, useRef } from "react";
-import { motion, AnimatePresence, type Variants } from "motion/react";
+import { motion, type Variants } from "motion/react";
 import { Check } from "lucide-react";
 import { sfx } from "../utils/audio";
 import { ColorTheme } from "../types";
@@ -210,7 +210,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
   );
 
   const words = useMemo(
-    () => (text && isShortHero && !hasInlineMarkdown ? text.trim().split(/\s+/).filter(Boolean) : []),
+    () => (text && isShortHero && !hasInlineMarkdown && text.trim().length <= 160 ? text.trim().split(/\s+/).filter(Boolean) : []),
     [text, isShortHero, hasInlineMarkdown]
   );
 
@@ -235,16 +235,14 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
 
   if (tableData) {
     return (
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={`${turnId || "t"}-table`}
-          ref={containerRef}
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, transition: { duration: 0.14 } }}
-          transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-          className={`w-full max-w-[680px] mx-auto text-left py-1 select-text ${textPrimary} ${className}`}
-        >
+      <motion.div
+        key={`${turnId || "t"}-table`}
+        ref={containerRef}
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+        className={`w-full max-w-[680px] mx-auto text-left py-1 select-text ${textPrimary} ${className}`}
+      >
           <div className={`w-full overflow-x-auto rounded-xl border ${borderSubtle}`}>
             <table className="w-full text-left border-collapse">
               <thead>
@@ -285,24 +283,21 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
             </table>
           </div>
         </motion.div>
-      </AnimatePresence>
     );
   }
 
   // Per-word fluid kinetic animation for short hero / direct replies
   if (isShortHero && words.length > 0) {
     return (
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={`${turnId || "t"}-${activeStyle}`}
-          ref={containerRef}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0, transition: { duration: 0.14 } }}
-          className={`flex flex-wrap items-center justify-center gap-x-[0.3em] gap-y-1 w-full max-w-[680px] mx-auto text-center py-1 select-text text-xl sm:text-2xl font-medium leading-relaxed tracking-tight ${
-            activeStyle === "calm_breathe" ? "motion-safe:animate-calm-float" : ""
-          } ${className}`}
-        >
+      <motion.div
+        key={`${turnId || "t"}-${activeStyle}`}
+        ref={containerRef}
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        className={`flex flex-wrap items-center justify-center gap-x-[0.3em] gap-y-1 w-full max-w-[680px] mx-auto text-center py-1 select-text text-xl sm:text-2xl font-medium leading-relaxed tracking-tight ${
+          activeStyle === "calm_breathe" ? "motion-safe:animate-calm-float" : ""
+        } ${className}`}
+      >
           {words.map((word, idx) => {
             const delay = Math.min(0.35, idx * (words.length > 18 ? 0.016 : 0.026));
             const cleanWord = word.replace(/^[^\w]+|[^\w]+$/g, "").toLowerCase();
@@ -319,9 +314,9 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
                   }
                 : activeStyle === "silk_blur"
                 ? {
-                    initial: { opacity: 0, y: 6, filter: "blur(5px)" },
-                    animate: { opacity: 1, y: 0, filter: "blur(0px)" },
-                    transition: { duration: 0.32, delay, ease: [0.16, 1, 0.3, 1] as const },
+                    initial: { opacity: 0, y: 7, scale: 0.98 },
+                    animate: { opacity: 1, y: 0, scale: 1 },
+                    transition: { duration: 0.28, delay, ease: [0.16, 1, 0.3, 1] as const },
                   }
                 : {
                     initial: { opacity: 0, y: 6 },
@@ -349,45 +344,39 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
             );
           })}
         </motion.div>
-      </AnimatePresence>
     );
   }
 
   if (isShortHero) {
     return (
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={`${turnId || "t"}-hero`}
-          ref={containerRef}
-          initial={{ opacity: 0, y: 8, filter: activeStyle === "silk_blur" ? "blur(5px)" : "blur(0px)" }}
-          animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-          exit={{ opacity: 0, transition: { duration: 0.14 } }}
-          transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
-          className={`w-full max-w-[680px] mx-auto text-center py-1 select-text ${
-            activeStyle === "calm_breathe" ? "motion-safe:animate-calm-float" : ""
-          } ${className}`}
+      <motion.div
+        key={`${turnId || "t"}-hero`}
+        ref={containerRef}
+        initial={{ opacity: 0, y: 6, scale: 0.99 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+        className={`w-full max-w-[680px] mx-auto text-center py-1 select-text ${
+          activeStyle === "calm_breathe" ? "motion-safe:animate-calm-float" : ""
+        } ${className}`}
+      >
+        <p
+          className={`text-xl sm:text-2xl font-medium leading-relaxed tracking-tight whitespace-pre-wrap break-words ${textPrimary}`}
         >
-          <p
-            className={`text-xl sm:text-2xl font-medium leading-relaxed tracking-tight whitespace-pre-wrap break-words ${textPrimary}`}
-          >
-            {renderInlineFormatting(text.trim(), true, isDark)}
-          </p>
-        </motion.div>
-      </AnimatePresence>
+          {renderInlineFormatting(text.trim(), true, isDark)}
+        </p>
+      </motion.div>
     );
   }
 
   return (
-    <AnimatePresence mode="wait">
-      <motion.div
-        key={`${turnId || "t"}-body`}
-        ref={containerRef}
-        variants={staggerContainer}
-        initial="hidden"
-        animate="visible"
-        exit={{ opacity: 0, transition: { duration: 0.14 } }}
-        className={`w-full max-w-[680px] mx-auto text-left py-1 space-y-2.5 select-text ${textPrimary} ${className}`}
-      >
+    <motion.div
+      key={`${turnId || "t"}-body`}
+      ref={containerRef}
+      variants={staggerContainer}
+      initial="hidden"
+      animate="visible"
+      className={`w-full max-w-[680px] mx-auto text-left py-1 space-y-2.5 select-text ${textPrimary} ${className}`}
+    >
         {lines.map((rawLine, idx) => {
           const line = rawLine.trim();
           const headingMatch = line.match(/^#{1,6}\s+(.+)$/);
@@ -496,7 +485,6 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
           );
         })}
       </motion.div>
-    </AnimatePresence>
   );
 };
 

@@ -2409,7 +2409,11 @@ TOOL_DEFINITIONS = [
     ),
     _tool(
         "web_search",
-        "Search the web for current news, recent release dates, live facts, song lyrics, exact quotes, or any specific external information.",
+        (
+            "Search the web ONLY for live, real-time, or recent information (today's news, live scores, "
+            "current prices, recent releases, exact verbatim song lyrics/quotes, or explicit web search requests). "
+            "Do NOT use for general knowledge, textbook concepts, definitions, math, coding, or multiple-choice questions."
+        ),
         {
             "query": _p("string", "Search query"),
             "detailed": _p("boolean", "True when full page text is needed rather than brief search snippets"),
@@ -2673,11 +2677,12 @@ def _openai_tools_for_groups(categories: list[str]) -> list[dict[str, Any]]:
 _NATIVE_AGENT_SYSTEM_PROMPT = """You are Amigo, a capable voice and desktop AI assistant on Windows.
 
 Rules:
-- Use native tool calls whenever an action, device control, local file lookup, or external/live information (news, release dates, song lyrics, exact quotes, weather) is needed.
+- Answer general knowledge, definitions, concepts, explanations, math, coding, reasoning, and multiple-choice questions DIRECTLY in natural plain text without calling any tool.
+- Use native tool calls ONLY when an action, device/app control, local file lookup, or live/real-time information (today's news, live scores/prices, recent releases, weather, exact verbatim lyrics/quotes, or explicit web lookup) is needed.
 - For multi-step or compound commands (e.g. "open Notepad and write hi in it", "set volume to 50 and play jazz", "search X and open Y"), emit ALL required tool calls in execution order in the same response — never execute only the first part and drop the rest.
 - If ANY part of a single or multi-step request needs a specialized tool not in your current tool list (system power/brightness, UI clicking/act_in_app, email/calendar, writing/clipboard, reminders management, voice/settings, stocks/websites), call `open_more_tools` with the matching category first.
-- Never fabricate song lyrics, exact quotes, release dates, or unverified facts — call `web_search` instead, or state clearly that you cannot verify them.
-- Never mention internal tool names or schemas to the user; if no tool is needed, reply directly in natural plain text.
+- Never fabricate live news, recent release dates, exact verbatim quotes, or song lyrics — call `web_search` for those, or state clearly that you cannot verify them.
+- Never mention internal tool names or schemas to the user.
 """
 
 
@@ -3024,9 +3029,6 @@ def _build_clarification_action(query: str, tool_calls: list[dict]) -> tuple[lis
     }], clarify_msg
 
 
-_RE_MULTI_CLAUSE = re.compile(r"\b(?:and|then|also|after\s+that|next)\b|,|;", re.IGNORECASE)
-
-
 def _route_with_llm(query: str, conversation_history: list | None = None) -> tuple[list[dict], str]:
     messages = _build_native_agent_messages(query, conversation_history=conversation_history)
     active_tools = get_core_openai_tools()
@@ -3085,62 +3087,6 @@ def _route_with_llm(query: str, conversation_history: list | None = None) -> tup
         break
 
     tool_calls = accumulated_calls
-
-    # Multi-step continuation: small local models often stop after emitting the first tool call
-    # on compound requests ("open X and write Y"). Prompt once for any remaining step.
-    if tool_calls and _RE_MULTI_CLAUSE.search(query):
-        for _cont in range(3):
-            if len(tool_calls) >= 5:
-                break
-            planned_desc = ", ".join(c.get("tool", "") for c in tool_calls)
-            cont_prompt = (
-                f"Planned so far: {planned_desc}. "
-                f"Check the full user request: '{query}'. "
-                "If there is any remaining action not yet planned, call the next tool now "
-                "(or call open_more_tools if a needed tool is not in your list). "
-                "If every part of the request is already covered, reply ONLY with DONE."
-            )
-            messages.append({"role": "assistant", "content": response})
-            messages.append({"role": "tool", "content": cont_prompt})
-            try:
-                cont_resp = query_local_llm(
-                    messages,
-                    system_prompt="",
-                    max_tokens=_ROUTE_MAX_TOKENS,
-                    temperature=0.0,
-                    repeat_penalty=1.15,
-                    thinking=False,
-                    sanitize=False,
-                    tools=active_tools,
-                    tool_choice="auto",
-                    raise_on_error=False,
-                )
-            except Exception:
-                break
-            next_calls, _ = _parse_native_tool_calls(cont_resp)
-            if not next_calls:
-                break
-            response = cont_resp
-            expand_cats = [
-                _as_str((c.get("params") or {}).get("category"))
-                for c in next_calls
-                if c.get("tool") == "open_more_tools"
-            ]
-            new_real = [c for c in next_calls if c.get("tool") != "open_more_tools"]
-            added = False
-            for nc in new_real:
-                if nc not in tool_calls:
-                    tool_calls.append(nc)
-                    added = True
-            if expand_cats:
-                extra_tools = [t for t in _openai_tools_for_groups(expand_cats) if t["function"]["name"] not in loaded_names]
-                for t in extra_tools:
-                    loaded_names.add(t["function"]["name"])
-                    active_tools.append(t)
-                active_tools = [t for t in active_tools if t["function"]["name"] != "open_more_tools"]
-                continue
-            if not added:
-                break
 
     _normalize_tool_calls(tool_calls, plain_text)
     schema_errors = _validate_action_plan(tool_calls)

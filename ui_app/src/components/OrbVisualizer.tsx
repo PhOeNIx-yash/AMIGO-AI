@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useMemo } from "react";
+import React, { useEffect, useRef, useMemo, useState, useCallback } from "react";
 import { Orb, type OrbState, type OrbVariant } from "@yogesharc/thinking-orbs";
 import { torus, cube } from "@yogesharc/thinking-orbs/shapes";
-import { mesh, dashes, squares } from "@yogesharc/thinking-orbs/renders";
+import { mesh, dashes } from "@yogesharc/thinking-orbs/renders";
 import { AssistantState, ColorTheme, VisualizerMode, ThinkingOrbStyle } from "../types";
+import { COLOR_THEMES } from "../data/presets";
 import { audioBus } from "../utils/audioBus";
 
 export interface OrbVisualizerProps {
@@ -16,6 +17,7 @@ export interface OrbVisualizerProps {
   webSearchOrbStyle?: ThinkingOrbStyle;
   activeIntent?: string | null;
   activePrompt?: string | null;
+  onClick?: () => void;
 }
 
 export type CanvasVisualizerProps = OrbVisualizerProps;
@@ -417,18 +419,22 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
   thinkingOrbStyle = "orbits",
   webSearchOrbStyle = "globe",
   activeIntent = null,
-  activePrompt = null,
+  onClick,
 }) => {
   const isWebSearch =
     activeIntent === "web_search" ||
     activeIntent === "search_web" ||
     activeIntent === "show_images" ||
-    state === ("searching" as any) ||
-    (Boolean(activePrompt) &&
-      /search|google|image|picture|find|look up|who is|what is|browse|web/i.test(activePrompt!));
+    state === ("searching" as any);
 
-  let orbColor = isDark ? (ORB_COLORS_DARK[state] || "#38bdf8") : (ORB_COLORS_LIGHT[state] || "#0284c7");
-  if (isWebSearch && (state === "processing" || state === "working")) {
+  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+  const themeAccent = isDark ? (theme.accent || "#38bdf8") : (theme.primary || "#0284c7");
+
+  let orbColor = isDark ? (ORB_COLORS_DARK[state] || themeAccent) : (ORB_COLORS_LIGHT[state] || themeAccent);
+  // Sync idle & neutral interactive states with the user's chosen ColorTheme
+  if (state === "idle" || state === "action_card" || state === "contact_picker") {
+    orbColor = themeAccent;
+  } else if (isWebSearch && (state === "processing" || state === "working")) {
     orbColor = isDark ? "#00f0ff" : "#0284c7";
   }
 
@@ -437,10 +443,15 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
     [state, isWebSearch, thinkingOrbStyle, webSearchOrbStyle]
   );
 
+  const stageRef = useRef<HTMLDivElement>(null);
   const coreRef = useRef<HTMLDivElement>(null);
   const glowRef = useRef<HTMLDivElement>(null);
+  const ringRef = useRef<HTMLDivElement>(null);
   const audioTargetRef = useRef(0);
   const audioSmoothRef = useRef(0);
+  const tiltTargetRef = useRef({ x: 0, y: 0 });
+  const tiltSmoothRef = useRef({ x: 0, y: 0 });
+  const [ripples, setRipples] = useState<number[]>([]);
 
   // Live microphone audio reactivity for natural breathing pulse
   useEffect(() => {
@@ -449,22 +460,55 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
     });
   }, []);
 
+  const handlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const el = stageRef.current;
+    if (!el || isPaused || compact) return;
+    const rect = el.getBoundingClientRect();
+    const nx = ((e.clientX - rect.left) / (rect.width || 1) - 0.5) * 2;
+    const ny = ((e.clientY - rect.top) / (rect.height || 1) - 0.5) * 2;
+    tiltTargetRef.current = {
+      x: Math.max(-1, Math.min(1, nx)) * 6,
+      y: Math.max(-1, Math.min(1, ny)) * 6,
+    };
+  }, [isPaused, compact]);
+
+  const handlePointerLeave = useCallback(() => {
+    tiltTargetRef.current = { x: 0, y: 0 };
+  }, []);
+
+  const handleStageClick = useCallback(() => {
+    setRipples((prev) => [...prev.slice(-2), Date.now()]);
+    onClick?.();
+  }, [onClick]);
+
+  useEffect(() => {
+    if (ripples.length === 0) return;
+    const timer = window.setTimeout(() => {
+      setRipples((prev) => prev.slice(1));
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [ripples]);
+
   useEffect(() => {
     if (isPaused || compact) return;
     let raf = 0;
     let lastTime = performance.now();
     let lastDraw = 0;
 
-    const updateAudio = (now: number) => {
+    const updateVisuals = (now: number) => {
       if (typeof document !== "undefined" && document.hidden) {
-        raf = requestAnimationFrame(updateAudio);
+        raf = requestAnimationFrame(updateVisuals);
         return;
       }
 
-      // Throttle idle breathing to ~20fps; keep full framerate only while actively listening
-      const minInterval = state === "listening" ? 0 : 50;
+      const hasPointerTilt =
+        Math.abs(tiltTargetRef.current.x - tiltSmoothRef.current.x) > 0.02 ||
+        Math.abs(tiltTargetRef.current.y - tiltSmoothRef.current.y) > 0.02;
+
+      // Full framerate when listening or hovering/tilting; ~24fps calm breathing at idle
+      const minInterval = state === "listening" || hasPointerTilt ? 0 : 42;
       if (minInterval > 0 && now - lastDraw < minInterval) {
-        raf = requestAnimationFrame(updateAudio);
+        raf = requestAnimationFrame(updateVisuals);
         return;
       }
       lastDraw = now;
@@ -476,20 +520,31 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
       const alpha = 1 - Math.exp(-dt / timeConst);
       audioSmoothRef.current += (targetAudio - audioSmoothRef.current) * alpha;
 
-      // Organic subtle breathing cycle when in idle or listening
-      const breathing = Math.sin(now / 1200) * 0.02;
-      const scale = 1.0 + audioSmoothRef.current * 0.12 + breathing;
-      const glowScale = 1.0 + audioSmoothRef.current * 0.2 + breathing * 1.5;
+      // Smooth magnetic cursor tilt
+      const tiltAlpha = 1 - Math.exp(-dt / 0.08);
+      tiltSmoothRef.current.x += (tiltTargetRef.current.x - tiltSmoothRef.current.x) * tiltAlpha;
+      tiltSmoothRef.current.y += (tiltTargetRef.current.y - tiltSmoothRef.current.y) * tiltAlpha;
+
+      // Organic subtle breathing cycle
+      const breathing = Math.sin(now / 1200) * 0.018;
+      const scale = 1.0 + audioSmoothRef.current * 0.13 + breathing;
+      const glowScale = 1.0 + audioSmoothRef.current * 0.24 + breathing * 1.6;
+      const tx = tiltSmoothRef.current.x;
+      const ty = tiltSmoothRef.current.y;
 
       if (coreRef.current) {
-        coreRef.current.style.transform = `scale(${scale.toFixed(3)}) translateZ(0)`;
+        coreRef.current.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(3)})`;
       }
       if (glowRef.current) {
-        glowRef.current.style.transform = `scale(${glowScale.toFixed(3)}) translate3d(0, 0, 0)`;
+        glowRef.current.style.transform = `translate3d(${(tx * 1.4).toFixed(2)}px, ${(ty * 1.4).toFixed(2)}px, 0) scale(${glowScale.toFixed(3)})`;
       }
-      raf = requestAnimationFrame(updateAudio);
+      if (ringRef.current) {
+        const ringScale = 1.0 + audioSmoothRef.current * 0.18 + Math.sin(now / 1600) * 0.02;
+        ringRef.current.style.transform = `scale(${ringScale.toFixed(3)}) translateZ(0)`;
+      }
+      raf = requestAnimationFrame(updateVisuals);
     };
-    raf = requestAnimationFrame(updateAudio);
+    raf = requestAnimationFrame(updateVisuals);
     return () => cancelAnimationFrame(raf);
   }, [state, isPaused, compact]);
 
@@ -498,27 +553,55 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
       ? "Amigo is searching the web"
       : ORB_LABELS[state] || ORB_LABELS.idle;
 
-  // Remount key guarantees immediate recreation whenever geometry, rendering mode, or state alters
-  const orbKey = `${orbConfig.state}-${orbConfig.variant || "default"}-${orbConfig.shapeId}-${orbConfig.renderId}-${state}`;
+  // Only remount the SVG container when geometry or renderer type actually changes
+  const orbKey = `${orbConfig.shapeId}-${orbConfig.renderId}`;
+  const isInteractive = Boolean(onClick);
 
   return (
     <div
-      className={`amigo-orb-stage relative flex items-center justify-center z-0 pointer-events-none transition-all duration-500 overflow-visible ${
-        compact ? "compact opacity-0 scale-75" : "opacity-100 scale-100"
-      }`}
+      ref={stageRef}
+      onPointerMove={handlePointerMove}
+      onPointerLeave={handlePointerLeave}
+      onClick={isInteractive ? handleStageClick : undefined}
+      className={`amigo-orb-stage relative flex items-center justify-center z-0 transition-opacity duration-300 overflow-visible ${
+        compact ? "compact opacity-0 scale-75 pointer-events-none" : "opacity-100 scale-100"
+      } ${isInteractive ? "cursor-pointer pointer-events-auto" : "pointer-events-none"}`}
     >
-      {/* Ambient Radiant Glow Backdrop */}
+      {/* Pure GPU-composited Soft Multi-Stop Radial Aura (no expensive CSS blur() filter) */}
       <div
         ref={glowRef}
-        className="absolute w-[18rem] h-[18rem] sm:w-[22rem] sm:h-[22rem] rounded-full pointer-events-none transition-opacity duration-500 overflow-visible will-change-transform"
+        className="absolute w-[22rem] h-[22rem] sm:w-[26rem] sm:h-[26rem] rounded-full pointer-events-none transition-opacity duration-500 overflow-visible will-change-transform"
         style={{
           background: isDark
-            ? `radial-gradient(circle, ${orbColor}55 0%, ${orbColor}28 35%, ${orbColor}0a 60%, transparent 75%)`
-            : `radial-gradient(circle, ${orbColor}38 0%, ${orbColor}18 35%, ${orbColor}05 60%, transparent 75%)`,
-          filter: "blur(32px)",
-          opacity: state === "listening" ? 1.0 : 0.85,
+            ? `radial-gradient(circle, ${orbColor}42 0%, ${orbColor}22 28%, ${orbColor}0c 52%, transparent 72%)`
+            : `radial-gradient(circle, ${orbColor}30 0%, ${orbColor}16 28%, ${orbColor}06 52%, transparent 72%)`,
+          opacity: state === "listening" ? 1.0 : state === "processing" || state === "working" ? 0.92 : 0.8,
         }}
       />
+
+      {/* Subtle Orbital Energy Halo Ring */}
+      <div
+        ref={ringRef}
+        className="absolute w-[14.5rem] h-[14.5rem] sm:w-[16rem] sm:h-[16rem] rounded-full pointer-events-none transition-colors duration-500 will-change-transform"
+        style={{
+          border: `1px solid ${orbColor}${state === "listening" ? "55" : state === "processing" || state === "working" ? "38" : "1c"}`,
+          boxShadow: `inset 0 0 28px ${orbColor}${state === "listening" ? "26" : "0f"}`,
+        }}
+      />
+
+      {/* Interactive Click Ripple Rings */}
+      {ripples.map((id) => (
+        <span
+          key={id}
+          aria-hidden="true"
+          className="orb-ripple-ring absolute w-[14rem] h-[14rem] rounded-full pointer-events-none"
+          style={{
+            border: `1.5px solid ${orbColor}80`,
+            boxShadow: `0 0 20px ${orbColor}40`,
+          }}
+        />
+      ))}
+
       <div
         ref={coreRef}
         className="amigo-orb-core overflow-visible flex items-center justify-center transition-colors duration-500"
@@ -532,10 +615,12 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
           render={orbConfig.render}
           tilt={orbConfig.tilt}
           size={compact ? 120 : 210}
+          density={compact ? 0.58 : 0.52}
+          dotSize={1.26}
           speed={orbConfig.speed}
           paused={Boolean(isPaused)}
           label={ariaLabel}
-          className="transition-transform duration-300 pointer-events-none"
+          className="pointer-events-none"
         />
       </div>
     </div>
@@ -549,7 +634,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
   prev.thinkingOrbStyle === next.thinkingOrbStyle &&
   prev.webSearchOrbStyle === next.webSearchOrbStyle &&
   prev.activeIntent === next.activeIntent &&
-  prev.activePrompt === next.activePrompt
+  prev.onClick === next.onClick
 );
 
 export const CanvasVisualizer = OrbVisualizer;
