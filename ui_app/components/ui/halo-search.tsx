@@ -371,7 +371,7 @@ export const HaloSearchInput = forwardRef<
 
   const wasDeletingRef = useRef(false)
   const wasLoadingRef = useRef(false)
-  const reduceMotion = useReducedMotion() ?? false
+  const reduceMotion = false
   const deleteClipDurationMs = 320
   const deleteSweepDurationMs = deleteClipDurationMs + deleteClipDurationMs / 2
 
@@ -992,7 +992,7 @@ export const AiBlobWarpAvatar = React.memo(
     forwardedRef
   ) {
     const rootRef = useRef<HTMLDivElement | null>(null)
-    const reduceMotion = useReducedMotion() ?? false
+    const reduceMotion = false
     const inView = useInView(rootRef, { amount: 0.05 })
 
     const [isPageVisible, setIsPageVisible] = useState(

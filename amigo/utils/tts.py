@@ -83,6 +83,7 @@ if not os.path.exists(_PROFILE_PATH):
 _tts_lock = threading.Lock()
 _audio_device_lock = threading.RLock()
 _profile_lock = threading.Lock()
+_state_lock = threading.Lock()
 _profile_mtime_tts = 0.0
 
 _TTS_LANG = os.environ.get("AMIGO_TTS_LANG", "na").strip() or "na"
@@ -111,7 +112,18 @@ _PUNCT_FALLBACK_MAP = str.maketrans({
     "—": "-",
     "…": " ",
 })
+
 _RE_UNSUPPORTED_CHARS = re.compile(r"unsupported character\(s\)\s*:\s*(\[.*\])", re.IGNORECASE)
+_RE_MD_LINK = re.compile(r'\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)', re.IGNORECASE)
+_RE_URL = re.compile(r'https?://\S+|www\.\S+', re.IGNORECASE)
+_RE_CONSECUTIVE_DOTS = re.compile(r'\.{2,}')
+_RE_WHITESPACE = re.compile(r'\s+')
+_RE_SPECIAL_CHARS = re.compile(r'[*_~`#<>{}[\]\\]')
+_RE_SOURCES_BLOCK = re.compile(
+    r'(?:\r?\n)+\s*(?:\[?(?:Sources?|References?|Citations?)\]?\s*:)\s*[\s\S]*$',
+    re.IGNORECASE,
+)
+_RE_INLINE_CITATION = re.compile(r'\[(?:\d+|Source\s*\d+[^\]]*)\]', re.IGNORECASE)
 
 
 def _to_mono_float32(samples: Any) -> np.ndarray:
@@ -320,15 +332,30 @@ def get_tts_engine_name() -> str:
     return "TTS Disabled"
 
 
-def _trim_silence(samples: np.ndarray, threshold: float = 0.008, pad_samples: int = 880) -> np.ndarray:
-    """Trims excessive leading/trailing silence padding so consecutive chunks flow seamlessly."""
+def _trim_silence(
+    samples: np.ndarray,
+    sr: int = 44100,
+    rel_threshold: float = 0.004,
+    abs_floor: float = 1e-4,
+    lead_pad_ms: float = 35.0,
+    trail_pad_ms: float = 70.0,
+) -> np.ndarray:
+    """Adaptively trims excess leading/trailing silence without clipping soft consonants."""
     if samples is None or len(samples) == 0:
         return samples
+    peak = float(np.max(np.abs(samples)))
+    if peak < abs_floor:
+        return samples
+
+    threshold = max(abs_floor, peak * rel_threshold)
     above = np.flatnonzero(np.abs(samples) > threshold)
     if len(above) == 0:
         return samples
-    start = max(0, int(above[0]) - pad_samples)
-    end = min(len(samples), int(above[-1]) + pad_samples)
+
+    lead_pad = int((lead_pad_ms / 1000.0) * sr)
+    trail_pad = int((trail_pad_ms / 1000.0) * sr)
+    start = max(0, int(above[0]) - lead_pad)
+    end = min(len(samples), int(above[-1]) + trail_pad)
     return samples[start:end]
 
 
@@ -390,21 +417,42 @@ def _load_supertonic_supported_ords(eng: Any) -> frozenset[int] | None:
 
 
 def _sanitize_for_supertonic(text: str, eng: Any) -> str:
-    """Normalizes punctuation and filters characters unsupported by the loaded Supertonic model."""
+    """Normalizes punctuation and safely maps/replaces unsupported Unicode characters."""
     if not text:
         return ""
     cleaned = unicodedata.normalize("NFC", text).translate(_PUNCT_FALLBACK_MAP)
     supported_ords = _load_supertonic_supported_ords(eng)
 
-    if supported_ords is not None:
-        cleaned = "".join(
-            ch for ch in cleaned
-            if (ord(ch) in supported_ords or ch.isspace()) and ch not in _supertonic_rejected_chars
-        )
-    elif _supertonic_rejected_chars:
-        cleaned = "".join(ch for ch in cleaned if ch not in _supertonic_rejected_chars)
+    with _supertonic_lock:
+        rejected = frozenset(_supertonic_rejected_chars)
 
-    return _RE_WHITESPACE.sub(" ", cleaned).strip()
+    if supported_ords is None and not rejected:
+        return _RE_WHITESPACE.sub(" ", cleaned).strip()
+
+    out_chars: list[str] = []
+    for ch in cleaned:
+        if ch.isspace():
+            out_chars.append(" ")
+            continue
+        if ch not in rejected and (supported_ords is None or ord(ch) in supported_ords):
+            out_chars.append(ch)
+            continue
+
+        # Fallback: NFKD decomposition preserves base letters/digits without hardcoding
+        decomposed = unicodedata.normalize("NFKD", ch)
+        kept_any = False
+        for d_ch in decomposed:
+            if unicodedata.combining(d_ch):
+                continue
+            if d_ch not in rejected and (supported_ords is None or ord(d_ch) in supported_ords):
+                out_chars.append(d_ch)
+                kept_any = True
+
+        # Replace unsupported symbols with a space so adjacent words never merge
+        if not kept_any:
+            out_chars.append(" ")
+
+    return _RE_WHITESPACE.sub(" ", "".join(out_chars)).strip()
 
 
 def _extract_unsupported_chars(err_msg: str) -> list[str]:
@@ -454,10 +502,12 @@ def _fetch_supertonic_audio(
                 rejected = _extract_unsupported_chars(str(synth_err))
                 if not rejected:
                     raise
-                _supertonic_rejected_chars.update(rejected)
+                with _supertonic_lock:
+                    _supertonic_rejected_chars.update(rejected)
+                    rejected_snapshot = frozenset(_supertonic_rejected_chars)
                 retry_text = _RE_WHITESPACE.sub(
                     " ",
-                    "".join(ch for ch in safe_text if ch not in _supertonic_rejected_chars),
+                    "".join(" " if ch in rejected_snapshot else ch for ch in safe_text),
                 ).strip()
                 if not retry_text or (stop_evt and stop_evt.is_set()):
                     return None, 44100
@@ -475,7 +525,7 @@ def _fetch_supertonic_audio(
             audio = _to_mono_float32(wav)
             if audio.size == 0:
                 return None, sr
-            audio = _trim_silence(audio, pad_samples=int(0.02 * sr))
+            audio = _trim_silence(audio, sr=sr)
             return audio, sr
     except Exception as e:
         logger.warning("[Supertonic] Synthesis error: %s", e)
@@ -509,7 +559,6 @@ _speech_generation_lock = threading.Lock()
 _generation_stop_events: dict[int, threading.Event] = {}
 _active_synthesizers = 0
 _pending_playback_chunks = 0
-_state_lock = threading.Lock()
 _is_speaking_state = False
 
 
@@ -553,15 +602,6 @@ def _update_state(new_state: str):
             cb(new_state)
         except Exception as e:
             logger.debug("[TTS] State callback error: %s", e)
-
-
-_RE_MD_LINK = re.compile(r'\[([^\]]+)\]\((?:https?://|www\.)[^)]+\)', re.IGNORECASE)
-_RE_URL = re.compile(r'https?://\S+|www\.\S+', re.IGNORECASE)
-_RE_CONSECUTIVE_DOTS = re.compile(r'\.{2,}')
-_RE_WHITESPACE = re.compile(r'\s+')
-_RE_SPECIAL_CHARS = re.compile(r'[*_~`#<>{}[\]\\]')
-_RE_SOURCES_BLOCK = re.compile(r'(?:\n+|\s+)(?:\[?(?:Sources?|References?|Citations?)\]?\s*:)\s*[\s\S]*$', re.IGNORECASE)
-_RE_INLINE_CITATION = re.compile(r'\[(?:\d+|Source\s*\d+[^\]]*)\]', re.IGNORECASE)
 
 
 def _extract_text_from_json(text: str) -> str:
@@ -647,8 +687,12 @@ def _get_mastering_sos(sr: int) -> tuple[np.ndarray | None, np.ndarray | None, n
     return hp_sos, warm_sos, pres_sos
 
 
-def _process_audio_clarity(samples, sr=24000, is_final_chunk: bool = False) -> tuple[np.ndarray, int]:
-    """Audio mastering & smooth boundary transitions without inter-chunk gaps."""
+def _process_audio_clarity(
+    samples,
+    sr: int = 44100,
+    is_final_chunk: bool = False,
+) -> tuple[np.ndarray, int]:
+    """Mastering with consistent RMS loudness, soft-knee limiting, and smooth boundaries."""
     sr = int(sr) if sr and int(sr) > 0 else 44100
     if samples is None or len(samples) == 0:
         return np.empty(0, dtype=np.float32), sr
@@ -678,27 +722,38 @@ def _process_audio_clarity(samples, sr=24000, is_final_chunk: bool = False) -> t
     if not np.all(np.isfinite(samples)):
         samples = np.nan_to_num(samples, nan=0.0, posinf=0.0, neginf=0.0)
 
-    fade_in_len = min(int(0.002 * sr), len(samples))
+    # Consistent RMS loudness normalization (measured on active audio only)
+    active = samples[np.abs(samples) > 0.005]
+    if active.size > 0:
+        rms = float(np.sqrt(np.mean(active * active)))
+        if rms > 1e-4:
+            target_rms = 0.125  # ~ -18 dBFS
+            gain = min(target_rms / rms, 3.0)
+            samples = samples * gain
+
+    # Soft-knee limiter prevents harsh clipping while preserving dynamics
+    peak = float(np.max(np.abs(samples)))
+    if peak > 0.90:
+        samples = (0.92 * np.tanh(samples / 0.92)).astype(np.float32)
+
+    fade_in_len = min(int(0.006 * sr), len(samples) // 2)
     if fade_in_len > 0:
         ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_in_len, dtype=np.float32)))
         samples[:fade_in_len] *= ramp_in
 
     if is_final_chunk:
-        fade_out_len = min(int(0.015 * sr), len(samples))
+        fade_out_len = min(int(0.018 * sr), len(samples) // 2)
         if fade_out_len > 0:
             ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_out_len, dtype=np.float32)))
             samples[-fade_out_len:] *= ramp_out
-        cushion = np.zeros(int(0.08 * sr), dtype=np.float32)
+        # 180ms tail cushion prevents DAC/Bluetooth buffer cutoff on final syllable
+        cushion = np.zeros(int(0.18 * sr), dtype=np.float32)
         samples = np.concatenate([samples, cushion])
     else:
-        fade_out_len = min(int(0.002 * sr), len(samples))
+        fade_out_len = min(int(0.006 * sr), len(samples) // 2)
         if fade_out_len > 0:
             ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_out_len, dtype=np.float32)))
             samples[-fade_out_len:] *= ramp_out
-
-    peak = float(np.max(np.abs(samples)))
-    if peak > 0.95:
-        samples = samples * (0.92 / peak)
 
     return samples, sr
 
@@ -731,23 +786,27 @@ def _split_long_clause(clause: str, max_chunk_len: int) -> list[str]:
     return out
 
 
-def _split_into_safe_tts_chunks(text: str, max_chunk_len: int = 300) -> list[str]:
+def _split_into_safe_tts_chunks(
+    text: str,
+    max_chunk_len: int = 240,
+    min_chunk_len: int = 24,
+) -> list[str]:
     """
-    Splits text strictly along natural sentence boundaries (. ! ? \n) without chopping
-    mid-sentence at commas, falling back to clause and word boundaries only when needed.
+    Splits text along natural boundaries and coalesces overly short fragments
+    so neural TTS retains prosodic context without hardcoding abbreviations.
     """
     if not text or not text.strip():
         return []
 
-    max_chunk_len = max(16, int(max_chunk_len))
+    max_chunk_len = max(32, int(max_chunk_len))
     raw_sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+|\n+', text) if s.strip()]
     if not raw_sentences:
         return [text.strip()]
 
-    chunks: list[str] = []
+    expanded: list[str] = []
     for s in raw_sentences:
         if len(s) <= max_chunk_len:
-            chunks.append(s)
+            expanded.append(s)
             continue
 
         subparts = [c.strip() for c in re.split(r'(?<=[,;:])\s+', s) if c.strip()]
@@ -756,23 +815,31 @@ def _split_into_safe_tts_chunks(text: str, max_chunk_len: int = 300) -> list[str
         for p in subparts:
             if len(p) > max_chunk_len:
                 if cur:
-                    chunks.append(" ".join(cur))
+                    expanded.append(" ".join(cur))
                     cur = []
                     cur_len = 0
-                chunks.extend(_split_long_clause(p, max_chunk_len))
+                expanded.extend(_split_long_clause(p, max_chunk_len))
                 continue
             added = len(p) + (1 if cur else 0)
             if cur_len + added > max_chunk_len and cur:
-                chunks.append(" ".join(cur))
+                expanded.append(" ".join(cur))
                 cur = [p]
                 cur_len = len(p)
             else:
                 cur.append(p)
                 cur_len += added
         if cur:
-            chunks.append(" ".join(cur))
+            expanded.append(" ".join(cur))
 
-    return chunks or [text.strip()]
+    merged: list[str] = []
+    for part in expanded:
+        if merged and (len(merged[-1]) < min_chunk_len or len(part) < min_chunk_len):
+            if len(merged[-1]) + 1 + len(part) <= max_chunk_len:
+                merged[-1] = f"{merged[-1]} {part}"
+                continue
+        merged.append(part)
+
+    return merged or [text.strip()]
 
 
 # ── Audio Playback Worker ───────────────────────────────────────────────────
@@ -818,7 +885,7 @@ def play_sound_file(sound_path: str, wait: bool = False) -> None:
 def _playback_worker():
     """
     Keeps the sounddevice OutputStream open across consecutive sentences (1.5s idle grace)
-    with crash-proof lock protection and safe buffer handling.
+    with crash-proof lock protection, clean interruption abort, and safe buffer handling.
     """
     global _pending_playback_chunks
     stream = None
@@ -861,13 +928,24 @@ def _playback_worker():
 
                             if len(samples) > 0 and stream is not None:
                                 chunk_frames = 2048
+                                interrupted = False
                                 for offset in range(0, len(samples), chunk_frames):
                                     if not _speech_is_current(gen):
+                                        interrupted = True
                                         break
                                     chunk = samples[offset:offset + chunk_frames]
                                     if not chunk.flags["C_CONTIGUOUS"]:
                                         chunk = np.ascontiguousarray(chunk, dtype=np.float32)
                                     stream.write(chunk)
+
+                                if interrupted and stream is not None:
+                                    try:
+                                        stream.abort()
+                                    except Exception:
+                                        pass
+                                    _close_stream_locked(stream)
+                                    stream = None
+                                    stream_sr = None
 
                     except Exception as e:
                         logger.debug("[Audio Playback Worker Note] %s", e)
@@ -938,7 +1016,7 @@ def _speech_worker():
             if not clean_text:
                 continue
 
-            chunks = _split_into_safe_tts_chunks(clean_text, max_chunk_len=140)
+            chunks = _split_into_safe_tts_chunks(clean_text, max_chunk_len=240)
             if not chunks:
                 chunks = [clean_text]
 

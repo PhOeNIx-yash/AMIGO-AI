@@ -176,7 +176,7 @@ function Circle({
   size?: "sm" | "default";
   children: ReactNode;
 }) {
-  const reduced = useReducedMotion() ?? false;
+  const reduced = false;
   const isSm = size === "sm";
 
   return (
@@ -230,7 +230,7 @@ export function DeleteButton({
   disabled = false,
   ...props
 }: DeleteButtonProps) {
-  const reduced = useReducedMotion() ?? false;
+  const reduced = false;
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<DeleteStatus>("idle");
   const trigger = useRef<HTMLButtonElement>(null);

@@ -425,7 +425,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
         className={`flex flex-wrap items-center justify-center gap-x-[0.3em] gap-y-1 w-full max-w-xl mx-auto text-center py-1 select-text tracking-tight ${
           className || "text-xl sm:text-2xl font-medium leading-relaxed"
         } ${
-          activeStyle === "calm_breathe" ? "motion-safe:animate-calm-float" : ""
+          activeStyle === "calm_breathe" ? "animate-calm-float" : ""
         }`}
       >
           {words.map((word, idx) => {
@@ -459,7 +459,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
                 key={`${idx}-${word}`}
                 {...anim}
                 className={`inline-block ${
-                  activeStyle === "ambient_shimmer" ? "motion-safe:animate-shimmer-sweep" : ""
+                  activeStyle === "ambient_shimmer" ? "animate-shimmer-sweep" : ""
                 } ${isHighlighted ? "font-bold" : textPrimary}`}
                 style={
                   isHighlighted
@@ -486,7 +486,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
         className={`w-full max-w-xl mx-auto text-center py-1 select-text ${
-          activeStyle === "calm_breathe" ? "motion-safe:animate-calm-float" : ""
+          activeStyle === "calm_breathe" ? "animate-calm-float" : ""
         }`}
       >
         <p
@@ -725,7 +725,7 @@ export const KineticStateBadge: React.FC<KineticStateBadgeProps> = ({
       <span className="relative flex h-2 w-2">
         {pulse && (
           <span
-            className="motion-safe:animate-ping absolute inline-flex h-full w-full rounded-full opacity-75"
+            className="animate-ping absolute inline-flex h-full w-full rounded-full opacity-75"
             style={{ backgroundColor: theme.primary }}
           />
         )}

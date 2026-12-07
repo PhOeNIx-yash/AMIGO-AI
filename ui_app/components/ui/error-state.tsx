@@ -11,7 +11,7 @@ export function ShimmerLabel({
 }: ComponentProps<"span"> & { active?: boolean }) {
   return (
     <span
-      className={cn(active && "shimmer motion-reduce:animate-none", className)}
+      className={cn(active && "shimmer", className)}
       {...props}
     />
   );
@@ -42,12 +42,12 @@ export function ErrorState({
         key="retrying"
         role="status"
         className={cn(
-          "fade-in animate-in flex w-full max-w-sm items-center gap-2.5 text-sm duration-300 motion-reduce:animate-none",
+          "fade-in animate-in flex w-full max-w-sm items-center gap-2.5 text-sm duration-300",
           className,
         )}
         {...props}
       >
-        <RefreshCwIcon className="text-muted-foreground size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+        <RefreshCwIcon className="text-muted-foreground size-3.5 shrink-0 animate-spin" />
         <ShimmerLabel className="text-muted-foreground relative inline-block">
           Retrying
         </ShimmerLabel>
@@ -61,7 +61,7 @@ export function ErrorState({
       key="error"
       role="alert"
       className={cn(
-        "fade-in animate-in flex w-full max-w-sm items-start gap-2.5 rounded-2xl bg-red-500/[0.06] px-4 py-3 text-sm duration-300 motion-reduce:animate-none dark:bg-red-500/10",
+        "fade-in animate-in flex w-full max-w-sm items-start gap-2.5 rounded-2xl bg-red-500/[0.06] px-4 py-3 text-sm duration-300 dark:bg-red-500/10",
         className,
       )}
       {...props}

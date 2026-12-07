@@ -299,13 +299,6 @@ input[type="search"]::-webkit-search-results-decoration {
   will-change: stroke-dashoffset;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .laser-beam-stream {
-    animation: none;
-    stroke-dasharray: none;
-  }
-}
-
 @theme inline {
   --font-heading: var(--font-sans);
   --font-sans: 'Geist Variable', sans-serif;

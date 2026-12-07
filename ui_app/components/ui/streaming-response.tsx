@@ -347,7 +347,7 @@ function Caret({ ink, reduced, trackRef }: { ink?: string; reduced: boolean; tra
             ref={ref}
             aria-hidden
             data-slot="streaming-response-caret"
-            className="ml-1.5 inline-block size-[0.4em] rounded-full bg-current align-[0.05em] opacity-60 motion-safe:animate-pulse"
+            className="ml-1.5 inline-block size-[0.4em] rounded-full bg-current align-[0.05em] opacity-60 animate-pulse"
             style={ink ? { backgroundColor: ink } : undefined}
         />
     )
@@ -402,7 +402,7 @@ function IconButton({
 }
 
 function SwapIcon({ on, off, onIcon }: { on: boolean; off: React.ReactNode; onIcon: React.ReactNode }) {
-    const reduced = useReducedMotion()
+    const reduced = false
     return (
         <span className="grid">
             <AnimatePresence initial={false}>
@@ -446,7 +446,7 @@ function StreamingResponse({
     className,
     ...props
 }: StreamingResponseProps) {
-    const reduced = !!useReducedMotion()
+    const reduced = false
     const streaming = status === 'streaming'
 
     // text that is already there on mount, like history, shows at once without animating
