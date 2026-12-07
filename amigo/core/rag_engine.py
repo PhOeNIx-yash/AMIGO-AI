@@ -3,6 +3,8 @@ Pure Memvid (Rust Tantivy) RAG & Working Memory Engine for Amigo Voice Assistant
 Zero ChromaDB, zero vector/embedding bloat, zero hardcoded stopword/phrase lists.
 """
 
+from __future__ import annotations
+
 import atexit
 import collections
 import copy
@@ -43,8 +45,9 @@ _RE_PDF_ADJACENT = re.compile(r"([A-Z0-9]{2,})([A-Z][a-z]+)")
 _RE_CHUNK_WHITESPACE = re.compile(r"\s+")
 _RE_CHUNK_SENTENCES = re.compile(r"(?<=[.!?])\s+")
 _RE_MARKDOWN_HEADERS = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
-_RE_WORDS = re.compile(r"\b[\w'-]{2,}\b", re.UNICODE)
+_RE_WORDS = re.compile(r"[^\W_]+(?:['_-][^\W_]+)*", re.UNICODE)
 _RE_PARAGRAPH_SPLIT = re.compile(r"(?:\r?\n){2,}")
+_RE_TANTIVY_SPECIAL = re.compile(r'([+\-!(){}[\]^"~*?:\\/])')
 
 # ── Paths & Constants ──────────────────────────────────────────
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +61,11 @@ def _is_excluded_project_path(path: str | None) -> bool:
         return False
     p_real = os.path.realpath(os.path.abspath(str(path))).lower()
     return p_real == _PROJECT_ROOT_REAL or p_real.startswith(_PROJECT_ROOT_REAL + os.sep)
+
+
+def _normalize_path_for_compare(path: str) -> str:
+    norm = os.path.realpath(os.path.abspath(path))
+    return norm.lower() if os.name == "nt" else norm
 
 
 RAG_DATA_DIR = os.path.join(_PROJECT_ROOT, "rag_data")
@@ -93,6 +101,7 @@ MAX_VOICE_CONTEXT_CHARS = 3500
 MAX_FILE_SIZE = 50 * 1024 * 1024
 CHUNK_SIZE = 950
 CHUNK_OVERLAP = 180
+_ACTIVE_STATE_TTL_SECONDS = 1800.0
 
 # ── Runtime State & Locks ──────────────────────────────────────
 _mv_instance: memvid_sdk.Memvid | None = None
@@ -100,13 +109,13 @@ _mv_lock = threading.RLock()
 _initialized = False
 _init_error: Exception | None = None
 
-# Live Memvid corpus document-frequency tracker for IDF calculation
+# Live Memvid corpus document-frequency tracker for dynamic IDF
 _idf_lock = threading.Lock()
-_token_doc_freq: collections.Counter = collections.Counter()
+_token_doc_freq: collections.Counter[str] = collections.Counter()
 _total_tracked_frames: int = 0
 _corpus_bootstrapped: bool = False
 
-_profile_cache: dict | None = None
+_profile_cache: dict[str, Any] | None = None
 _profile_mtime: float = 0.0
 _profile_last_check: float = 0.0
 _profile_lock = threading.Lock()
@@ -116,10 +125,11 @@ _state_lock = threading.Lock()
 _BUFFER_MAX = 15
 _conversation_buffer: collections.deque | None = None
 _all_conversations_cache: collections.deque | None = None
-_conv_cache_lock = threading.Lock()
+_conv_cache_lock = threading.RLock()
 
-_SEARCH_CACHE: collections.OrderedDict[str, tuple[float, list[dict]]] = collections.OrderedDict()
+_SEARCH_CACHE: collections.OrderedDict[str, tuple[float, list[dict[str, Any]]]] = collections.OrderedDict()
 _SEARCH_CACHE_TTL = 60.0
+_SEARCH_CACHE_MAX = 256
 _SEARCH_CACHE_LOCK = threading.Lock()
 
 _EXTRACTED_TEXT_CACHE_TTL = 120.0
@@ -128,8 +138,8 @@ _EXTRACTED_TEXT_MAX_CHARS = 200 * 1024
 _extracted_text_cache: collections.OrderedDict[tuple[str, float], tuple[float, str]] = collections.OrderedDict()
 _extracted_text_lock = threading.Lock()
 
-_FRAME_CACHE: collections.OrderedDict[str, tuple[float, dict]] = collections.OrderedDict()
-_FRAME_CACHE_MAX = 256
+_FRAME_CACHE: collections.OrderedDict[str, tuple[float, dict[str, Any]]] = collections.OrderedDict()
+_FRAME_CACHE_MAX = 512
 _FRAME_CACHE_TTL = 180.0
 _frame_cache_lock = threading.Lock()
 
@@ -141,7 +151,20 @@ _stats_cache_time: float = 0.0
 _STATS_CACHE_TTL = 30.0
 _stats_lock = threading.Lock()
 
+_executor_lock = threading.Lock()
 _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="AmigoMemvid")
+_executor_shutdown = False
+
+
+def _submit_bg(fn, *args, **kwargs):
+    """Safely submit background work even if shutdown has started."""
+    with _executor_lock:
+        if _executor_shutdown:
+            return None
+        try:
+            return _executor.submit(fn, *args, **kwargs)
+        except RuntimeError:
+            return None
 
 
 def _clear_frame_cache() -> None:
@@ -149,7 +172,7 @@ def _clear_frame_cache() -> None:
         _FRAME_CACHE.clear()
 
 
-def _get_cached_frame(mv: Any, uri: str) -> dict:
+def _get_cached_frame(mv: Any, uri: str) -> dict[str, Any]:
     if not uri:
         return {}
     now = time.monotonic()
@@ -186,6 +209,27 @@ def _invalidate_user_facts_cache() -> None:
         _user_facts_cache = None
 
 
+def _is_dense_script_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0x0900 <= cp <= 0x0D7F      # Indic scripts
+        or 0x4E00 <= cp <= 0x9FFF   # CJK Unified Ideographs
+        or 0x3040 <= cp <= 0x30FF   # Kana
+        or 0xAC00 <= cp <= 0xD7AF   # Hangul
+        or 0x0600 <= cp <= 0x06FF   # Arabic
+    )
+
+
+def _extract_words(text: str) -> list[str]:
+    if not text:
+        return []
+    out: list[str] = []
+    for tok in _RE_WORDS.findall(text):
+        if len(tok) >= 2 or any(_is_dense_script_char(c) for c in tok):
+            out.append(tok)
+    return out
+
+
 _VALID_MEMORY_SOURCES = {"user-stated", "inferred", "correction"}
 
 
@@ -202,6 +246,22 @@ def _unquote_meta(val: Any, default: Any = "") -> Any:
                 return s.strip('"')
         return s
     return val
+
+
+def _parse_age_days(timestamp: str | None, now: datetime.datetime | None = None) -> float | None:
+    if not timestamp:
+        return None
+    try:
+        ts_str = str(_unquote_meta(timestamp, "")).strip().replace("Z", "+00:00")
+        if not ts_str:
+            return None
+        parsed = datetime.datetime.fromisoformat(ts_str)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone().replace(tzinfo=None)
+        ref_now = now or datetime.datetime.now()
+        return max(0.0, (ref_now - parsed).total_seconds() / 86400.0)
+    except Exception:
+        return None
 
 
 def _normalize_memory_source(source: str | None, category: str = "") -> str:
@@ -243,19 +303,8 @@ def _compute_memory_decay(
     else:
         half_life_days, floor = 180.0, 0.45
 
-    recency_factor = 1.0
-    if timestamp:
-        try:
-            ts_str = str(_unquote_meta(timestamp, "")).strip().replace("Z", "+00:00")
-            parsed = datetime.datetime.fromisoformat(ts_str)
-            if parsed.tzinfo is not None:
-                parsed = parsed.astimezone().replace(tzinfo=None)
-            ref_now = now or datetime.datetime.now()
-            age_days = max(0.0, (ref_now - parsed).total_seconds() / 86400.0)
-            recency_factor = max(floor, 0.5 ** (age_days / half_life_days))
-        except Exception:
-            recency_factor = 1.0
-
+    age_days = _parse_age_days(timestamp, now=now)
+    recency_factor = max(floor, 0.5 ** (age_days / half_life_days)) if age_days is not None else 1.0
     return round(max(0.05, min(1.0, conf * imp * recency_factor)), 4)
 
 
@@ -263,7 +312,7 @@ def _get_user_facts_records() -> list[dict[str, Any]]:
     global _user_facts_cache
     with _user_facts_lock:
         if _user_facts_cache is not None:
-            return _user_facts_cache
+            return [dict(r) for r in _user_facts_cache]
 
         records: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -278,7 +327,11 @@ def _get_user_facts_records() -> list[dict[str, Any]]:
                     f.get("source") if isinstance(f, dict) else None,
                     cat,
                 )
-                conf = float(f.get("confidence", _default_confidence_for_source(src))) if isinstance(f, dict) else _default_confidence_for_source(src)
+                conf = (
+                    float(f.get("confidence", _default_confidence_for_source(src)))
+                    if isinstance(f, dict)
+                    else _default_confidence_for_source(src)
+                )
                 ts = str(f.get("timestamp") or "") if isinstance(f, dict) else ""
                 clean = txt.strip().strip('"')
                 if clean and clean.lower() not in seen:
@@ -301,46 +354,44 @@ def _get_user_facts_records() -> list[dict[str, Any]]:
                 st = mv.stats() if hasattr(mv, "stats") else {}
                 total = int(st.get("active_frame_count") or st.get("frame_count") or 100)
                 timeline = mv.timeline(limit=total) or []
-                for item in timeline:
-                    preview = item.get("preview") or ""
-                    if "user_fact" in preview or "tags: user_fact" in preview or "Fact: " in preview:
-                        uri = item.get("uri")
-                        if uri:
-                            frame_data = _get_cached_frame(mv, uri)
-                            if "user_fact" in (frame_data.get("tags") or []):
-                                meta = frame_data.get("extra_metadata") or {}
-                                raw_fact = meta.get("fact")
-                                if raw_fact:
-                                    try:
-                                        fact = json.loads(raw_fact)
-                                    except Exception:
-                                        fact = raw_fact
-                                else:
-                                    fact = frame_data.get("text") or ""
-                                clean = str(fact).strip().strip('"')
-                                if clean and clean.lower() not in seen:
-                                    seen.add(clean.lower())
-                                    cat = str(_unquote_meta(meta.get("category"), "user_profile"))
-                                    imp = float(_unquote_meta(meta.get("importance"), 1.0))
-                                    src = _normalize_memory_source(meta.get("source"), cat)
-                                    raw_conf = _unquote_meta(meta.get("confidence"), None)
-                                    conf = float(raw_conf) if raw_conf is not None and raw_conf != "" else _default_confidence_for_source(src)
-                                    ts = str(_unquote_meta(meta.get("timestamp") or frame_data.get("created_at"), ""))
-                                    fid = item.get("frame_id") or frame_data.get("frame_id") or uri
-                                    records.append({
-                                        "id": str(fid),
-                                        "text": clean,
-                                        "category": cat,
-                                        "importance": imp,
-                                        "confidence": max(0.0, min(1.0, conf)),
-                                        "source": src,
-                                        "timestamp": ts,
-                                    })
+            for item in timeline:
+                uri = item.get("uri")
+                if not uri:
+                    continue
+                frame_data = _get_cached_frame(mv, uri)
+                if "user_fact" not in (frame_data.get("tags") or []):
+                    continue
+                meta = frame_data.get("extra_metadata") or {}
+                raw_fact = meta.get("fact")
+                fact = _unquote_meta(raw_fact, "") if raw_fact else (frame_data.get("text") or "")
+                clean = str(fact).strip().strip('"')
+                if clean and clean.lower() not in seen:
+                    seen.add(clean.lower())
+                    cat = str(_unquote_meta(meta.get("category"), "user_profile"))
+                    imp = float(_unquote_meta(meta.get("importance"), 1.0))
+                    src = _normalize_memory_source(meta.get("source"), cat)
+                    raw_conf = _unquote_meta(meta.get("confidence"), None)
+                    conf = (
+                        float(raw_conf)
+                        if raw_conf is not None and raw_conf != ""
+                        else _default_confidence_for_source(src)
+                    )
+                    ts = str(_unquote_meta(meta.get("timestamp") or frame_data.get("created_at"), ""))
+                    fid = item.get("frame_id") if item.get("frame_id") is not None else (frame_data.get("frame_id") or uri)
+                    records.append({
+                        "id": str(fid),
+                        "text": clean,
+                        "category": cat,
+                        "importance": imp,
+                        "confidence": max(0.0, min(1.0, conf)),
+                        "source": src,
+                        "timestamp": ts,
+                    })
         except Exception as e:
             logger.debug("[Memvid] Error loading user facts: %s", e)
 
         _user_facts_cache = records
-        return _user_facts_cache
+        return [dict(r) for r in _user_facts_cache]
 
 
 def _search_user_facts_in_memory(query: str, effective_query: str = "", top_k: int = 3) -> list[dict[str, Any]]:
@@ -413,7 +464,7 @@ def _record_frame_tokens(text: str) -> None:
     global _total_tracked_frames, _token_doc_freq
     if not text:
         return
-    unique_tokens = set(_RE_WORDS.findall(text.lower()))
+    unique_tokens = {w.lower() for w in _extract_words(text)}
     if not unique_tokens:
         return
     with _idf_lock:
@@ -539,7 +590,7 @@ def init_memvid() -> memvid_sdk.Memvid:
                 mv = memvid_sdk.create(MEMVID_PATH, enable_lex=True)
             _mv_instance = mv
             _initialized = True
-            _executor.submit(_bootstrap_idf_from_memvid, mv)
+            _submit_bg(_bootstrap_idf_from_memvid, mv)
             return mv
         except Exception as e:
             logger.error("[Memvid] Failed to initialize: %s", e)
@@ -590,10 +641,12 @@ def commit() -> None:
 def _token_specificity(token: str, context_text: str = "") -> float:
     """
     Compute token specificity in [0.0, 1.0] using live Memvid corpus IDF and morphology.
-    Zero hardcoded stopwords.
+    Zero hardcoded stopwords; supports dense scripts (Indic/CJK/Arabic/Hangul).
     """
     low = token.lower()
-    if len(low) < 2:
+    has_dense = any(_is_dense_script_char(c) for c in token)
+    effective_len = int(len(low) * 2.2) if has_dense else len(low)
+    if effective_len < 2:
         return 0.0
 
     is_context_all_caps = bool(context_text and context_text.isupper())
@@ -602,7 +655,7 @@ def _token_specificity(token: str, context_text: str = "") -> float:
     is_acronym = len(token) >= 2 and token.isupper() and not is_context_all_caps
     is_mixed = not token.isupper() and not token.islower() and any(c.isupper() for c in token[1:])
 
-    morph_score = min(0.85, 0.20 + 0.06 * max(0, len(low) - 3))
+    morph_score = min(0.85, 0.20 + 0.06 * max(0, effective_len - 3))
     if has_digit or is_acronym or is_mixed or has_sep:
         morph_score = max(morph_score, 0.90)
 
@@ -616,18 +669,18 @@ def _token_specificity(token: str, context_text: str = "") -> float:
             max_idf = math.log(1.0 + (n_frames + 0.5) / 0.5)
             idf_norm = min(1.0, max(0.05, raw_idf / max(1.0, max_idf)))
         else:
-            idf_norm = 0.78 if (len(low) >= 3 or has_digit or is_acronym) else 0.25
+            idf_norm = 0.78 if (effective_len >= 3 or has_digit or is_acronym) else 0.25
         return round(0.68 * idf_norm + 0.32 * morph_score, 4)
 
     return round(morph_score, 4)
 
 
 def _format_tantivy_query(query: str) -> str:
-    """Build a safe Tantivy lexical query string without dropping domain keywords."""
+    """Build a safe Tantivy lexical query string without boolean-operator syntax collisions."""
     q = query.strip()
     if not q:
         return ""
-    words = _RE_WORDS.findall(q)
+    words = _extract_words(q)
     if not words:
         return ""
 
@@ -638,13 +691,14 @@ def _format_tantivy_query(query: str) -> str:
         if low in seen:
             continue
         seen.add(low)
-        scored.append((_token_specificity(w, context_text=q), w))
+        scored.append((_token_specificity(w, context_text=q), low))
 
     max_w = max((w for w, _ in scored), default=0.5)
     cutoff = min(0.32, max_w * 0.45)
     target_words = [tok for w, tok in scored if w >= cutoff] or [tok for _, tok in scored]
 
-    escaped = [re.sub(r'([+\-!(){}[\]^"~*?:\\/])', r"\\\1", w) for w in target_words]
+    # Lowercase tokens prevent bare AND/OR/NOT Tantivy boolean-operator syntax errors
+    escaped = [_RE_TANTIVY_SPECIAL.sub(r"\\\1", w) for w in target_words]
     return " OR ".join(escaped)
 
 
@@ -656,12 +710,12 @@ def _evaluate_lexical_match(query: str, frame_text: str) -> tuple[float, float, 
     if not query or not frame_text:
         return 0.0, 0.0, 0.0
 
-    query_tokens = _RE_WORDS.findall(query)
+    query_tokens = _extract_words(query)
     if not query_tokens:
         return 0.0, 0.0, 0.0
 
     doc_lower = frame_text.lower()
-    doc_tokens = set(_RE_WORDS.findall(doc_lower))
+    doc_tokens = {w.lower() for w in _extract_words(doc_lower)}
     if not doc_tokens:
         return 0.0, 0.0, 0.0
 
@@ -701,7 +755,7 @@ def _evaluate_lexical_match(query: str, frame_text: str) -> tuple[float, float, 
     top_m = sum(w * m for w, m in token_scores[:top_n])
     salient_coverage = top_m / top_w if top_w > 1e-6 else 0.0
 
-    q_seq = [t.lower() for t in query_tokens if len(t) >= 2]
+    q_seq = [t.lower() for t in query_tokens if len(t) >= 2 or any(_is_dense_script_char(c) for c in t)]
     phrase_bonus = 0.0
     if len(q_seq) >= 2:
         bigrams = [f"{q_seq[i]} {q_seq[i + 1]}" for i in range(len(q_seq) - 1)]
@@ -718,7 +772,7 @@ def _evaluate_lexical_match(query: str, frame_text: str) -> tuple[float, float, 
 #  3. User Profile & Active Session State
 # ═══════════════════════════════════════════════════════════════
 
-def _default_profile() -> dict:
+def _default_profile() -> dict[str, Any]:
     return {
         "identity": {"name": "", "role": ""},
         "ui_settings": {},
@@ -728,18 +782,18 @@ def _default_profile() -> dict:
     }
 
 
-def load_profile() -> dict:
+def load_profile() -> dict[str, Any]:
     global _profile_cache, _profile_mtime, _profile_last_check
     now = time.time()
-    if _profile_cache is not None and (now - _profile_last_check < 5.0):
-        return _profile_cache
-    _profile_last_check = now
-
-    current_mtime = os.path.getmtime(PROFILE_FILE) if os.path.exists(PROFILE_FILE) else 0.0
-    if _profile_cache is not None and current_mtime <= _profile_mtime:
-        return _profile_cache
-
     with _profile_lock:
+        if _profile_cache is not None and (now - _profile_last_check < 5.0):
+            return copy.deepcopy(_profile_cache)
+        _profile_last_check = now
+
+        current_mtime = os.path.getmtime(PROFILE_FILE) if os.path.exists(PROFILE_FILE) else 0.0
+        if _profile_cache is not None and current_mtime <= _profile_mtime:
+            return copy.deepcopy(_profile_cache)
+
         if os.path.exists(PROFILE_FILE):
             try:
                 with open(PROFILE_FILE, "r", encoding="utf-8") as f:
@@ -750,20 +804,20 @@ def load_profile() -> dict:
                         loaded.setdefault(k, v)
                     _profile_cache = loaded
                     _profile_mtime = current_mtime
-                    return _profile_cache
+                    return copy.deepcopy(_profile_cache)
             except Exception:
                 pass
         _profile_cache = _default_profile()
         _profile_mtime = current_mtime
-        return _profile_cache
+        return copy.deepcopy(_profile_cache)
 
 
-def _persist_profile_sync(profile_snapshot: dict) -> None:
+def _persist_profile_sync(profile_snapshot: dict[str, Any]) -> None:
     global _profile_mtime
     with _profile_lock:
         for attempt in range(3):
             try:
-                tmp = PROFILE_FILE + ".tmp"
+                tmp = f"{PROFILE_FILE}.{threading.get_ident()}.tmp"
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(profile_snapshot, f, indent=2)
                 os.replace(tmp, PROFILE_FILE)
@@ -775,24 +829,41 @@ def _persist_profile_sync(profile_snapshot: dict) -> None:
                 time.sleep(0.05)
 
 
-def save_profile(profile: dict) -> None:
-    global _profile_cache
+def save_profile(profile: dict[str, Any]) -> None:
+    global _profile_cache, _profile_last_check
     snapshot = copy.deepcopy(profile)
-    _profile_cache = snapshot
-    _executor.submit(_persist_profile_sync, copy.deepcopy(snapshot))
+    with _profile_lock:
+        _profile_cache = snapshot
+        _profile_last_check = time.time()
+    _submit_bg(_persist_profile_sync, copy.deepcopy(snapshot))
 
 
-_ACTIVE_STATE: dict[str, Any] = {
-    "current_media": None,
-    "active_app": {"name": "", "timestamp": None},
-    "last_search": {"query": "", "timestamp": None},
-    "active_subject": {"name": "", "category": "", "timestamp": None},
-    "active_file": {"path": "", "name": "", "timestamp": None},
-}
+def _default_active_state() -> dict[str, Any]:
+    return {
+        "current_media": None,
+        "active_app": {"name": "", "timestamp": None},
+        "last_search": {"query": "", "timestamp": None},
+        "active_subject": {"name": "", "category": "", "timestamp": None},
+        "active_file": {"path": "", "name": "", "timestamp": None},
+    }
 
 
-def get_active_state(clean_expired: bool = False) -> dict:
+_ACTIVE_STATE: dict[str, Any] = _default_active_state()
+
+
+def get_active_state(clean_expired: bool = False) -> dict[str, Any]:
     with _state_lock:
+        if clean_expired:
+            now = datetime.datetime.now()
+            for slot, val in list(_ACTIVE_STATE.items()):
+                if not isinstance(val, dict):
+                    continue
+                age_days = _parse_age_days(val.get("timestamp"), now=now)
+                if age_days is not None and (age_days * 86400.0) > _ACTIVE_STATE_TTL_SECONDS:
+                    if slot == "current_media":
+                        _ACTIVE_STATE[slot] = None
+                    else:
+                        _ACTIVE_STATE[slot] = {k: (None if k == "timestamp" else "") for k in val}
         return copy.deepcopy(_ACTIVE_STATE)
 
 
@@ -804,6 +875,7 @@ def update_active_state(slot: str, data: dict | list | None) -> None:
             if isinstance(data, list):
                 data = data[:5]
             elif isinstance(data, dict) and "items" in data and isinstance(data["items"], list):
+                data = dict(data)
                 data["items"] = data["items"][:5]
         if data is None:
             if slot == "current_media":
@@ -824,13 +896,13 @@ def update_active_state(slot: str, data: dict | list | None) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════
-#  4. Context-Aware Follow-Up Resolution
+#  4. Context-Aware Follow-Up Resolution (Zero Hardcoding)
 # ═══════════════════════════════════════════════════════════════
 
 def _extract_salient_terms(text: str, max_terms: int = 5) -> list[str]:
     if not text:
         return []
-    tokens = _RE_WORDS.findall(text)
+    tokens = _extract_words(text)
     if not tokens:
         return []
 
@@ -839,7 +911,7 @@ def _extract_salient_terms(text: str, max_terms: int = 5) -> list[str]:
 
     for idx, t in enumerate(tokens):
         low = t.lower()
-        if len(low) < 2 or low.isdigit() or low in seen:
+        if low.isdigit() or low in seen:
             continue
         seen.add(low)
 
@@ -863,17 +935,37 @@ def _extract_salient_terms(text: str, max_terms: int = 5) -> list[str]:
     return [item[2] for item in top_selected]
 
 
+def _has_explicit_entity_anchor(tokens: list[str], raw_query: str) -> bool:
+    """
+    Determine without hardcoded word lists whether a query already names a specific entity,
+    identifier, or rare corpus term (as opposed to an underspecified follow-up).
+    """
+    if len(tokens) >= 6:
+        return True
+    for idx, tok in enumerate(tokens):
+        if any(c.isdigit() for c in tok):
+            return True
+        if any(c in tok for c in ("_", "-", ".")):
+            return True
+        if idx > 0 and tok[0].isupper() and not raw_query.isupper():
+            return True
+        if len(tok) >= 2 and tok.isupper() and not raw_query.isupper():
+            return True
+        if _token_specificity(tok, context_text=raw_query) >= 0.72:
+            return True
+    return False
+
+
 def resolve_contextual_query(query: str, conversation_history: list[dict] | None = None) -> str:
     """Augments underspecified follow-up queries with salient entities from recent turns or active state."""
     if not query or not query.strip():
         return ""
     clean_q = query.strip()
-    tokens = _RE_WORDS.findall(clean_q)
+    tokens = _extract_words(clean_q)
     if not tokens:
         return clean_q
 
-    salient_now = _extract_salient_terms(clean_q, max_terms=4)
-    if len(salient_now) >= 1:
+    if _has_explicit_entity_anchor(tokens, clean_q):
         return clean_q
 
     context_terms: list[str] = []
@@ -883,7 +975,7 @@ def resolve_contextual_query(query: str, conversation_history: list[dict] | None
         prev_source = f"{prev_turn.get('user') or ''} {prev_turn.get('assistant') or ''}".strip()
         context_terms = _extract_salient_terms(prev_source, max_terms=3)
 
-    state_snap = get_active_state()
+    state_snap = get_active_state(clean_expired=True)
     if not context_terms:
         subj = (state_snap.get("active_subject") or {}).get("name") or ""
         if subj:
@@ -912,7 +1004,7 @@ def expand_query(query: str, conversation_history: list | None = None) -> list[s
 
 
 # ═══════════════════════════════════════════════════════════════
-#  5. Memvid Tantivy Search & Precision Scoring
+#  5. Memvid Tantivy Search, Okapi BM25 Fusion & MMR Reranking
 # ═══════════════════════════════════════════════════════════════
 
 def clear_search_cache() -> None:
@@ -924,12 +1016,108 @@ def _is_conversational_filler(query: str) -> bool:
     if not query or not query.strip():
         return True
     clean = query.strip()
-    tokens = _RE_WORDS.findall(clean)
+    tokens = _extract_words(clean)
     if not tokens:
         return True
-    if len(tokens) == 1 and len(tokens[0]) <= 2 and not any(ch in clean for ch in ("?", "!", "$", "%")):
-        return True
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if any(_is_dense_script_char(c) for c in tok):
+            return False
+        if len(tok) <= 2 and not any(ch in clean for ch in ("?", "!", "$", "%")):
+            return True
     return False
+
+
+def _matches_metadata_filter(meta: dict[str, Any], metadata_filter: dict[str, Any]) -> bool:
+    for fk, fv in metadata_filter.items():
+        if fk not in meta:
+            return False
+        mv = meta[fk]
+        if fk == "filepath" and isinstance(mv, str) and isinstance(fv, str):
+            if _normalize_path_for_compare(mv) != _normalize_path_for_compare(fv):
+                return False
+        elif mv != fv:
+            return False
+    return True
+
+
+def _apply_pool_bm25_and_mmr(
+    candidates: list[dict[str, Any]],
+    query: str,
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """
+    Fuse candidate-pool Okapi BM25 with Tantivy + IDF lexical scores and
+    apply Maximal Marginal Relevance (MMR) deduplication so top_k results
+    deliver maximum distinct evidence.
+    """
+    if not candidates:
+        return []
+
+    q_tokens = _extract_words(query)
+    q_weights = {t.lower(): _token_specificity(t, context_text=query) for t in q_tokens}
+    q_weights = {k: v for k, v in q_weights.items() if v >= 0.15}
+
+    doc_tok_lists: list[list[str]] = []
+    doc_tok_sets: list[set[str]] = []
+    df_pool: collections.Counter[str] = collections.Counter()
+
+    for cand in candidates:
+        toks = [w.lower() for w in _extract_words(cand.get("text") or "")]
+        doc_tok_lists.append(toks)
+        tset = set(toks)
+        doc_tok_sets.append(tset)
+        for tok in tset:
+            df_pool[tok] += 1
+
+    num_docs = len(candidates)
+    avg_dl = sum(len(t) for t in doc_tok_lists) / max(1, num_docs)
+    k1, b = 1.5, 0.75
+
+    pool_bm25: list[float] = []
+    max_bm25 = 0.0
+    for toks in doc_tok_lists:
+        dl = len(toks)
+        tf_counts = collections.Counter(toks)
+        val = 0.0
+        for q_tok, prior_w in q_weights.items():
+            tf = tf_counts.get(q_tok, 0)
+            if tf <= 0:
+                continue
+            df = df_pool.get(q_tok, 0)
+            idf = math.log(1.0 + (num_docs - df + 0.5) / (df + 0.5))
+            tf_norm = (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl))))
+            val += (0.4 + idf) * prior_w * tf_norm
+        pool_bm25.append(val)
+        if val > max_bm25:
+            max_bm25 = val
+
+    indexed: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, cand in enumerate(candidates):
+        base_score = float(cand.get("score") or 0.0)
+        norm_pool = (pool_bm25[idx] / max_bm25) if max_bm25 > 0 else 0.0
+        blended = round(min(1.0, max(0.0, 0.82 * base_score + 0.18 * norm_pool)), 4)
+        cand["score"] = blended
+        indexed.append((blended, idx, cand))
+
+    indexed.sort(key=lambda x: (x[0], float(x[2].get("raw_score") or 0.0)), reverse=True)
+
+    # MMR diversity filter: suppress near-duplicate overlapping chunks (Jaccard > 0.78)
+    selected: list[dict[str, Any]] = []
+    selected_sets: list[set[str]] = []
+    for _, idx, cand in indexed:
+        tset = doc_tok_sets[idx]
+        if tset and any(
+            (len(tset & prev) / max(1, len(tset | prev))) > 0.78
+            for prev in selected_sets
+        ):
+            continue
+        selected.append(cand)
+        selected_sets.append(tset)
+        if len(selected) >= top_k:
+            break
+
+    return selected
 
 
 def search(
@@ -943,7 +1131,7 @@ def search(
     **kwargs,
 ) -> list[dict[str, Any]]:
     """
-    Search the Memvid capsule using Tantivy BM25 + live IDF lexical verification.
+    Search the Memvid capsule using Tantivy BM25 + live IDF lexical verification + MMR reranking.
     """
     if skip_rag or not query or not query.strip() or _is_conversational_filler(query):
         return []
@@ -962,7 +1150,7 @@ def search(
     effective_query = resolve_contextual_query(query, conversation_history)
 
     cache_key = (
-        f"{effective_query.lower()}::{sorted(target_collections)}::{top_k}::"
+        f"{query.strip().lower()}::{effective_query.lower()}::{sorted(target_collections)}::{top_k}::"
         f"{json.dumps(metadata_filter or {}, sort_keys=True)}"
     )
     now = time.monotonic()
@@ -970,36 +1158,54 @@ def search(
         if cache_key in _SEARCH_CACHE:
             cached_time, cached_results = _SEARCH_CACHE[cache_key]
             if now - cached_time < _SEARCH_CACHE_TTL:
-                return cached_results
+                _SEARCH_CACHE.move_to_end(cache_key)
+                return copy.deepcopy(cached_results)
+            _SEARCH_CACHE.pop(cache_key, None)
 
-    hits = []
-    tantivy_q = _format_tantivy_query(effective_query)
-    if tantivy_q:
+    hits: list[dict[str, Any]] = []
+    mv = None
+    target_tags = {
+        _COLLECTION_TO_TAG[col]
+        for col in target_collections
+        if col in _COLLECTION_TO_TAG
+    } or set(_TAG_TO_COLLECTION.keys())
+
+    tantivy_queries = []
+    tq_eff = _format_tantivy_query(effective_query)
+    if tq_eff:
+        tantivy_queries.append(tq_eff)
+    if effective_query != query.strip():
+        tq_orig = _format_tantivy_query(query)
+        if tq_orig and tq_orig not in tantivy_queries:
+            tantivy_queries.append(tq_orig)
+
+    if tantivy_queries:
         try:
             mv = init_memvid()
-            target_tags = {
-                _COLLECTION_TO_TAG[col]
-                for col in target_collections
-                if col in _COLLECTION_TO_TAG
-            } or set(_TAG_TO_COLLECTION.keys())
-
             if _mv_lock.acquire(timeout=1.0):
                 try:
-                    res = mv.find(tantivy_q, k=min(100, max(top_k * 10, 50)))
-                    hits = res.get("hits") or []
-                except Exception as e:
-                    logger.debug("[Memvid] Search note on '%s': %s", tantivy_q, e)
-                    hits = []
+                    fetch_k = min(100, max(top_k * 10, 50))
+                    seen_uris: set[str] = set()
+                    for tq in tantivy_queries:
+                        try:
+                            res = mv.find(tq, k=fetch_k)
+                            for h in (res.get("hits") or []):
+                                uri = str(h.get("uri") or "")
+                                if uri and uri in seen_uris:
+                                    continue
+                                if uri:
+                                    seen_uris.add(uri)
+                                hits.append(h)
+                        except Exception as e:
+                            logger.debug("[Memvid] Search note on '%s': %s", tq, e)
                 finally:
                     _mv_lock.release()
             else:
                 logger.debug("[Memvid] Search skipped Memvid lock wait (background commit in progress)")
-                hits = []
         except Exception as e:
             logger.error("[Memvid] Cannot search, init failed: %s", e)
             if USER_FACTS not in target_collections:
                 return []
-            hits = []
     elif USER_FACTS not in target_collections:
         return []
 
@@ -1035,19 +1241,23 @@ def search(
 
         meta: dict[str, Any] = {}
         uri = hit.get("uri")
-        if uri:
+        if uri and mv is not None:
             try:
                 frame_data = _get_cached_frame(mv, uri)
                 for k, v in (frame_data.get("extra_metadata") or {}).items():
-                    try:
-                        meta[k] = json.loads(v)
-                    except Exception:
-                        meta[k] = v
+                    meta[k] = _unquote_meta(v, v)
+                    if isinstance(meta[k], str) and meta[k].startswith(("{", "[")):
+                        try:
+                            meta[k] = json.loads(meta[k])
+                        except Exception:
+                            pass
+                    elif k in ("chunk_index", "total_chunks") and isinstance(meta[k], str) and meta[k].isdigit():
+                        meta[k] = int(meta[k])
             except Exception:
                 pass
 
         if metadata_filter and isinstance(metadata_filter, dict):
-            if any(fk in meta and meta[fk] != fv for fk, fv in metadata_filter.items()):
+            if not _matches_metadata_filter(meta, metadata_filter):
                 continue
         if col_name == DOCUMENTS and _is_excluded_project_path(meta.get("filepath")):
             continue
@@ -1066,13 +1276,9 @@ def search(
             combined *= 0.65
 
         if col_name == CONVERSATIONS:
-            ts_str = meta.get("timestamp")
-            if isinstance(ts_str, str) and ts_str:
-                try:
-                    age_days = max(0.0, (now_dt - datetime.datetime.fromisoformat(ts_str)).total_seconds() / 86400.0)
-                    combined *= 0.82 + 0.18 * (0.5 ** (age_days / 14.0))
-                except Exception:
-                    pass
+            age_days = _parse_age_days(meta.get("timestamp"), now=now_dt)
+            if age_days is not None:
+                combined *= 0.82 + 0.18 * (0.5 ** (age_days / 14.0))
 
         calibrated_score = round(min(1.0, max(0.0, combined)), 4)
 
@@ -1093,6 +1299,9 @@ def search(
     if USER_FACTS in target_collections:
         user_facts_candidates = _search_user_facts_in_memory(query, effective_query=effective_query, top_k=top_k)
         for cand in user_facts_candidates:
+            if metadata_filter and isinstance(metadata_filter, dict):
+                if not _matches_metadata_filter(cand.get("metadata") or {}, metadata_filter):
+                    continue
             cand_text = (cand.get("text") or "").strip()
             if not cand_text:
                 continue
@@ -1101,55 +1310,52 @@ def search(
             if cand_norm not in deduped or cand_score > float(deduped[cand_norm].get("score") or 0.0):
                 deduped[cand_norm] = cand
 
-    results = sorted(
-        deduped.values(),
-        key=lambda x: (float(x.get("score") or 0.0), float(x.get("raw_score") or 0.0)),
-        reverse=True,
-    )
-    final_results = results[:top_k]
+    final_results = _apply_pool_bm25_and_mmr(list(deduped.values()), effective_query, top_k=top_k)
 
     with _SEARCH_CACHE_LOCK:
-        _SEARCH_CACHE[cache_key] = (now, final_results)
-        if len(_SEARCH_CACHE) > 200:
+        _SEARCH_CACHE[cache_key] = (now, copy.deepcopy(final_results))
+        _SEARCH_CACHE.move_to_end(cache_key)
+        while len(_SEARCH_CACHE) > _SEARCH_CACHE_MAX:
             _SEARCH_CACHE.popitem(last=False)
 
     return final_results
 
 
-def search_documents(query: str, top_k: int = 5) -> list[dict]:
+def search_documents(query: str, top_k: int = 5) -> list[dict[str, Any]]:
     return search(query, target_collections=[DOCUMENTS], top_k=top_k)
 
 
-def search_memory(query: str, top_k: int = 5) -> list[dict]:
+def search_memory(query: str, top_k: int = 5) -> list[dict[str, Any]]:
     return search(query, target_collections=[CONVERSATIONS, USER_FACTS], top_k=top_k)
 
 
-def search_emails_rag(query: str, top_k: int = 5) -> list[dict]:
+def search_emails_rag(query: str, top_k: int = 5) -> list[dict[str, Any]]:
     return search(query, target_collections=[EMAILS], top_k=top_k)
 
 
-def search_calendar_rag(query: str, top_k: int = 5) -> list[dict]:
+def search_calendar_rag(query: str, top_k: int = 5) -> list[dict[str, Any]]:
     return search(query, target_collections=[CALENDAR], top_k=top_k)
 
 
-def search_all(query: str, top_k: int = 5) -> list[dict]:
+def search_all(query: str, top_k: int = 5) -> list[dict[str, Any]]:
     return search(query, target_collections=ALL_COLLECTIONS, top_k=top_k)
 
 
-def search_files_by_context(query: str, top_k: int = 10) -> list[dict]:
+def search_files_by_context(query: str, top_k: int = 10) -> list[dict[str, Any]]:
     results = search_documents(query, top_k=top_k * 3)
     seen: set[str] = set()
-    unique: list[dict] = []
+    unique: list[dict[str, Any]] = []
     for r in results:
         if not _is_chunk_grounded(r, floor=0.38):
             continue
         fp = r.get("metadata", {}).get("filepath", "")
-        if fp and not _is_excluded_project_path(fp) and fp not in seen:
-            seen.add(fp)
+        fp_key = _normalize_path_for_compare(fp) if fp else ""
+        if fp and not _is_excluded_project_path(fp) and fp_key not in seen:
+            seen.add(fp_key)
             unique.append({
                 "filepath": fp,
                 "filename": r["metadata"].get("filename", os.path.basename(fp)),
-                "file_type": r["metadata"].get("file_type", ""),
+                "file_type": r["metadata"].get("file_type") or os.path.splitext(fp)[1].lower(),
                 "score": r["score"],
                 "preview": r["text"][:200],
             })
@@ -1158,13 +1364,14 @@ def search_files_by_context(query: str, top_k: int = 10) -> list[dict]:
     return unique
 
 
-def debug_search(query: str, target_collections: list[str] | None = None, top_k: int = 10, **kwargs) -> dict:
+def debug_search(query: str, target_collections: list[str] | None = None, top_k: int = 10, **kwargs) -> dict[str, Any]:
     t0 = time.perf_counter()
+    resolved = resolve_contextual_query(query)
     results = search(query, target_collections=target_collections, top_k=top_k, **kwargs)
     return {
         "query": query,
-        "resolved_query": resolve_contextual_query(query),
-        "tantivy_query": _format_tantivy_query(resolve_contextual_query(query)),
+        "resolved_query": resolved,
+        "tantivy_query": _format_tantivy_query(resolved),
         "target_collections": target_collections or [DOCUMENTS, USER_FACTS, CONVERSATIONS],
         "top_k": top_k,
         "count": len(results),
@@ -1179,7 +1386,7 @@ def debug_search(query: str, target_collections: list[str] | None = None, top_k:
 #  6. Anti-Pollution Context Gatekeeper & Builders
 # ═══════════════════════════════════════════════════════════════
 
-def _is_chunk_grounded(r: dict, floor: float = 0.34) -> bool:
+def _is_chunk_grounded(r: dict[str, Any], floor: float = 0.34) -> bool:
     """
     Strict lexical & specificity gatekeeper so ungrounded Memvid frames
     never pollute the LLM prompt.
@@ -1272,7 +1479,7 @@ def build_rag_context(
 
                 total_chars += len(chunk_text)
 
-    state_snap = get_active_state()
+    state_snap = get_active_state(clean_expired=True)
     active_fp = str((state_snap.get("active_file") or {}).get("path") or "")
     if (
         not any("[From document" in p for p in parts)
@@ -1424,7 +1631,8 @@ def build_file_context(filepath: str, question: str, max_chars: int = 2500) -> s
     if not os.path.exists(filepath):
         return ""
     try:
-        if os.path.getsize(filepath) > MAX_FILE_SIZE or os.path.getsize(filepath) == 0:
+        size = os.path.getsize(filepath)
+        if size > MAX_FILE_SIZE or size == 0:
             return ""
     except OSError:
         return ""
@@ -1480,12 +1688,13 @@ def get_file_summary_context(filepath: str) -> str:
 
 def _ensure_buffer() -> collections.deque:
     global _conversation_buffer
-    if _conversation_buffer is not None:
+    with _conv_cache_lock:
+        if _conversation_buffer is not None:
+            return _conversation_buffer
+        _conversation_buffer = collections.deque(maxlen=_BUFFER_MAX)
+        for item in load_profile().get("recent_conversations", [])[-_BUFFER_MAX:]:
+            _conversation_buffer.append(item)
         return _conversation_buffer
-    _conversation_buffer = collections.deque(maxlen=_BUFFER_MAX)
-    for item in load_profile().get("recent_conversations", [])[-_BUFFER_MAX:]:
-        _conversation_buffer.append(item)
-    return _conversation_buffer
 
 
 def _calculate_importance(user_msg: str, assistant_msg: str, base_importance: float) -> float:
@@ -1534,10 +1743,10 @@ def add_conversation(
     }
     if url:
         turn_item["url"] = url
-    buf = _ensure_buffer()
-    buf.append(turn_item)
 
     with _conv_cache_lock:
+        buf = _ensure_buffer()
+        buf.append(turn_item)
         if _all_conversations_cache is not None:
             _all_conversations_cache.append(turn_item)
 
@@ -1579,22 +1788,22 @@ def add_conversation(
         except Exception as e:
             logger.debug("[Memvid] Background conv persist note: %s", e)
 
-    _executor.submit(_bg_persist)
+    _submit_bg(_bg_persist)
 
 
-def get_recent_conversations(count: int = 4) -> list[dict]:
-    return list(_ensure_buffer())[-count:]
+def get_recent_conversations(count: int = 4) -> list[dict[str, Any]]:
+    with _conv_cache_lock:
+        return list(_ensure_buffer())[-count:]
 
 
-def get_all_conversations(limit: int = 200) -> list[dict]:
+def get_all_conversations(limit: int = 200) -> list[dict[str, Any]]:
     global _all_conversations_cache
     with _conv_cache_lock:
         if _all_conversations_cache is not None:
             return list(_all_conversations_cache)[-limit:]
-
-    buf = list(_ensure_buffer())
-    if buf:
-        return buf[-limit:]
+        buf = list(_ensure_buffer())
+        if len(buf) >= limit:
+            return buf[-limit:]
 
     try:
         mv = init_memvid()
@@ -1602,39 +1811,42 @@ def get_all_conversations(limit: int = 200) -> list[dict]:
             st = mv.stats() if hasattr(mv, "stats") else {}
             total = int(st.get("active_frame_count") or st.get("frame_count") or 100)
             timeline = mv.timeline(limit=total) or []
-            items = []
-            for item in timeline:
-                preview = item.get("preview") or ""
-                if "tags: conversation" in preview:
-                    uri = item.get("uri")
-                    if uri:
-                        try:
-                            frame_data = _get_cached_frame(mv, uri)
-                            meta = frame_data.get("extra_metadata") or {}
-                            items.append({
-                                "user": meta.get("user_msg", ""),
-                                "assistant": meta.get("assistant_msg", ""),
-                                "tool": meta.get("tool", "chat"),
-                                "timestamp": meta.get("timestamp", ""),
-                                "importance": float(meta.get("importance", 1.0)),
-                            })
-                        except Exception:
-                            pass
+        items: list[dict[str, Any]] = []
+        for item in timeline:
+            uri = item.get("uri")
+            if not uri:
+                continue
+            try:
+                frame_data = _get_cached_frame(mv, uri)
+                if "conversation" not in (frame_data.get("tags") or []):
+                    continue
+                meta = frame_data.get("extra_metadata") or {}
+                items.append({
+                    "user": _unquote_meta(meta.get("user_msg"), ""),
+                    "assistant": _unquote_meta(meta.get("assistant_msg"), ""),
+                    "tool": _unquote_meta(meta.get("tool"), "chat"),
+                    "timestamp": _unquote_meta(meta.get("timestamp"), ""),
+                    "importance": float(_unquote_meta(meta.get("importance"), 1.0)),
+                })
+            except Exception:
+                pass
         if items:
             with _conv_cache_lock:
                 _all_conversations_cache = collections.deque(items, maxlen=200)
             return items[-limit:]
     except Exception:
         pass
-    return []
+    return buf[-limit:]
 
 
-def get_important_conversations(min_importance: float = 0.7, limit: int = 20) -> list[dict]:
-    return [c for c in _ensure_buffer() if c.get("importance", 1.0) >= min_importance][-limit:]
+def get_important_conversations(min_importance: float = 0.7, limit: int = 20) -> list[dict[str, Any]]:
+    with _conv_cache_lock:
+        return [c for c in _ensure_buffer() if c.get("importance", 1.0) >= min_importance][-limit:]
 
 
 def summarize_conversation_history(max_turns: int = 50) -> str:
-    recent = list(_ensure_buffer())[-max_turns:]
+    with _conv_cache_lock:
+        recent = list(_ensure_buffer())[-max_turns:]
     if not recent:
         return ""
     counts = collections.Counter(t.get("tool", "chat") for t in recent if t.get("tool", "chat") != "chat")
@@ -1649,13 +1861,14 @@ def invalidate_conversations_cache() -> None:
 
 def clear_conversations() -> None:
     global _conversation_buffer, _all_conversations_cache
-    _conversation_buffer = collections.deque(maxlen=_BUFFER_MAX)
     with _conv_cache_lock:
+        _conversation_buffer = collections.deque(maxlen=_BUFFER_MAX)
         _all_conversations_cache = collections.deque(maxlen=200)
 
     with _state_lock:
-        for slot in _ACTIVE_STATE:
-            _ACTIVE_STATE[slot] = None if slot == "current_media" else {k: "" for k in _ACTIVE_STATE[slot]}
+        _ACTIVE_STATE.clear()
+        _ACTIVE_STATE.update(_default_active_state())
+
     clear_search_cache()
     _clear_frame_cache()
     _invalidate_stats_cache()
@@ -1671,10 +1884,11 @@ def clear_conversations() -> None:
             total = int(st.get("active_frame_count") or st.get("frame_count") or 100)
             for item in (mv.timeline(limit=total) or []):
                 fid = item.get("frame_id")
-                if fid is None:
+                uri = item.get("uri")
+                if fid is None or not uri:
                     continue
                 try:
-                    f = mv.frame(item.get("uri"))
+                    f = mv.frame(uri)
                     if "conversation" in (f.get("tags") or []):
                         mv.remove(fid)
                 except Exception:
@@ -1702,9 +1916,8 @@ def add_user_fact(
     now_iso = datetime.datetime.now().isoformat()
 
     records = _get_user_facts_records()
-    with _user_facts_lock:
-        if any(r["text"].lower() == clean_fact.lower() for r in records):
-            return "existing"
+    if any(r["text"].lower() == clean_fact.lower() for r in records):
+        return "existing"
 
     try:
         mv = init_memvid()
@@ -1854,7 +2067,6 @@ def update_user_memory(
             try:
                 mv.remove(int(mid))
             except Exception:
-                # Fallback: locate frame_id by URI/text if mid wasn't numeric
                 st = mv.stats() if hasattr(mv, "stats") else {}
                 total = int(st.get("active_frame_count") or st.get("frame_count") or 100)
                 for item in (mv.timeline(limit=total) or []):
@@ -1876,6 +2088,7 @@ def update_user_memory(
                 },
             )
             commit()
+        _record_frame_tokens(new_text)
         _invalidate_user_facts_cache()
         _clear_frame_cache()
         _invalidate_stats_cache()
@@ -1962,10 +2175,11 @@ def clear_user_facts() -> None:
             total = int(st.get("active_frame_count") or st.get("frame_count") or 100)
             for item in (mv.timeline(limit=total) or []):
                 fid = item.get("frame_id")
-                if fid is None:
+                uri = item.get("uri")
+                if fid is None or not uri:
                     continue
                 try:
-                    f = mv.frame(item.get("uri"))
+                    f = mv.frame(uri)
                     if "user_fact" in (f.get("tags") or []):
                         mv.remove(fid)
                 except Exception:
@@ -1977,7 +2191,7 @@ def clear_user_facts() -> None:
 
 
 def clear_all_memory() -> None:
-    global _mv_instance, _total_tracked_frames, _corpus_bootstrapped
+    global _mv_instance, _initialized, _total_tracked_frames, _corpus_bootstrapped
     clear_conversations()
     clear_user_facts()
     _clear_frame_cache()
@@ -1987,18 +2201,16 @@ def clear_all_memory() -> None:
         _total_tracked_frames = 0
         _corpus_bootstrapped = False
     with _mv_lock:
+        _reset_memvid()
         try:
             if os.path.exists(MEMVID_PATH):
                 os.remove(MEMVID_PATH)
-        except Exception:
-            pass
-        try:
-            from amigo.core.rag_indexer import FILE_HASHES_PATH
-            if os.path.exists(FILE_HASHES_PATH):
-                os.remove(FILE_HASHES_PATH)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("[Memvid] Could not remove old capsule: %s", e)
+        _delete_file_hashes()
+        os.makedirs(RAG_DATA_DIR, exist_ok=True)
         _mv_instance = memvid_sdk.create(MEMVID_PATH, enable_lex=True)
+        _initialized = True
     clear_search_cache()
 
 
@@ -2171,7 +2383,7 @@ def _extract_pptx_enhanced(filepath: str) -> str:
     prs = Presentation(filepath)
     slides = []
     for i, slide in enumerate(prs.slides):
-        s_parts = [f"## Slide {i+1}"]
+        s_parts = [f"## Slide {i + 1}"]
         for shape in slide.shapes:
             if shape.has_text_frame:
                 s_parts.extend(p.text.strip() for p in shape.text_frame.paragraphs if p.text.strip())
@@ -2288,8 +2500,7 @@ def remove_document(filepath: str, commit_changes: bool = True) -> int:
     """Remove all existing Memvid document frames matching a canonical filepath so re-indexing never duplicates chunks."""
     if not filepath:
         return 0
-    canonical_path = os.path.realpath(os.path.abspath(filepath))
-    target_norm = canonical_path.lower()
+    target_norm = _normalize_path_for_compare(filepath)
     removed = 0
     try:
         mv = init_memvid()
@@ -2310,11 +2521,8 @@ def remove_document(filepath: str, commit_changes: bool = True) -> int:
                     meta = frame_data.get("extra_metadata") or {}
                     raw_fp = meta.get("filepath")
                     if raw_fp:
-                        try:
-                            fp_val = json.loads(raw_fp)
-                        except Exception:
-                            fp_val = raw_fp
-                        if os.path.realpath(os.path.abspath(str(fp_val))).lower() == target_norm:
+                        fp_val = _unquote_meta(raw_fp, raw_fp)
+                        if _normalize_path_for_compare(str(fp_val)) == target_norm:
                             mv.remove(fid)
                             removed += 1
                 except Exception:
@@ -2348,6 +2556,7 @@ def add_document_chunk(
         metadata = {
             "filepath": filepath,
             "filename": filename,
+            "file_type": os.path.splitext(filename)[1].lower(),
             "chunk_index": chunk_index,
             "total_chunks": total_chunks,
         }
@@ -2405,8 +2614,9 @@ def index_document(filepath: str) -> bool:
 
     try:
         remove_document(canonical_path, commit_changes=False)
+        written = 0
         for i, chunk in enumerate(chunks):
-            add_document_chunk(
+            fid = add_document_chunk(
                 filepath=canonical_path,
                 filename=filename,
                 chunk_index=i,
@@ -2414,6 +2624,10 @@ def index_document(filepath: str) -> bool:
                 total_chunks=len(chunks),
                 commit=False,
             )
+            if fid is not None:
+                written += 1
+        if written == 0:
+            return False
         commit()
         clear_search_cache()
         _invalidate_stats_cache()
@@ -2485,7 +2699,7 @@ def index_calendar_event(subject: str, start: str, end: str, location: str = "",
 # ═══════════════════════════════════════════════════════════════
 
 def extract_user_profile_updates(user_query: str, remember: str = "", profile_updates: dict | None = None) -> None:
-    """Persist structured profile updates or explicit LLM-extracted facts without hardcoded English regexes."""
+    """Persist structured profile updates or explicit LLM-extracted facts without hardcoded regexes."""
     profile = load_profile()
     identity = profile.setdefault("identity", {"name": "", "role": ""})
     preferences = profile.setdefault("preferences", {})
@@ -2524,6 +2738,11 @@ def get_user_profile_prompt(query: str = "", semantic_search: bool = True) -> st
         parts.append(f"User's name: {name} (address them naturally only when appropriate).")
     if city := profile.get("preferences", {}).get("favorite_city"):
         parts.append(f"User's location: {city}.")
+    for fact in (profile.get("user_profile", {}).get("custom_facts") or [])[:10]:
+        fact_txt = (fact.get("text") or fact.get("fact") or "") if isinstance(fact, dict) else str(fact or "")
+        fact_txt = fact_txt.strip()
+        if fact_txt:
+            parts.append(f"Saved user fact: {fact_txt}")
 
     if semantic_search and query and not _is_conversational_filler(query):
         try:
@@ -2547,19 +2766,19 @@ def get_user_profile_prompt(query: str = "", semantic_search: bool = True) -> st
 
 
 def get_active_context_prompt() -> str:
-    state = get_active_state()
+    state = get_active_state(clean_expired=True)
     parts: list[str] = []
     if last_link := state.get("last_link"):
-        if u := last_link.get("url"):
+        if isinstance(last_link, dict) and (u := last_link.get("url")):
             t = last_link.get("title") or "Website Link"
             parts.append(f"Active Link: {u} ({t})")
     if media := state.get("current_media"):
-        if title := media.get("title") or media.get("query"):
+        if isinstance(media, dict) and (title := media.get("title") or media.get("query")):
             parts.append(f"Playing: '{title}' on {media.get('platform', 'YouTube')}")
-    if app := state.get("active_app", {}).get("name"):
+    if app := (state.get("active_app") or {}).get("name"):
         parts.append(f"Active App: {app}")
     if active_f := state.get("active_file"):
-        if fname := active_f.get("name"):
+        if isinstance(active_f, dict) and (fname := active_f.get("name")):
             parts.append(f"Active File: {fname}")
     return f"[PC Environment State: {' | '.join(parts)}]" if parts else ""
 
@@ -2583,33 +2802,32 @@ def get_index_stats() -> dict[str, int]:
                 with _stats_lock:
                     _stats_cache = counts
                     _stats_cache_time = now
-                return counts
-
+                return dict(counts)
             timeline = mv.timeline(limit=total) or []
-            for item in timeline:
-                preview = item.get("preview") or ""
-                preview_low = preview.lower()
-                matched = False
-                for col, tag in _COLLECTION_TO_TAG.items():
-                    t_low = tag.lower()
-                    if (
-                        f"tags: {t_low}" in preview_low
-                        or f"tags: [{t_low}" in preview_low
-                        or f"'{t_low}'" in preview_low
-                        or f'"{t_low}"' in preview_low
-                    ):
-                        counts[col] += 1
-                        matched = True
-                        break
-                if not matched:
-                    uri = item.get("uri")
-                    if uri:
-                        frame_data = _get_cached_frame(mv, uri)
-                        tags = frame_data.get("tags") or []
-                        for col, tag in _COLLECTION_TO_TAG.items():
-                            if tag in tags:
-                                counts[col] += 1
-                                break
+
+        for item in timeline:
+            preview_low = (item.get("preview") or "").lower()
+            matched = False
+            for col, tag in _COLLECTION_TO_TAG.items():
+                t_low = tag.lower()
+                if (
+                    f"tags: {t_low}" in preview_low
+                    or f"tags: [{t_low}" in preview_low
+                    or f"'{t_low}'" in preview_low
+                    or f'"{t_low}"' in preview_low
+                ):
+                    counts[col] += 1
+                    matched = True
+                    break
+            if not matched:
+                uri = item.get("uri")
+                if uri:
+                    frame_data = _get_cached_frame(mv, uri)
+                    tags = frame_data.get("tags") or []
+                    for col, tag in _COLLECTION_TO_TAG.items():
+                        if tag in tags:
+                            counts[col] += 1
+                            break
     except Exception as e:
         logger.debug("[Memvid] Error reading stats: %s", e)
 
@@ -2619,7 +2837,7 @@ def get_index_stats() -> dict[str, int]:
     return dict(counts)
 
 
-def load_memory() -> dict:
+def load_memory() -> dict[str, Any]:
     profile = load_profile()
     return {
         "active_state": get_active_state(),
@@ -2634,7 +2852,7 @@ def load_memory() -> dict:
     }
 
 
-def save_memory(memory: dict) -> None:
+def save_memory(memory: dict[str, Any]) -> None:
     profile = load_profile()
     if isinstance(memory.get("ui_settings"), dict):
         profile["ui_settings"] = memory["ui_settings"]
@@ -2644,23 +2862,31 @@ def save_memory(memory: dict) -> None:
         if "preferences" in up:
             profile["preferences"] = up["preferences"]
 
-        existing_facts = set(f.lower() for f in get_all_user_facts())
-        new_facts_to_add: list[tuple[str, str, float]] = []
+        existing_facts = {f.lower() for f in get_all_user_facts()}
+        new_facts_to_add: list[tuple[str, str, float, str, float]] = []
         for fact in up.get("custom_facts", []):
             txt = fact.get("text", "") if isinstance(fact, dict) else str(fact)
             cat = fact.get("category", "custom") if isinstance(fact, dict) else "custom"
             imp = float(fact.get("importance", 1.0)) if isinstance(fact, dict) else 1.0
+            src = _normalize_memory_source(fact.get("source") if isinstance(fact, dict) else None, cat)
+            conf = (
+                float(fact.get("confidence", _default_confidence_for_source(src)))
+                if isinstance(fact, dict)
+                else _default_confidence_for_source(src)
+            )
             clean = txt.strip()
             if clean and clean.lower() not in existing_facts:
                 existing_facts.add(clean.lower())
-                new_facts_to_add.append((clean, cat, imp))
+                new_facts_to_add.append((clean, cat, imp, src, max(0.05, min(1.0, conf))))
 
         if new_facts_to_add:
             try:
                 mv = init_memvid()
+                added_records: list[dict[str, Any]] = []
+                now_iso = datetime.datetime.now().isoformat()
                 with _mv_lock:
-                    for clean, cat, imp in new_facts_to_add:
-                        mv.put(
+                    for clean, cat, imp, src, conf in new_facts_to_add:
+                        fid = mv.put(
                             title=f"Fact: {cat}",
                             text=clean,
                             tags=["user_fact", cat],
@@ -2668,15 +2894,26 @@ def save_memory(memory: dict) -> None:
                                 "category": cat,
                                 "fact": clean,
                                 "importance": imp,
-                                "timestamp": datetime.datetime.now().isoformat(),
+                                "confidence": conf,
+                                "source": src,
+                                "timestamp": now_iso,
                             },
                         )
+                        added_records.append({
+                            "id": str(fid),
+                            "text": clean,
+                            "category": cat,
+                            "importance": imp,
+                            "confidence": conf,
+                            "source": src,
+                            "timestamp": now_iso,
+                        })
                     commit()
-                for clean, cat, imp in new_facts_to_add:
-                    _record_frame_tokens(clean)
-                    with _user_facts_lock:
-                        if _user_facts_cache is not None:
-                            _user_facts_cache.append({"text": clean, "category": cat, "importance": imp})
+                for rec in added_records:
+                    _record_frame_tokens(rec["text"])
+                with _user_facts_lock:
+                    if _user_facts_cache is not None:
+                        _user_facts_cache.extend(added_records)
                 _invalidate_stats_cache()
                 clear_search_cache()
             except Exception as e:
@@ -2721,7 +2958,7 @@ def init_rag(background: bool = True) -> None:
             logger.error("[Memvid] Initialization failed: %s", e)
 
     if background:
-        _executor.submit(_worker)
+        _submit_bg(_worker)
     else:
         _worker()
         if _init_error:
@@ -2741,21 +2978,27 @@ def search_async(query: str, target_collections: list[str] | None = None, top_k:
         except Exception as e:
             if callback:
                 callback(RAGEngineError("Search failed", e))
-    _executor.submit(_task)
+    _submit_bg(_task)
 
 
 def flush_write_queues() -> None:
-    try:
-        _executor.shutdown(wait=True, cancel_futures=False)
-    except Exception:
-        pass
+    global _executor_shutdown
+    with _executor_lock:
+        if not _executor_shutdown:
+            _executor_shutdown = True
+            try:
+                _executor.shutdown(wait=True, cancel_futures=False)
+            except Exception:
+                pass
     try:
         _reset_memvid()
     except Exception:
         pass
-    if _profile_cache is not None:
+    with _profile_lock:
+        snapshot = copy.deepcopy(_profile_cache) if _profile_cache is not None else None
+    if snapshot is not None:
         try:
-            _persist_profile_sync(copy.deepcopy(_profile_cache))
+            _persist_profile_sync(snapshot)
         except Exception as e:
             logger.debug("[RAG] Flush profile persistence exception: %s", e)
 

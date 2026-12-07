@@ -424,8 +424,6 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
         animate={{ opacity: 1 }}
         className={`flex flex-wrap items-center justify-center gap-x-[0.3em] gap-y-1 w-full max-w-xl mx-auto text-center py-1 select-text tracking-tight ${
           className || "text-xl sm:text-2xl font-medium leading-relaxed"
-        } ${
-          activeStyle === "calm_breathe" ? "animate-calm-float" : ""
         }`}
       >
           {words.map((word, idx) => {
@@ -485,9 +483,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = ({
         initial={{ opacity: 0, y: 6, scale: 0.99 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-        className={`w-full max-w-xl mx-auto text-center py-1 select-text ${
-          activeStyle === "calm_breathe" ? "animate-calm-float" : ""
-        }`}
+        className="w-full max-w-xl mx-auto text-center py-1 select-text"
       >
         <p
           className={`tracking-tight whitespace-pre-wrap break-words ${
