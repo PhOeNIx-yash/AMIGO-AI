@@ -2389,7 +2389,8 @@ TOOL_DEFINITIONS = [
         "web_search",
         (
             "Search the web ONLY for live, real-time, or recent information (today's news, live scores, "
-            "current prices, recent releases, exact verbatim song lyrics/quotes, or explicit web search requests). "
+            "recent releases, exact verbatim song lyrics/quotes, or explicit web search requests). "
+            "Use stock_quote for live stock/share/crypto prices. "
             "Do NOT use for general knowledge, textbook concepts, definitions, math, coding, or multiple-choice questions."
         ),
         {
@@ -2406,8 +2407,8 @@ TOOL_DEFINITIONS = [
     ),
     _tool(
         "stock_quote",
-        "Fetch live price quote for a financial ticker or market asset.",
-        {"symbol": _p("string", "Ticker or asset symbol")},
+        "Fetch live stock/share price quote and chart data for any company, ticker, index, ETF, or crypto asset.",
+        {"symbol": _p("string", "Company name or ticker symbol")},
         ["symbol"],
     ),
     _tool(
@@ -2548,6 +2549,7 @@ _CORE_TOOL_NAMES = (
     "memory_recall",
     "system_status",
     "window_mgmt",
+    "stock_quote",
 )
 
 _TOOL_GROUPS: dict[str, tuple[str, ...]] = {

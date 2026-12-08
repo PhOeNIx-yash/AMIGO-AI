@@ -1,16 +1,44 @@
 {
-  "last_weather_check": 1796713901.855866,
-  "last_calendar_check": 1796714817.4123428,
-  "last_system_check": 1796715670.6160924,
+  "last_weather_check": 1796723551.8499207,
+  "last_calendar_check": 1796723551.8499207,
+  "last_system_check": 1796724408.5830731,
   "last_notification_time": 1795956366.5096862,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1796713901.855866,
-  "active_window_start": 1796715548.7862122,
-  "current_window_title": "amigo-main - Antigravity IDE - proactive_intelligence.py",
+  "last_hour_reset": 1796723551.8499207,
+  "active_window_start": 1796724215.0045626,
+  "current_window_title": "Amigo - Windows 11 Voice Assistant and 2 more pages - Personal - Microsoft\u200b Edge",
   "recent_suggestions": [],
   "learned_patterns": {},
-  "user_routines": {},
+  "user_routines": {
+    "1_13": {
+      "actions": {
+        "get_weather": 1,
+        "web_search": 2,
+        "chat": 1
+      },
+      "count": 4,
+      "common_action": "web_search"
+    },
+    "1_14": {
+      "actions": {
+        "stock_quote": 1,
+        "document_qa": 1,
+        "memory_recall": 2,
+        "chat": 2
+      },
+      "count": 6,
+      "common_action": "memory_recall"
+    },
+    "1_15": {
+      "actions": {
+        "chat": 6,
+        "find_file": 1
+      },
+      "count": 7,
+      "common_action": "chat"
+    }
+  },
   "dismissed_suggestions": [],
   "acknowledged_suggestions": []
 }

@@ -1677,7 +1677,7 @@ def rag_reindex_endpoint():
                 {
                     "is_indexing": False,
                     **st,
-                    "progress_percent": 100.0,
+                    "progress_percent": st.get("progress_percent", 100.0),
                     "current_file": "",
                 },
             )

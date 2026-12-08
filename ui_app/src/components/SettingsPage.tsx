@@ -259,8 +259,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     try {
       const stats = await fetchRagStatus();
       setRagStatus(stats);
-      if (stats.indexer?.is_indexing) setIsReindexing(true);
-      else if (!stats.is_indexing && !indexingProgress?.is_indexing) setIsReindexing(false);
+      if (stats.indexer?.is_indexing) {
+        setIsReindexing(true);
+        setIndexingProgress({
+          is_indexing: true,
+          percent: stats.indexer.progress_percent ?? 0,
+          current_file: stats.indexer.current_file || "",
+          status_message: stats.indexer.status_message,
+        });
+      } else if (!stats.is_indexing && !indexingProgress?.is_indexing) {
+        setIsReindexing(false);
+      }
     } catch {
     } finally {
       inFlightRagRef.current = false;
@@ -272,9 +281,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       const d = e.detail;
       if (d?.type !== "rag_indexing_progress") return;
       const isIdx = Boolean(d.is_indexing);
+      const computedPct =
+        isIdx && typeof d.files_total === "number" && d.files_total > 0 && typeof d.files_processed === "number"
+          ? Math.round((d.files_processed / d.files_total) * 1000) / 10
+          : d.progress_percent ?? 0;
       setIndexingProgress({
         is_indexing: isIdx,
-        percent: d.progress_percent ?? 0,
+        percent: computedPct,
         current_file: d.current_file || "",
         status_message: d.status_message,
       });
@@ -374,21 +387,53 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const handleAddMemory = async () => {
     const clean = newMemoryText.trim();
     if (clean.length < 3) return;
-    const updated = await addUserMemory({ text: clean, category: "custom", source: "user-stated", confidence: 0.95 });
-    setMemories(updated);
+    const tempId = `temp-${Date.now()}`;
+    const optimisticItem: UserMemoryItem = {
+      id: tempId,
+      text: clean,
+      category: "custom",
+      importance: 1.0,
+      confidence: 0.95,
+      source: "user-stated",
+      timestamp: new Date().toISOString(),
+      effective_weight: 0.95,
+    };
+    const prevMemories = memories;
     setNewMemoryText("");
+    setMemories((prev) => [optimisticItem, ...prev.filter((m) => m.text.toLowerCase() !== clean.toLowerCase())]);
+    try {
+      const updated = await addUserMemory({ text: clean, category: "custom", source: "user-stated", confidence: 0.95 });
+      setMemories(updated);
+    } catch {
+      setMemories(prevMemories);
+    }
   };
 
   const handleSaveMemoryEdit = async (id: string) => {
     const clean = editingMemoryText.trim();
     if (clean.length < 3) return;
-    const updated = await updateUserMemory(id, { text: clean, source: "user-stated" });
-    if (updated) setMemories((prev) => prev.map((m) => (m.id === id ? updated : m)));
+    const prevMemories = memories;
     setEditingMemoryId(null);
+    setMemories((prev) => prev.map((m) => (m.id === id ? { ...m, text: clean, source: "user-stated" } : m)));
+    try {
+      const updated = await updateUserMemory(id, { text: clean, source: "user-stated" });
+      if (updated) {
+        setMemories((prev) => prev.map((m) => (m.id === id ? updated : m)));
+      }
+    } catch {
+      setMemories(prevMemories);
+    }
   };
 
   const handleDeleteMemory = async (id: string) => {
-    if (await deleteUserMemory(id)) setMemories((prev) => prev.filter((m) => m.id !== id));
+    const prevMemories = memories;
+    setMemories((prev) => prev.filter((m) => m.id !== id));
+    try {
+      const ok = await deleteUserMemory(id);
+      if (!ok) setMemories(prevMemories);
+    } catch {
+      setMemories(prevMemories);
+    }
   };
 
   const handleResetToDefaults = () => {

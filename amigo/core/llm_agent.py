@@ -362,18 +362,29 @@ def get_clipboard_text() -> str | None:
 
 _turn_context_cache: tuple[float, tuple, str] | None = None
 _turn_context_lock = threading.Lock()
-_profile_prompt_cache: tuple[float, str] | None = None
+_profile_prompt_cache: tuple[float, int, str] | None = None
 _profile_prompt_lock = threading.Lock()
+
+
+def _current_profile_version() -> int:
+    fn = getattr(rag_engine, "get_profile_version", None)
+    if callable(fn):
+        try:
+            return int(fn())
+        except Exception:
+            return 0
+    return 0
 
 
 def _get_cached_user_profile() -> str:
     """Cache the non-semantic user profile prompt to avoid per-turn vector lookups."""
     global _profile_prompt_cache
     now = time.time()
+    ver = _current_profile_version()
     with _profile_prompt_lock:
         if _profile_prompt_cache is not None:
-            c_time, c_val = _profile_prompt_cache
-            if now - c_time < SETTINGS.profile_cache_ttl:
+            c_time, c_ver, c_val = _profile_prompt_cache
+            if c_ver == ver and (now - c_time < SETTINGS.profile_cache_ttl):
                 return c_val
     try:
         val = rag_engine.get_user_profile_prompt("", semantic_search=False) or ""
@@ -381,7 +392,7 @@ def _get_cached_user_profile() -> str:
         logger.debug("[Profile Cache] Failed to load profile prompt: %s", exc)
         val = ""
     with _profile_prompt_lock:
-        _profile_prompt_cache = (now, val)
+        _profile_prompt_cache = (now, ver, val)
     return val
 
 
@@ -398,6 +409,7 @@ def build_turn_runtime_context(
         web_context,
         doc_context,
         pending_confirmation.strip(),
+        _current_profile_version(),
     )
     fast_ttl = min(SETTINGS.turn_context_ttl, 4.0)
     with _turn_context_lock:

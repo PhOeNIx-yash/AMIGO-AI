@@ -76,15 +76,10 @@ CURATED_VOICES = {
 
 _VALID_SUPERTONIC_VOICES = frozenset({"F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"})
 
-_PROFILE_PATH = os.path.join(_PROJECT_ROOT, "amigo_profile.json")
-if not os.path.exists(_PROFILE_PATH):
-    _PROFILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "amigo_profile.json")
-
 _tts_lock = threading.Lock()
 _audio_device_lock = threading.RLock()
 _profile_lock = threading.Lock()
 _state_lock = threading.Lock()
-_profile_mtime_tts = 0.0
 
 _TTS_LANG = os.environ.get("AMIGO_TTS_LANG", "na").strip() or "na"
 
@@ -224,30 +219,26 @@ ACTIVE_VOICE = _get_default_voice()
 
 
 def sync_voice_from_profile() -> str:
-    global ACTIVE_VOICE, _profile_mtime_tts
+    global ACTIVE_VOICE
     default_voice = _get_default_voice()
     with _profile_lock:
         try:
-            if os.path.exists(_PROFILE_PATH):
-                mtime = os.path.getmtime(_PROFILE_PATH)
-                if mtime > _profile_mtime_tts:
-                    _profile_mtime_tts = mtime
-                    with open(_PROFILE_PATH, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                    if isinstance(data, dict):
-                        v = (
-                            (data.get("preferences") or {}).get("voice")
-                            or (data.get("ui_settings") or {}).get("voice")
-                            or ((data.get("user_profile") or {}).get("preferences") or {}).get("voice")
-                        )
-                        if v and isinstance(v, str):
-                            v_key = v.strip().lower()
-                            if v_key in CURATED_VOICES:
-                                ACTIVE_VOICE = v_key
-                                return ACTIVE_VOICE
-                            if default_voice != "none":
-                                ACTIVE_VOICE = default_voice
-                                return ACTIVE_VOICE
+            from amigo.core import rag_engine
+            data = rag_engine.load_profile()
+            if isinstance(data, dict):
+                v = (
+                    (data.get("preferences") or {}).get("voice")
+                    or (data.get("ui_settings") or {}).get("voice")
+                    or ((data.get("user_profile") or {}).get("preferences") or {}).get("voice")
+                )
+                if v and isinstance(v, str):
+                    v_key = v.strip().lower()
+                    if v_key in CURATED_VOICES:
+                        ACTIVE_VOICE = v_key
+                        return ACTIVE_VOICE
+                    if default_voice != "none":
+                        ACTIVE_VOICE = default_voice
+                        return ACTIVE_VOICE
         except Exception as e:
             logger.debug("[TTS] Voice profile sync note: %s", e)
         if (ACTIVE_VOICE == "none" or not ACTIVE_VOICE) and default_voice != "none":
@@ -259,7 +250,7 @@ sync_voice_from_profile()
 
 
 def set_voice(voice_name: str) -> str:
-    global ACTIVE_VOICE, _profile_mtime_tts
+    global ACTIVE_VOICE
     key = voice_name.lower().strip() if isinstance(voice_name, str) else ""
     default_voice = _get_default_voice()
 
@@ -271,39 +262,16 @@ def set_voice(voice_name: str) -> str:
             ACTIVE_VOICE = default_voice
             display_name = CURATED_VOICES.get(default_voice, {}).get("name", default_voice)
 
-        tmp_file = f"{_PROFILE_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
-            pdata = {}
-            if os.path.exists(_PROFILE_PATH):
-                with open(_PROFILE_PATH, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    if isinstance(loaded, dict):
-                        pdata = loaded
+            from amigo.core import rag_engine
+            pdata = rag_engine.load_profile()
+            if not isinstance(pdata, dict):
+                pdata = {}
             pdata.setdefault("preferences", {})["voice"] = ACTIVE_VOICE
             pdata.setdefault("ui_settings", {})["voice"] = ACTIVE_VOICE
-            pdata.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = ACTIVE_VOICE
-
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(pdata, f, indent=2)
-            os.replace(tmp_file, _PROFILE_PATH)
-            _profile_mtime_tts = os.path.getmtime(_PROFILE_PATH)
-
-            try:
-                from amigo.core import rag_engine
-                cache = getattr(rag_engine, "_profile_cache", None)
-                if isinstance(cache, dict):
-                    cache.setdefault("preferences", {})["voice"] = ACTIVE_VOICE
-                    cache.setdefault("ui_settings", {})["voice"] = ACTIVE_VOICE
-                    cache.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = ACTIVE_VOICE
-            except Exception:
-                pass
+            rag_engine.save_profile(pdata)
         except Exception as e:
             logger.debug("[TTS] Voice persistence note: %s", e)
-            try:
-                if os.path.exists(tmp_file):
-                    os.remove(tmp_file)
-            except OSError:
-                pass
 
     return display_name
 
