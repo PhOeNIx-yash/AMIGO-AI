@@ -1,9 +1,11 @@
 """
 RAG Background Indexer for Amigo Voice Assistant.
-Crawls user directories, deduplicates symlinked/OneDrive paths via canonical resolution,
-indexes new/modified files into the single-file Memvid memory capsule, cleans up deleted files,
-and periodically re-indexes on a background thread.
+Crawls user directories, deduplicates symlinked/OneDrive/nested paths via canonical resolution,
+indexes new/modified files into the single-file Memvid memory capsule, cleans up deleted files
+and folders, and watches directories in real time on a background thread.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -11,16 +13,81 @@ import logging
 import os
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 logger = logging.getLogger("amigo.rag_indexer")
 
+
+# ── Environment-Backed Configuration Helpers (Zero Hardcoding) ──
+def _env_str(name: str, default: str) -> str:
+    val = os.getenv(name)
+    return val.strip() if val and val.strip() else default
+
+
+def _env_int(name: str, default: int, min_val: int | None = None) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+        return max(min_val, val) if min_val is not None else val
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, min_val: float | None = None) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+        return max(min_val, val) if min_val is not None else val
+    except ValueError:
+        return default
+
+
+def _env_set(name: str, default: set[str]) -> set[str]:
+    raw = os.getenv(name)
+    if not raw or not raw.strip():
+        return set(default)
+    items = {item.strip().lower() for item in raw.split(",") if item.strip()}
+    return items or set(default)
+
+
+def _canonical_path(path: str) -> str:
+    return os.path.realpath(os.path.abspath(path))
+
+
+def _path_key(path: str) -> str:
+    canon = _canonical_path(path)
+    return canon.lower() if os.name == "nt" else canon
+
+
+def _is_same_or_inside(path_key: str, root_key: str) -> bool:
+    if not path_key or not root_key:
+        return False
+    return path_key == root_key or path_key.startswith(root_key + os.sep)
+
+
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.abspath(os.path.join(_BASE_DIR, "..", ".."))
-_PROJECT_ROOT_REAL = os.path.realpath(_PROJECT_ROOT).lower()
+_PROJECT_ROOT_KEY = _path_key(_PROJECT_ROOT)
 _HOME = os.path.expanduser("~")
 
-FILE_HASHES_PATH = os.path.join(_PROJECT_ROOT, "rag_data", "file_hashes.json")
+try:
+    from amigo.utils.common import is_excluded_project_path as _is_excluded_project_path
+except Exception:
+    def _is_excluded_project_path(path: str | None) -> bool:
+        if not path:
+            return False
+        try:
+            return _is_same_or_inside(_path_key(path), _PROJECT_ROOT_KEY)
+        except Exception:
+            return False
+
+
+_RAG_DATA_DIR = _env_str("AMIGO_RAG_DATA_DIR", os.path.join(_PROJECT_ROOT, "rag_data"))
+FILE_HASHES_PATH = _env_str("AMIGO_FILE_HASHES_PATH", os.path.join(_RAG_DATA_DIR, "file_hashes.json"))
 
 DEFAULT_SCAN_DIRS = [
     os.path.join(_HOME, "Documents"),
@@ -32,13 +99,76 @@ DEFAULT_SCAN_DIRS = [
     os.path.join(_HOME, "Downloads"),
 ]
 
-SKIP_DIRS = {
-    "node_modules", ".git", ".venv", "venv", "env", "envs", "__pycache__",
-    ".idea", ".vscode", ".cache", ".npm", ".nuget", "appdata", ".checkpoints",
-    "rag_data", "scratch", "dist", "build", ".next", ".turbo", "vendor", "target",
-    "bin", "obj", "packages", "site-packages", "temp", "tmp",
-    "models", ".models", "weights",
-}
+SKIP_DIRS = _env_set(
+    "AMIGO_INDEXER_SKIP_DIRS",
+    {
+        "node_modules", ".git", ".venv", "venv", "env", "envs", "__pycache__",
+        ".idea", ".vscode", ".cache", ".npm", ".nuget", "appdata", ".checkpoints",
+        "rag_data", "scratch", "dist", "build", ".next", ".turbo", "vendor", "target",
+        "bin", "obj", "packages", "site-packages", "temp", "tmp",
+        "models", ".models", "weights",
+    },
+)
+
+_DEFAULT_SUPPORTED_EXTENSIONS = _env_set(
+    "AMIGO_SUPPORTED_EXTENSIONS",
+    {".pdf", ".docx", ".txt", ".xlsx", ".csv", ".pptx", ".md"},
+)
+_DEFAULT_MIN_FILE_SIZE = _env_int("AMIGO_INDEXER_MIN_FILE_BYTES", 10, min_val=1)
+_DEFAULT_MAX_FILE_SIZE = _env_int("AMIGO_MAX_FILE_SIZE", 50 * 1024 * 1024, min_val=1024)
+_WATCH_DEBOUNCE_SECONDS = _env_float("AMIGO_INDEXER_DEBOUNCE_S", 1.5, min_val=0.2)
+_WATCH_MAX_RETRIES = _env_int("AMIGO_INDEXER_WATCH_RETRIES", 3, min_val=0)
+_PER_FILE_YIELD_SECONDS = _env_float("AMIGO_INDEXER_YIELD_S", 0.03, min_val=0.0)
+_HASH_FLUSH_EVERY = _env_int("AMIGO_INDEXER_HASH_FLUSH_EVERY", 10, min_val=1)
+
+
+def _is_file_readable(filepath: str) -> bool:
+    """Verify a file is not exclusively locked by another process (e.g., mid-save/download)."""
+    try:
+        with open(filepath, "rb") as f:
+            f.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def _configure_win32_kernel32():
+    """Return kernel32 with explicit 64-bit-safe argtypes and restypes."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+
+    kernel32.ReadDirectoryChangesW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+        wintypes.LPVOID,
+    ]
+    kernel32.ReadDirectoryChangesW.restype = wintypes.BOOL
+
+    kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    kernel32.CancelIoEx.restype = wintypes.BOOL
+
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    return kernel32, wintypes
 
 
 class RAGIndexer:
@@ -47,19 +177,27 @@ class RAGIndexer:
     def __init__(self, rag_engine=None):
         self._rag = rag_engine
         self._file_hashes: dict[str, str] = {}
-        self._is_indexing = False
+        self._hash_lock = threading.RLock()
+        self._file_op_lock = threading.RLock()
         self._index_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._watch_lock = threading.Lock()
+        self._win32_handles_lock = threading.Lock()
+
+        self._is_indexing = False
         self._daemon_thread: threading.Thread | None = None
         self._watcher_threads: list[threading.Thread] = []
         self._watcher_observer = None
-        self._win32_handles: list[int] = []
+        self._win32_handles: set[int] = set()
         self._watcher_backend: str = "polling"
-        self._watch_lock = threading.Lock()
-        self._watch_pending: dict[str, tuple[str, float]] = {}
+        # path_key -> (op, canonical_path, due_monotonic, retry_count)
+        self._watch_pending: dict[str, tuple[str, str, float, int]] = {}
+        self._rescan_due: float = 0.0
         self._stop_event = threading.Event()
-        self._stats = {
+        self._stats: dict[str, Any] = {
             "files_indexed": 0,
             "files_skipped": 0,
+            "files_errors": 0,
             "files_total": 0,
             "files_processed": 0,
             "files_left": 0,
@@ -67,116 +205,173 @@ class RAGIndexer:
             "current_file": "",
             "status_message": "Idle",
             "last_run": None,
-            "last_duration_seconds": 0,
+            "last_duration_seconds": 0.0,
             "is_indexing": False,
         }
         self._load_hashes()
 
+    def _get_hashes_path(self) -> str:
+        if self._rag and getattr(self._rag, "RAG_DATA_DIR", None):
+            env_override = os.getenv("AMIGO_FILE_HASHES_PATH", "").strip()
+            if env_override:
+                return env_override
+            return os.path.join(self._rag.RAG_DATA_DIR, "file_hashes.json")
+        return FILE_HASHES_PATH
+
+    def _get_rag_limits(self) -> tuple[set[str], int, int]:
+        exts = (
+            set(getattr(self._rag, "SUPPORTED_EXTENSIONS", None) or ())
+            or set(_DEFAULT_SUPPORTED_EXTENSIONS)
+        )
+        max_size = int(getattr(self._rag, "MAX_FILE_SIZE", _DEFAULT_MAX_FILE_SIZE) or _DEFAULT_MAX_FILE_SIZE)
+        min_size = _DEFAULT_MIN_FILE_SIZE
+        return exts, min_size, max_size
+
+    def _update_stats(self, **updates: Any) -> None:
+        with self._stats_lock:
+            self._stats.update(updates)
+
     def _load_hashes(self) -> None:
-        if os.path.exists(FILE_HASHES_PATH):
+        hashes_path = self._get_hashes_path()
+        loaded: dict[str, str] = {}
+        if os.path.exists(hashes_path):
             try:
-                with open(FILE_HASHES_PATH, "r", encoding="utf-8") as f:
+                with open(hashes_path, "r", encoding="utf-8") as f:
                     raw_hashes = json.load(f)
-                self._file_hashes = {
-                    os.path.realpath(os.path.abspath(k)): v for k, v in raw_hashes.items()
-                }
-            except Exception:
-                self._file_hashes = {}
-        else:
-            self._file_hashes = {}
+                if isinstance(raw_hashes, dict):
+                    loaded = {
+                        _path_key(k): str(v)
+                        for k, v in raw_hashes.items()
+                        if isinstance(k, str) and k.strip() and v is not None
+                    }
+            except Exception as e:
+                logger.debug("[Indexer] Hash load note: %s", e)
+        with self._hash_lock:
+            self._file_hashes = loaded
 
     def _save_hashes(self) -> None:
+        hashes_path = self._get_hashes_path()
         try:
-            os.makedirs(os.path.dirname(FILE_HASHES_PATH), exist_ok=True)
-            with open(FILE_HASHES_PATH, "w", encoding="utf-8") as f:
-                json.dump(self._file_hashes, f)
+            os.makedirs(os.path.dirname(hashes_path), exist_ok=True)
+            with self._hash_lock:
+                snapshot = dict(self._file_hashes)
+            tmp_path = f"{hashes_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(snapshot, f)
+                    f.flush()
+                os.replace(tmp_path, hashes_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
         except Exception as e:
             logger.debug("[Indexer] Hash save note: %s", e)
 
     def _file_hash(self, filepath: str) -> str:
         try:
-            canonical = os.path.realpath(os.path.abspath(filepath))
-            stat = os.stat(canonical)
-            key = f"{canonical}::{stat.st_mtime}::{stat.st_size}"
-            return hashlib.sha256(key.encode()).hexdigest()[:16]
+            key_path = _path_key(filepath)
+            stat = os.stat(_canonical_path(filepath))
+            sig = f"{key_path}::{stat.st_mtime_ns}::{stat.st_size}"
+            return hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
         except OSError:
             return ""
 
     def _file_changed(self, filepath: str) -> bool:
-        canonical = os.path.realpath(os.path.abspath(filepath))
-        current_hash = self._file_hash(canonical)
+        key = _path_key(filepath)
+        current_hash = self._file_hash(filepath)
         if not current_hash:
             return False
-        return self._file_hashes.get(canonical) != current_hash
+        with self._hash_lock:
+            return self._file_hashes.get(key) != current_hash
 
     def get_scan_directories(self) -> list[str]:
-        raw_dirs = []
+        raw_dirs: list[str] = []
+        used_custom = False
         if self._rag:
             try:
                 profile = self._rag.load_profile()
                 custom_dirs = profile.get("preferences", {}).get("rag_scan_dirs", [])
-                if custom_dirs:
-                    raw_dirs = [d for d in custom_dirs if os.path.isdir(d)]
+                if isinstance(custom_dirs, list) and custom_dirs:
+                    raw_dirs = [d for d in custom_dirs if isinstance(d, str) and os.path.isdir(d)]
+                    used_custom = bool(raw_dirs)
             except Exception:
                 pass
 
-        if not raw_dirs:
+        if not used_custom:
             raw_dirs = [d for d in DEFAULT_SCAN_DIRS if os.path.isdir(d)]
 
-        downloads = os.path.join(_HOME, "Downloads")
-        if os.path.isdir(downloads):
-            raw_dirs.append(downloads)
-
-        # Deduplicate directories that resolve to the same physical path (e.g. OneDrive junctions)
-        unique_dirs: list[str] = []
-        seen_real: set[str] = set()
+        # Deduplicate canonical paths (e.g., OneDrive junctions)
+        canon_dirs: list[tuple[str, str]] = []
+        seen_keys: set[str] = set()
         for d in raw_dirs:
-            real_d = os.path.realpath(os.path.abspath(d)).lower()
-            if real_d not in seen_real:
-                seen_real.add(real_d)
-                unique_dirs.append(os.path.realpath(os.path.abspath(d)))
+            canon = _canonical_path(d)
+            key = _path_key(canon)
+            if _is_excluded_project_path(canon):
+                continue
+            if key not in seen_keys:
+                seen_keys.add(key)
+                canon_dirs.append((key, canon))
 
-        return unique_dirs
+        # Prune subdirectories already covered by an ancestor scan directory
+        canon_dirs.sort(key=lambda pair: len(pair[0]))
+        pruned: list[str] = []
+        pruned_keys: list[str] = []
+        for key, canon in canon_dirs:
+            if any(_is_same_or_inside(key, ancestor) for ancestor in pruned_keys):
+                continue
+            pruned_keys.append(key)
+            pruned.append(canon)
+
+        return pruned
 
     def _discover_files(self, directories: list[str]) -> list[str]:
         files: list[str] = []
         seen_files: set[str] = set()
-
-        supported_exts = set()
-        max_size = 50 * 1024 * 1024
-        if self._rag and hasattr(self._rag, "SUPPORTED_EXTENSIONS"):
-            supported_exts = self._rag.SUPPORTED_EXTENSIONS
-            max_size = getattr(self._rag, "MAX_FILE_SIZE", max_size)
+        seen_roots: set[str] = set()
+        supported_exts, min_size, max_size = self._get_rag_limits()
 
         for scan_dir in directories:
             if not os.path.isdir(scan_dir):
                 continue
             try:
                 for root, dirs, filenames in os.walk(scan_dir, topdown=True):
-                    root_real = os.path.realpath(os.path.abspath(root)).lower()
-                    if root_real == _PROJECT_ROOT_REAL or root_real.startswith(_PROJECT_ROOT_REAL + os.sep):
+                    if self._stop_event.is_set():
+                        return files
+                    root_canon = _canonical_path(root)
+                    root_key = _path_key(root_canon)
+                    if root_key in seen_roots or _is_excluded_project_path(root_canon):
                         dirs.clear()
                         continue
-                    dirs[:] = [
-                        d for d in dirs
-                        if d.lower() not in SKIP_DIRS
-                        and not d.startswith(".")
-                        and os.path.realpath(os.path.join(root, d)).lower() != _PROJECT_ROOT_REAL
-                    ]
+                    seen_roots.add(root_key)
+
+                    filtered_dirs: list[str] = []
+                    for d in dirs:
+                        if d.lower() in SKIP_DIRS or d.startswith("."):
+                            continue
+                        sub_canon = _canonical_path(os.path.join(root, d))
+                        sub_key = _path_key(sub_canon)
+                        if sub_key in seen_roots or _is_excluded_project_path(sub_canon):
+                            continue
+                        filtered_dirs.append(d)
+                    dirs[:] = filtered_dirs
 
                     for fname in filenames:
-                        if fname.startswith("~$") or fname.startswith(".~"):
+                        if fname.startswith("~$") or fname.startswith(".~") or fname.startswith("."):
                             continue
                         ext = os.path.splitext(fname)[1].lower()
                         if supported_exts and ext not in supported_exts:
                             continue
-                        filepath = os.path.realpath(os.path.abspath(os.path.join(root, fname)))
-                        if filepath.lower() in seen_files:
+                        filepath = _canonical_path(os.path.join(root, fname))
+                        fkey = _path_key(filepath)
+                        if fkey in seen_files:
                             continue
                         try:
                             fsize = os.path.getsize(filepath)
-                            if 10 < fsize < max_size:
-                                seen_files.add(filepath.lower())
+                            if min_size <= fsize <= max_size:
+                                seen_files.add(fkey)
                                 files.append(filepath)
                         except OSError:
                             continue
@@ -191,32 +386,38 @@ class RAGIndexer:
                 return {"status": "already_running"}
             self._is_indexing = True
 
-        self._stats.update({
-            "is_indexing": True,
-            "status_message": "Scanning directories...",
-            "files_total": 0,
-            "files_processed": 0,
-            "files_indexed": 0,
-            "files_skipped": 0,
-            "files_left": 0,
-            "progress_percent": 0.0,
-            "current_file": "",
-        })
+        self._update_stats(
+            is_indexing=True,
+            status_message="Scanning directories...",
+            files_total=0,
+            files_processed=0,
+            files_indexed=0,
+            files_skipped=0,
+            files_errors=0,
+            files_left=0,
+            progress_percent=0.0,
+            current_file="",
+        )
         start_time = time.time()
         indexed = 0
         skipped = 0
         errors = 0
+        total = 0
+        hashes_dirty = 0
 
         try:
-            if not os.path.exists(FILE_HASHES_PATH):
-                self._file_hashes.clear()
+            if not os.path.exists(self._get_hashes_path()):
+                with self._hash_lock:
+                    self._file_hashes.clear()
+
             if self._rag:
                 try:
                     stats = self._rag.get_index_stats()
                     if stats.get("documents", 0) == 0:
-                        if self._file_hashes:
-                            logger.warning("[Indexer] Memory store has 0 documents but hash cache exists; forcing re-index")
-                            self._file_hashes.clear()
+                        with self._hash_lock:
+                            if self._file_hashes:
+                                logger.warning("[Indexer] Memory store has 0 documents but hash cache exists; forcing re-index")
+                                self._file_hashes.clear()
                         force = True
                 except Exception:
                     pass
@@ -224,18 +425,31 @@ class RAGIndexer:
             directories = self.get_scan_directories()
             files = self._discover_files(directories)
             total = len(files)
-            self._stats["files_total"] = total
-            self._stats["files_left"] = total
+            self._update_stats(files_total=total, files_left=total)
             logger.info("[Indexer] Full index (force=%s): %d files found in %s", force, total, directories)
 
-            deleted = [fp for fp in list(self._file_hashes.keys()) if not os.path.exists(fp)]
-            for df in deleted:
-                self._file_hashes.pop(df, None)
-                if self._rag and hasattr(self._rag, "remove_document"):
-                    try:
-                        self._rag.remove_document(df, commit_changes=True)
-                    except Exception:
-                        pass
+            # Batch-remove deleted files with a single commit at the end
+            with self._hash_lock:
+                tracked_keys = list(self._file_hashes.keys())
+            deleted = [fp for fp in tracked_keys if not os.path.exists(fp)]
+            removed_any = False
+            if deleted:
+                with self._file_op_lock:
+                    for df in deleted:
+                        with self._hash_lock:
+                            self._file_hashes.pop(df, None)
+                        hashes_dirty += 1
+                        if self._rag and hasattr(self._rag, "remove_document"):
+                            try:
+                                if self._rag.remove_document(df, commit_changes=False):
+                                    removed_any = True
+                            except Exception:
+                                pass
+                    if removed_any and self._rag and hasattr(self._rag, "commit"):
+                        try:
+                            self._rag.commit()
+                        except Exception:
+                            pass
 
             if progress_cb:
                 try:
@@ -248,51 +462,73 @@ class RAGIndexer:
                     break
 
                 fname = os.path.basename(filepath)
-                pct = round(((i + 1) / max(total, 1)) * 100, 1)
-                self._stats.update({
-                    "files_processed": i + 1,
-                    "files_left": max(0, total - (i + 1)),
-                    "progress_percent": pct,
-                    "current_file": fname,
-                    "status_message": f"Processing ({i + 1}/{total}): {fname}",
-                })
+                processed_so_far = i + 1
+                pct = round((processed_so_far / max(total, 1)) * 100, 1)
+                self._update_stats(
+                    files_processed=processed_so_far,
+                    files_left=max(0, total - processed_so_far),
+                    progress_percent=pct,
+                    current_file=fname,
+                    status_message=f"Processing ({processed_so_far}/{total}): {fname}",
+                )
 
                 if not force and not self._file_changed(filepath):
                     skipped += 1
-                    self._stats["files_skipped"] = skipped
+                    self._update_stats(files_skipped=skipped)
                     if progress_cb:
                         try:
-                            progress_cb(i + 1, total, indexed, skipped, fname)
+                            progress_cb(processed_so_far, total, indexed, skipped, fname)
                         except Exception:
                             pass
                     continue
 
+                if not _is_file_readable(filepath):
+                    errors += 1
+                    self._update_stats(files_errors=errors)
+                    logger.debug("[Indexer] Skipping locked/unreadable file: %s", filepath)
+                    continue
+
                 try:
-                    if self._rag and self._rag.index_document(filepath):
+                    with self._file_op_lock:
+                        ok = bool(self._rag and self._rag.index_document(filepath))
+                    fhash = self._file_hash(filepath)
+                    fkey = _path_key(filepath)
+                    if ok:
                         indexed += 1
-                        self._file_hashes[filepath] = self._file_hash(filepath)
-                        self._stats["files_indexed"] = indexed
-                        self._save_hashes()
+                        if fhash:
+                            with self._hash_lock:
+                                self._file_hashes[fkey] = fhash
+                            hashes_dirty += 1
+                        self._update_stats(files_indexed=indexed)
                     else:
                         logger.warning("[Indexer] No text indexed for %s (scanned/empty/unreadable?)", filepath)
-                        self._file_hashes[filepath] = self._file_hash(filepath)
+                        if fhash and os.path.exists(filepath):
+                            with self._hash_lock:
+                                self._file_hashes[fkey] = fhash
+                            hashes_dirty += 1
                         skipped += 1
-                        self._stats["files_skipped"] = skipped
-                        self._save_hashes()
+                        self._update_stats(files_skipped=skipped)
                 except Exception as e:
                     errors += 1
+                    self._update_stats(files_errors=errors)
                     logger.debug("[Indexer] Error indexing %s: %s", filepath, e)
+
+                if hashes_dirty >= _HASH_FLUSH_EVERY:
+                    self._save_hashes()
+                    hashes_dirty = 0
 
                 if progress_cb:
                     try:
-                        progress_cb(i + 1, total, indexed, skipped, fname)
+                        progress_cb(processed_so_far, total, indexed, skipped, fname)
                     except Exception:
                         pass
 
-                time.sleep(0.05)
+                if _PER_FILE_YIELD_SECONDS > 0:
+                    self._stop_event.wait(timeout=_PER_FILE_YIELD_SECONDS)
 
-            self._save_hashes()
-            if indexed > 0 and self._rag and hasattr(self._rag, "clear_search_cache"):
+            if hashes_dirty > 0 or not os.path.exists(self._get_hashes_path()):
+                self._save_hashes()
+            if (indexed > 0 or removed_any) and self._rag and hasattr(self._rag, "clear_search_cache"):
                 try:
                     self._rag.clear_search_cache()
                 except Exception:
@@ -300,111 +536,221 @@ class RAGIndexer:
 
         finally:
             duration = round(time.time() - start_time, 1)
-            self._is_indexing = False
-            total_scanned = indexed + skipped
-            self._stats.update({
-                "is_indexing": False,
-                "files_processed": total_scanned,
-                "files_indexed": indexed,
-                "files_skipped": skipped,
-                "files_left": 0,
-                "progress_percent": 100.0 if total_scanned > 0 else 0.0,
-                "current_file": "",
-                "status_message": f"Complete: {indexed} indexed, {skipped} skipped ({duration}s)",
-                "last_run": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "last_duration_seconds": duration,
-            })
+            stopped_early = self._stop_event.is_set()
+            total_processed = indexed + skipped + errors
+            files_left = max(0, total - total_processed) if stopped_early else 0
+            final_pct = (
+                round((total_processed / max(total, 1)) * 100, 1)
+                if stopped_early and total > 0
+                else (100.0 if total > 0 else 0.0)
+            )
+            status_prefix = "Stopped" if stopped_early else "Complete"
+            with self._index_lock:
+                self._is_indexing = False
+            self._update_stats(
+                is_indexing=False,
+                files_processed=total_processed,
+                files_indexed=indexed,
+                files_skipped=skipped,
+                files_errors=errors,
+                files_left=files_left,
+                progress_percent=final_pct,
+                current_file="",
+                status_message=f"{status_prefix}: {indexed} indexed, {skipped} skipped, {errors} errors ({duration}s)",
+                last_run=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                last_duration_seconds=duration,
+            )
             logger.info(
-                "[Indexer] Complete: %d indexed, %d skipped, %d errors in %.1fs",
-                indexed, skipped, errors, duration,
+                "[Indexer] %s: %d indexed, %d skipped, %d errors in %.1fs",
+                status_prefix, indexed, skipped, errors, duration,
             )
 
-        return self._stats.copy()
+        return self.get_status()
 
     def incremental_index(self) -> dict:
         return self.full_index(force=False)
 
     def index_single_file(self, filepath: str) -> bool:
-        if not self._rag:
+        if not self._rag or not filepath:
             return False
-        canonical = os.path.realpath(os.path.abspath(filepath))
-        ok = self._rag.index_document(canonical)
-        if ok:
-            self._file_hashes[canonical] = self._file_hash(canonical)
-            self._save_hashes()
-            if hasattr(self._rag, "clear_search_cache"):
-                try:
-                    self._rag.clear_search_cache()
-                except Exception:
-                    pass
-        return ok
+        canonical = _canonical_path(filepath)
+        if not os.path.isfile(canonical) or not _is_file_readable(canonical):
+            return False
+        with self._file_op_lock:
+            ok = bool(self._rag.index_document(canonical))
+            if ok:
+                fhash = self._file_hash(canonical)
+                if fhash:
+                    with self._hash_lock:
+                        self._file_hashes[_path_key(canonical)] = fhash
+                    self._save_hashes()
+                if hasattr(self._rag, "clear_search_cache"):
+                    try:
+                        self._rag.clear_search_cache()
+                    except Exception:
+                        pass
+            return ok
 
     def _should_watch_path(self, filepath: str) -> bool:
         if not filepath:
             return False
         name = os.path.basename(filepath)
-        if not name or name.startswith("~$") or name.startswith("."):
+        if not name or name.startswith("~$") or name.startswith(".~") or name.startswith("."):
             return False
         ext = os.path.splitext(name)[1].lower()
-        supported_exts = (
-            getattr(self._rag, "SUPPORTED_EXTENSIONS", None)
-            or {".pdf", ".docx", ".txt", ".xlsx", ".csv", ".pptx", ".md"}
-        )
+        supported_exts, _, _ = self._get_rag_limits()
         if ext not in supported_exts:
             return False
         try:
-            canonical = os.path.realpath(os.path.abspath(filepath))
+            canonical = _canonical_path(filepath)
         except Exception:
             return False
-        if canonical.lower().startswith(_PROJECT_ROOT_REAL):
+        if _is_excluded_project_path(canonical):
             return False
         parts = {p.lower() for p in canonical.split(os.sep) if p}
         if parts & SKIP_DIRS:
             return False
         return True
 
-    def _enqueue_watch_event(self, op: str, filepath: str, debounce_seconds: float = 1.5) -> None:
-        if not self._should_watch_path(filepath):
+    def _enqueue_watch_event(
+        self,
+        op: str,
+        filepath: str,
+        debounce_seconds: float = _WATCH_DEBOUNCE_SECONDS,
+        retry_count: int = 0,
+    ) -> None:
+        if not filepath:
             return
         try:
-            canonical = os.path.realpath(os.path.abspath(filepath))
+            canonical = _canonical_path(filepath)
+            key = _path_key(canonical)
         except Exception:
             return
+
+        if op == "delete":
+            # Allow deleting any tracked file or tracked children of a deleted/renamed folder
+            with self._hash_lock:
+                is_tracked_file = key in self._file_hashes
+                child_keys = [k for k in self._file_hashes if _is_same_or_inside(k, key) and k != key]
+            if child_keys:
+                due = time.monotonic() + debounce_seconds
+                with self._watch_lock:
+                    for ck in child_keys:
+                        self._watch_pending[ck] = ("delete", ck, due, 0)
+            if not is_tracked_file and not self._should_watch_path(canonical):
+                return
+        elif not self._should_watch_path(canonical):
+            return
+
+        due = time.monotonic() + debounce_seconds
         with self._watch_lock:
-            self._watch_pending[canonical] = (op, time.monotonic() + debounce_seconds)
+            self._watch_pending[key] = (op, canonical, due, retry_count)
+
+    def _enqueue_dir_delete(self, dirpath: str, debounce_seconds: float = _WATCH_DEBOUNCE_SECONDS) -> None:
+        if not dirpath:
+            return
+        try:
+            dir_key = _path_key(dirpath)
+        except Exception:
+            return
+        with self._hash_lock:
+            affected = [k for k in self._file_hashes if _is_same_or_inside(k, dir_key)]
+        if not affected:
+            return
+        due = time.monotonic() + debounce_seconds
+        with self._watch_lock:
+            for k in affected:
+                self._watch_pending[k] = ("delete", k, due, 0)
+
+    def _schedule_rescan(self, delay_seconds: float = 3.0) -> None:
+        with self._watch_lock:
+            self._rescan_due = max(self._rescan_due, time.monotonic() + delay_seconds)
 
     def _process_watch_queue_once(self) -> int:
+        # Defer real-time mutations while full_index() is actively running
+        if self._is_indexing:
+            return 0
+
         now = time.monotonic()
-        ready: list[tuple[str, str]] = []
+        run_rescan = False
+        ready: list[tuple[str, str, str, int]] = []
         with self._watch_lock:
-            for path, (op, due) in list(self._watch_pending.items()):
+            if self._rescan_due > 0.0 and now >= self._rescan_due:
+                self._rescan_due = 0.0
+                run_rescan = True
+            for key, (op, canonical, due, retries) in list(self._watch_pending.items()):
                 if now >= due:
-                    ready.append((path, op))
-                    del self._watch_pending[path]
+                    ready.append((key, op, canonical, retries))
+                    del self._watch_pending[key]
+
+        if run_rescan and not self._stop_event.is_set():
+            try:
+                self.incremental_index()
+            except Exception as e:
+                logger.debug("[Indexer:Watch] Overflow rescan error: %s", e)
 
         processed = 0
-        for path, op in ready:
-            if not self._rag:
-                continue
+        _, min_size, max_size = self._get_rag_limits()
+        deleted_any = False
+        hashes_changed = False
+
+        for key, op, path, retries in ready:
+            if self._stop_event.is_set() or not self._rag:
+                break
             try:
                 if op == "delete" or not os.path.exists(path):
-                    if path in self._file_hashes:
-                        self._rag.remove_document(path, commit_changes=True)
-                        self._file_hashes.pop(path, None)
-                        self._save_hashes()
-                        if hasattr(self._rag, "clear_search_cache"):
-                            self._rag.clear_search_cache()
+                    with self._hash_lock:
+                        was_tracked = key in self._file_hashes
+                    if was_tracked:
+                        with self._file_op_lock:
+                            self._rag.remove_document(path, commit_changes=False)
+                        with self._hash_lock:
+                            self._file_hashes.pop(key, None)
+                        deleted_any = True
+                        hashes_changed = True
                         processed += 1
-                elif os.path.isfile(path) and os.path.getsize(path) <= 50 * 1024 * 1024:
+                elif os.path.isfile(path):
+                    fsize = os.path.getsize(path)
+                    if not (min_size <= fsize <= max_size):
+                        continue
+                    if not _is_file_readable(path):
+                        if retries < _WATCH_MAX_RETRIES:
+                            self._enqueue_watch_event(
+                                "upsert",
+                                path,
+                                debounce_seconds=_WATCH_DEBOUNCE_SECONDS * (retries + 2),
+                                retry_count=retries + 1,
+                            )
+                        continue
                     if self._file_changed(path):
                         if self.index_single_file(path):
                             logger.info("[Indexer:Watch] Real-time indexed: %s", os.path.basename(path))
                             processed += 1
             except Exception as e:
                 logger.debug("[Indexer:Watch] Event handling error for %s: %s", path, e)
+
+        if deleted_any and self._rag:
+            with self._file_op_lock:
+                if hasattr(self._rag, "commit"):
+                    try:
+                        self._rag.commit()
+                    except Exception:
+                        pass
+                if hasattr(self._rag, "clear_search_cache"):
+                    try:
+                        self._rag.clear_search_cache()
+                    except Exception:
+                        pass
+        if hashes_changed:
+            self._save_hashes()
+
         return processed
 
     def _start_realtime_watcher(self) -> None:
+        # Prevent duplicate watcher startup
+        if self._watcher_observer is not None or any(t.is_alive() for t in self._watcher_threads):
+            return
+
         dirs = self.get_scan_directories()
         if not dirs:
             return
@@ -439,43 +785,56 @@ class RAGIndexer:
                         indexer_ref._enqueue_watch_event("upsert", event.src_path)
 
                 def on_deleted(self, event):
-                    if not event.is_directory:
+                    if event.is_directory:
+                        indexer_ref._enqueue_dir_delete(event.src_path)
+                    else:
                         indexer_ref._enqueue_watch_event("delete", event.src_path)
 
                 def on_moved(self, event):
-                    if not event.is_directory:
+                    if event.is_directory:
+                        indexer_ref._enqueue_dir_delete(event.src_path)
+                        indexer_ref._schedule_rescan(delay_seconds=2.0)
+                    else:
                         indexer_ref._enqueue_watch_event("delete", event.src_path)
                         indexer_ref._enqueue_watch_event("upsert", event.dest_path)
 
             observer = Observer()
             handler = _Handler()
+            scheduled = 0
             for d in dirs:
-                observer.schedule(handler, d, recursive=True)
-            observer.start()
-            self._watcher_observer = observer
-            self._watcher_backend = "watchdog"
-            logger.info("[Indexer:Watch] Started watchdog real-time watcher on %d directories.", len(dirs))
-            return
+                try:
+                    observer.schedule(handler, d, recursive=True)
+                    scheduled += 1
+                except Exception as dir_err:
+                    logger.debug("[Indexer:Watch] Watchdog could not schedule %s: %s", d, dir_err)
+            if scheduled > 0:
+                observer.start()
+                self._watcher_observer = observer
+                self._watcher_backend = "watchdog"
+                logger.info("[Indexer:Watch] Started watchdog real-time watcher on %d directories.", scheduled)
+                return
         except ImportError:
             pass
         except Exception as e:
             logger.debug("[Indexer:Watch] Watchdog init failed (%s); falling back.", e)
 
-        # 3. Native Windows ReadDirectoryChangesW fallback (zero external dependencies)
+        # 3. Native Windows ReadDirectoryChangesW fallback (64-bit safe, zero external deps)
         if os.name == "nt":
             try:
                 import ctypes
-                from ctypes import wintypes
 
-                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32, wintypes = _configure_win32_kernel32()
                 FILE_LIST_DIRECTORY = 0x0001
                 FILE_SHARE_READ = 0x00000001
                 FILE_SHARE_WRITE = 0x00000002
                 FILE_SHARE_DELETE = 0x00000004
                 OPEN_EXISTING = 3
                 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
-                INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-                NOTIFY_FLAGS = 0x00000001 | 0x00000008 | 0x00000010  # FILE_NAME | SIZE | LAST_WRITE
+                INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+                ERROR_OPERATION_ABORTED = 995
+                ERROR_NOTIFY_ENUM_DIR = 1022
+                # FILE_NAME | DIR_NAME | SIZE | LAST_WRITE
+                NOTIFY_FLAGS = 0x00000001 | 0x00000002 | 0x00000008 | 0x00000010
 
                 class _FILE_NOTIFY_INFO(ctypes.Structure):
                     _fields_ = [
@@ -495,13 +854,18 @@ class RAGIndexer:
                         FILE_FLAG_BACKUP_SEMANTICS,
                         None,
                     )
-                    if handle == INVALID_HANDLE_VALUE or not handle:
+                    if not handle or handle == INVALID_HANDLE_VALUE:
+                        logger.debug("[Indexer:Watch] CreateFileW failed for %s (err=%d)", directory, ctypes.get_last_error())
                         return
-                    self._win32_handles.append(handle)
-                    buf = ctypes.create_string_buffer(32768)
+
+                    with self._win32_handles_lock:
+                        self._win32_handles.add(handle)
+
+                    buf = ctypes.create_string_buffer(65536)
                     bytes_ret = wintypes.DWORD(0)
                     try:
                         while not self._stop_event.is_set():
+                            bytes_ret.value = 0
                             ok = kernel32.ReadDirectoryChangesW(
                                 handle,
                                 buf,
@@ -512,10 +876,24 @@ class RAGIndexer:
                                 None,
                                 None,
                             )
-                            if not ok or bytes_ret.value == 0:
+                            if not ok:
+                                err = ctypes.get_last_error()
+                                if err == ERROR_NOTIFY_ENUM_DIR:
+                                    # Buffer overflow during burst file changes: rescan and keep watching
+                                    self._schedule_rescan(delay_seconds=3.0)
+                                    continue
+                                if err != ERROR_OPERATION_ABORTED and not self._stop_event.is_set():
+                                    logger.debug("[Indexer:Watch] ReadDirectoryChangesW ended for %s (err=%d)", directory, err)
                                 break
+
+                            if bytes_ret.value == 0:
+                                # Zero bytes on success also signals kernel notification buffer overflow
+                                self._schedule_rescan(delay_seconds=3.0)
+                                continue
+
                             offset = 0
-                            while True:
+                            max_bytes = min(bytes_ret.value, len(buf))
+                            while offset < max_bytes:
                                 info = _FILE_NOTIFY_INFO.from_buffer(buf, offset)
                                 name_len = info.FileNameLength // 2
                                 name_addr = ctypes.addressof(info) + _FILE_NOTIFY_INFO.FileName.offset
@@ -524,11 +902,16 @@ class RAGIndexer:
                                 if info.Action in (2, 4):  # REMOVED, RENAMED_OLD_NAME
                                     self._enqueue_watch_event("delete", full_path)
                                 else:  # ADDED, MODIFIED, RENAMED_NEW_NAME
-                                    self._enqueue_watch_event("upsert", full_path)
+                                    if os.path.isdir(full_path):
+                                        self._schedule_rescan(delay_seconds=2.5)
+                                    else:
+                                        self._enqueue_watch_event("upsert", full_path)
                                 if info.NextEntryOffset == 0:
                                     break
                                 offset += info.NextEntryOffset
                     finally:
+                        with self._win32_handles_lock:
+                            self._win32_handles.discard(handle)
                         try:
                             kernel32.CloseHandle(handle)
                         except Exception:
@@ -553,7 +936,9 @@ class RAGIndexer:
 
         def _daemon():
             logger.info("[Indexer] Background daemon started (interval=%dm, watcher=%s).", interval_minutes, self._watcher_backend)
-            time.sleep(initial_delay)
+            if initial_delay > 0 and self._stop_event.wait(timeout=initial_delay):
+                logger.info("[Indexer] Background daemon stopped before initial run.")
+                return
 
             while not self._stop_event.is_set():
                 try:
@@ -561,7 +946,7 @@ class RAGIndexer:
                 except Exception as e:
                     logger.error("[Indexer] Daemon error: %s", e)
 
-                self._stop_event.wait(timeout=interval_minutes * 60)
+                self._stop_event.wait(timeout=max(1, interval_minutes) * 60)
 
             logger.info("[Indexer] Background daemon stopped.")
 
@@ -577,44 +962,53 @@ class RAGIndexer:
             except Exception:
                 pass
             self._watcher_observer = None
-        if os.name == "nt" and self._win32_handles:
-            try:
-                import ctypes
-                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                for h in self._win32_handles:
-                    try:
-                        kernel32.CancelIoEx(h, None)
-                        kernel32.CloseHandle(h)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            self._win32_handles.clear()
-        for t in self._watcher_threads:
+
+        # Cancel pending synchronous ReadDirectoryChangesW calls without closing handles here;
+        # each watcher thread closes its own handle once in its finally block.
+        if os.name == "nt":
+            with self._win32_handles_lock:
+                handles_snapshot = list(self._win32_handles)
+            if handles_snapshot:
+                try:
+                    kernel32, _ = _configure_win32_kernel32()
+                    for h in handles_snapshot:
+                        try:
+                            kernel32.CancelIoEx(h, None)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+        for t in list(self._watcher_threads):
             t.join(timeout=2)
         self._watcher_threads.clear()
+        self._watcher_backend = "polling"
+
         if self._daemon_thread:
             self._daemon_thread.join(timeout=5)
+            self._daemon_thread = None
 
     def get_status(self) -> dict:
-        return {
-            **self._stats,
-            "is_indexing": self._is_indexing,
-            "watcher_active": self._watcher_backend in ("watchdog", "win32"),
-            "watcher_backend": self._watcher_backend,
-        }
+        with self._stats_lock:
+            snap = dict(self._stats)
+        snap["is_indexing"] = self._is_indexing
+        snap["watcher_active"] = self._watcher_backend in ("watchdog", "win32")
+        snap["watcher_backend"] = self._watcher_backend
+        return snap
 
 
 _indexer_instance: RAGIndexer | None = None
+_singleton_lock = threading.Lock()
 
 
 def get_indexer(rag_engine=None) -> RAGIndexer:
     global _indexer_instance
-    if _indexer_instance is None:
-        _indexer_instance = RAGIndexer(rag_engine)
-    elif rag_engine is not None and _indexer_instance._rag is None:
-        _indexer_instance._rag = rag_engine
-    return _indexer_instance
+    with _singleton_lock:
+        if _indexer_instance is None:
+            _indexer_instance = RAGIndexer(rag_engine)
+        elif rag_engine is not None and _indexer_instance._rag is None:
+            _indexer_instance._rag = rag_engine
+        return _indexer_instance
 
 
 def start_background_indexer(rag_engine, interval_minutes: int = 30) -> RAGIndexer:

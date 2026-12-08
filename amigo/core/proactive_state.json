@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1796729285.4582822,
-  "last_calendar_check": 1796729285.4582822,
-  "last_system_check": 1796729476.50163,
+  "last_weather_check": 1796743246.175423,
+  "last_calendar_check": 1796743515.9320204,
+  "last_system_check": 1796744140.3359323,
   "last_notification_time": 1795956366.5096862,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1796729285.4582822,
-  "active_window_start": 1796729476.50163,
-  "current_window_title": "Amigo - Windows 11 Voice Assistant and 3 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1796741431.6759043,
+  "active_window_start": 1796744079.4877272,
+  "current_window_title": "Rag Engine Fixes - Google Gemini and 2 more pages - Personal - Microsoft\u200b Edge",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -43,6 +43,48 @@
         "chat": 2
       },
       "count": 2,
+      "common_action": "chat"
+    },
+    "1_17": {
+      "actions": {
+        "stop_speaking": 2,
+        "chat": 29,
+        "web_search": 1
+      },
+      "count": 32,
+      "common_action": "chat"
+    },
+    "1_18": {
+      "actions": {
+        "chat": 6
+      },
+      "count": 6,
+      "common_action": "chat"
+    },
+    "1_19": {
+      "actions": {
+        "chat": 22,
+        "stop_speaking": 2
+      },
+      "count": 24,
+      "common_action": "chat"
+    },
+    "1_20": {
+      "actions": {
+        "chat": 10,
+        "stock_quote": 2,
+        "stop_speaking": 1
+      },
+      "count": 13,
+      "common_action": "chat"
+    },
+    "1_21": {
+      "actions": {
+        "chat": 4,
+        "document_qa": 1,
+        "stop_speaking": 1
+      },
+      "count": 6,
       "common_action": "chat"
     }
   },

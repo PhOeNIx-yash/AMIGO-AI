@@ -2460,11 +2460,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool(
         "web_search",
         (
-            "Search the web for live, real-time, or recent information, verbatim quotes/lyrics, "
-            "or explicit web lookup requests. Use stock_quote for live market prices."
+            "Search the web for news, current events, recent facts, sports/awards winners, "
+            "software releases, live/time-sensitive information, verbatim quotes/lyrics, "
+            "or any factual lookup you are not 100% certain about. "
+            "Always call this tool directly instead of replying 'I will search' in text. "
+            "Use stock_quote for live market prices and get_weather for weather."
         ),
         {
-            "query": _p("string", "Search query"),
+            "query": _p("string", "Concise web search query"),
             "detailed": _p("boolean", "True when full page text is needed rather than brief search snippets"),
         },
         ["query"],
@@ -3039,11 +3042,11 @@ def _openai_tools_for_groups(categories: list[str]) -> list[dict[str, Any]]:
 _NATIVE_AGENT_SYSTEM_PROMPT = """You are Amigo, a capable voice and desktop AI assistant on Windows.
 
 Rules:
-- Answer general knowledge, definitions, concepts, explanations, math, coding, reasoning, and multiple-choice questions DIRECTLY in natural plain text without calling any tool.
-- Use native tool calls ONLY when an action, device/app control, local file lookup, or live/real-time information is needed.
+- Answer timeless general knowledge, definitions, concepts, math, coding, and reasoning directly in plain text without calling any tool.
+- Call `web_search` directly for any question about news, current events, recent or post-training facts, sports/awards winners, software releases, live information, or anything you need to verify.
+- Call native tools directly whenever an action, device/app control, local file lookup, or live/verifiable information is needed — emit the tool call itself rather than narrating what you are going to do.
 - For multi-step or compound commands, emit ALL required tool calls in execution order in the same response — never execute only the first part and drop the rest.
 - If any part of a request requires a specialized tool not in your current tool list, call `open_more_tools` with the matching category first.
-- Never fabricate live facts, recent releases, or verbatim quotes/lyrics — use an appropriate search tool or state clearly that you cannot verify them.
 - Never mention internal tool names or schemas to the user.
 """
 
