@@ -57,6 +57,14 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_tuple(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.getenv(name)
+    if not raw or not raw.strip():
+        return default
+    items = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return items or default
+
+
 def _derive_model_name(filename: str) -> str:
     env_name = os.getenv("AMIGO_MODEL_NAME", "").strip()
     if env_name:
@@ -172,6 +180,11 @@ _mode_lock = threading.Lock()
 
 # ── Typed Configuration Models (Pydantic v2) ───────────────────
 
+_DEFAULT_STOP_TOKENS = (
+    "<eos>", "<turn|>", "<|turn|>", "<|endoftext|>", "<|im_end|>", "<|im_start|>", "<|eot_id|>",
+)
+
+
 class AgentSettings(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -188,20 +201,39 @@ class AgentSettings(BaseModel):
     fallback_filename: str = Field(
         default_factory=lambda: os.getenv("AMIGO_MODEL_FALLBACK_FILENAME", "Ternary-Bonsai-2-9B-PQ2_0.gguf")
     )
+    default_model_size_gb: float = Field(default_factory=lambda: _env_float("AMIGO_MODEL_SIZE_GB", 2.68))
     enable_mtp: str = Field(default_factory=lambda: os.getenv("AMIGO_ENABLE_MTP", "auto").strip().lower())
+    mtp_draft_n_max: int = Field(default_factory=lambda: _env_int("AMIGO_MTP_DRAFT_N_MAX", 2))
+    llama_server_host: str = Field(default_factory=lambda: os.getenv("AMIGO_LLAMA_SERVER_HOST", "127.0.0.1").strip() or "127.0.0.1")
+    llama_server_port: int = Field(default_factory=lambda: _env_int("AMIGO_LLAMA_SERVER_PORT", 8081))
+    server_ready_timeout: float = Field(default_factory=lambda: _env_float("AMIGO_SERVER_READY_TIMEOUT", 120.0))
+    request_connect_timeout: float = Field(default_factory=lambda: _env_float("AMIGO_LLM_CONNECT_TIMEOUT", 10.0))
+    request_read_timeout: float = Field(default_factory=lambda: _env_float("AMIGO_LLM_READ_TIMEOUT", 300.0))
     min_model_bytes: int = Field(default_factory=lambda: _env_int("AMIGO_MIN_MODEL_BYTES", 500_000_000))
     min_mmproj_bytes: int = Field(default_factory=lambda: _env_int("AMIGO_MIN_MMPROJ_BYTES", 50_000_000))
     model_retry_seconds: float = Field(default_factory=lambda: _env_float("AMIGO_MODEL_RETRY_SECONDS", 60.0))
+    models_cache_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_MODELS_CACHE_TTL", 5.0))
     internet_cache_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_INTERNET_CACHE_TTL", 30.0))
     profile_cache_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_PROFILE_CACHE_TTL", 60.0))
-    turn_context_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_TURN_CONTEXT_TTL", 30.0))
+    turn_context_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_TURN_CONTEXT_TTL", 4.0))
     screen_text_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_SCREEN_TEXT_TTL", 60.0))
     screen_text_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_SCREEN_TEXT_MAX_CHARS", 1500))
     clipboard_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_CLIPBOARD_MAX_CHARS", 1000))
+    voice_history_turns: int = Field(default_factory=lambda: _env_int("AMIGO_VOICE_HISTORY_TURNS", 3))
+    text_history_turns: int = Field(default_factory=lambda: _env_int("AMIGO_TEXT_HISTORY_TURNS", 5))
     voice_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_VOICE_MAX_TOKENS", 320))
     text_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_TEXT_MAX_TOKENS", 1024))
     thinking_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_THINKING_MAX_TOKENS", 1024))
     stream_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_STREAM_MAX_TOKENS", 512))
+    naturalize_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_NATURALIZE_MAX_TOKENS", 80))
+    naturalize_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_NATURALIZE_TEMPERATURE", 0.6))
+    creative_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_CREATIVE_TEMPERATURE", 0.3))
+    precise_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_PRECISE_TEMPERATURE", 0.15))
+    top_p: float = Field(default_factory=lambda: _env_float("AMIGO_TOP_P", 0.95))
+    min_p: float = Field(default_factory=lambda: _env_float("AMIGO_MIN_P", 0.05))
+    repeat_penalty: float = Field(default_factory=lambda: _env_float("AMIGO_REPEAT_PENALTY", 1.15))
+    context_shrink_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_CONTEXT_SHRINK_MAX_CHARS", 0))
+    stop_tokens: tuple[str, ...] = Field(default_factory=lambda: _env_tuple("AMIGO_STOP_TOKENS", _DEFAULT_STOP_TOKENS))
 
 
 class ModelSpec(BaseModel):
@@ -295,7 +327,7 @@ def naturalize_tool_reply(query: str, tool_name: str, tool_result: str, is_voice
     raw = (tool_result or "").strip()
     if not raw:
         return ""
-    if _local_llm_instance is None:
+    if _local_llm_instance is None or not _local_llm_instance.is_alive():
         return raw
     style = "1 concise spoken sentence" if is_voice else "1-2 concise natural sentences"
     messages = [
@@ -317,8 +349,8 @@ def naturalize_tool_reply(query: str, tool_name: str, tool_result: str, is_voice
         reply = query_local_llm(
             messages,
             system_prompt="",
-            max_tokens=80,
-            temperature=0.6,
+            max_tokens=SETTINGS.naturalize_max_tokens,
+            temperature=SETTINGS.naturalize_temperature,
             thinking=False,
             sanitize=False,
             raise_on_error=True,
@@ -377,7 +409,7 @@ def _current_profile_version() -> int:
 
 
 def _get_cached_user_profile() -> str:
-    """Cache the non-semantic user profile prompt to avoid per-turn vector lookups."""
+    """Cache the non-semantic user profile prompt to avoid per-turn lookups."""
     global _profile_prompt_cache
     now = time.time()
     ver = _current_profile_version()
@@ -404,18 +436,20 @@ def build_turn_runtime_context(
 ) -> str:
     global _turn_context_cache
     now_ts = time.time()
+    with _screen_state_lock:
+        screen_ts = _last_screen_time
     cache_key = (
         query.strip(),
         web_context,
         doc_context,
         pending_confirmation.strip(),
         _current_profile_version(),
+        screen_ts,
     )
-    fast_ttl = min(SETTINGS.turn_context_ttl, 4.0)
     with _turn_context_lock:
         if _turn_context_cache is not None:
             c_time, c_key, c_val = _turn_context_cache
-            if (now_ts - c_time < fast_ttl) and (c_key == cache_key):
+            if (now_ts - c_time < SETTINGS.turn_context_ttl) and (c_key == cache_key):
                 return c_val
 
     ctx_blocks: list[str] = []
@@ -521,7 +555,7 @@ def _build_ai_messages(
     if is_attached_doc:
         use_memory = False
     if use_memory:
-        history_count = 3 if is_voice else 5
+        history_count = SETTINGS.voice_history_turns if is_voice else SETTINGS.text_history_turns
         messages.extend(build_unified_history_messages(conversation_history=conversation_history, max_turns=history_count))
 
     runtime_ctx = build_turn_runtime_context(query, web_context=web_context, doc_context=doc_context)
@@ -550,7 +584,17 @@ MODEL_TARGETS: list[tuple[str, str]] = [
 if SETTINGS.fallback_filename and SETTINGS.fallback_filename != SETTINGS.default_filename:
     MODEL_TARGETS.append((SETTINGS.default_repo, SETTINGS.fallback_filename))
 
-STOP_TOKENS = ["<eos>", "<turn|>", "<|turn|>", "<|endoftext|>", "<|im_end|>", "<|im_start|>", "<|eot_id|>"]
+STOP_TOKENS = list(SETTINGS.stop_tokens)
+
+
+def _file_size_gb(path: str, fallback: float) -> float:
+    try:
+        if os.path.isfile(path):
+            return round(os.path.getsize(path) / (1024**3), 2)
+    except OSError:
+        pass
+    return fallback
+
 
 _MODEL_REGISTRY: dict[str, ModelSpec] = {
     SETTINGS.active_model_key: ModelSpec(
@@ -560,7 +604,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         filename=MODEL_FILENAME,
         path=MODEL_PATH,
         targets=tuple(MODEL_TARGETS),
-        size_gb=2.68,
+        size_gb=_file_size_gb(MODEL_PATH, SETTINGS.default_model_size_gb),
     ),
 }
 
@@ -581,7 +625,7 @@ def _discover_models(force_refresh: bool = False) -> dict[str, ModelSpec]:
     global _models_cache
     now = time.time()
     with _models_cache_lock:
-        if not force_refresh and _models_cache is not None and (now - _models_cache[0]) < 5.0:
+        if not force_refresh and _models_cache is not None and (now - _models_cache[0]) < SETTINGS.models_cache_ttl:
             return dict(_models_cache[1])
     specs = dict(_MODEL_REGISTRY)
     if os.path.isdir(MODEL_DIR):
@@ -653,10 +697,10 @@ def is_creativity_enabled() -> bool:
 def get_sampling_params() -> dict[str, float]:
     creative = is_creativity_enabled()
     return {
-        "temperature": 0.3 if creative else 0.15,
-        "top_p": 0.95,
-        "min_p": 0.05,
-        "repeat_penalty": 1.15,
+        "temperature": SETTINGS.creative_temperature if creative else SETTINGS.precise_temperature,
+        "top_p": SETTINGS.top_p,
+        "min_p": SETTINGS.min_p,
+        "repeat_penalty": SETTINGS.repeat_penalty,
     }
 
 
@@ -801,7 +845,6 @@ def ensure_model_downloaded() -> str:
         repo_id=repo,
         filename=filename,
         local_dir=MODEL_DIR,
-        local_dir_use_symlinks=False,
     )
 
 
@@ -820,15 +863,15 @@ def _find_llama_server_exe() -> str:
     raise FileNotFoundError(f"{exe_name} not found in amigo/lib/llama or PATH")
 
 
-def _pick_free_port(preferred: int = 8081) -> int:
+def _pick_free_port(host: str, preferred: int) -> int:
     for port in (preferred, 0):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind(("127.0.0.1", port))
+                s.bind((host, port))
                 return int(s.getsockname()[1])
         except OSError:
             continue
-    return 8081
+    return preferred
 
 
 def _should_use_mtp(model_path: str) -> bool:
@@ -973,56 +1016,61 @@ class _PrismLlamaServerClient:
         mmproj_path: str = "",
     ):
         server_exe = _find_llama_server_exe()
-        preferred_port = _env_int("AMIGO_LLAMA_SERVER_PORT", 8081)
-        self.port = _pick_free_port(preferred_port)
-        self.base_url = f"http://127.0.0.1:{self.port}"
+        host = SETTINGS.llama_server_host
+        self.port = _pick_free_port(host, SETTINGS.llama_server_port)
+        self.base_url = f"http://{host}:{self.port}"
         self.enable_thinking = False
+        self._proc: subprocess.Popen[Any] | None = None
+        self._job_handle: int | None = None
         self._session = requests.Session()
         self._log_path = os.path.join(tempfile.gettempdir(), f"amigo_llama_server_{self.port}.log")
         self._log_fh = open(self._log_path, "w", encoding="utf-8", errors="replace")
 
-        use_mtp = _should_use_mtp(model_path)
-        cmd = [
-            server_exe,
-            "-m", model_path,
-            "--host", "127.0.0.1",
-            "--port", str(self.port),
-            "-c", str(n_ctx),
-            "-t", str(n_threads),
-            "-tb", str(n_threads_batch),
-            "-b", str(n_batch),
-            "-ub", str(n_ubatch),
-            "-ngl", "all" if n_gpu_layers < 0 else str(n_gpu_layers),
-            "-fa", "on" if flash_attn else "off",
-            "--no-webui",
-        ]
-        if n_gpu_layers != 0 and type_k in (2, 8):
-            kv_type = "q8_0" if (type_k == 8 or use_mtp) else "q4_0"
-            cmd.extend(["-ctk", kv_type, "-ctv", kv_type])
-        if not use_mmap:
-            cmd.append("--no-mmap")
-        if mmproj_path and _is_valid_model_file(mmproj_path, SETTINGS.min_mmproj_bytes):
-            cmd.extend(["--mmproj", mmproj_path])
-        else:
-            cmd.append("--no-mmproj")
-        if use_mtp:
-            cmd.extend([
-                "--spec-type", "draft-mtp",
-                "--spec-draft-n-max", "2",
-                "--spec-draft-n-min", "0",
-                "--spec-draft-p-min", "0",
-            ])
+        try:
+            use_mtp = _should_use_mtp(model_path)
+            cmd = [
+                server_exe,
+                "-m", model_path,
+                "--host", host,
+                "--port", str(self.port),
+                "-c", str(n_ctx),
+                "-t", str(n_threads),
+                "-tb", str(n_threads_batch),
+                "-b", str(n_batch),
+                "-ub", str(n_ubatch),
+                "-ngl", "all" if n_gpu_layers < 0 else str(n_gpu_layers),
+                "-fa", "on" if flash_attn else "off",
+                "--no-webui",
+            ]
+            if n_gpu_layers != 0 and type_k in (2, 8):
+                kv_type = "q8_0" if (type_k == 8 or use_mtp) else "q4_0"
+                cmd.extend(["-ctk", kv_type, "-ctv", kv_type])
+            if not use_mmap:
+                cmd.append("--no-mmap")
+            if mmproj_path and _is_valid_model_file(mmproj_path, SETTINGS.min_mmproj_bytes):
+                cmd.extend(["--mmproj", mmproj_path])
+            else:
+                cmd.append("--no-mmproj")
+            if use_mtp:
+                cmd.extend([
+                    "--spec-type", "draft-mtp",
+                    "--spec-draft-n-max", str(SETTINGS.mtp_draft_n_max),
+                    "--spec-draft-n-min", "0",
+                    "--spec-draft-p-min", "0",
+                ])
 
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-        self._job_handle: int | None = None
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=self._log_fh,
-            stderr=subprocess.STDOUT,
-            creationflags=creationflags,
-        )
-        self._job_handle = _attach_kill_on_close_job(self._proc)
-        self._wait_until_ready()
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+                creationflags=creationflags,
+            )
+            self._job_handle = _attach_kill_on_close_job(self._proc)
+            self._wait_until_ready(timeout_s=SETTINGS.server_ready_timeout)
+        except Exception:
+            self.close()
+            raise
 
     def is_alive(self) -> bool:
         proc = getattr(self, "_proc", None)
@@ -1031,6 +1079,8 @@ class _PrismLlamaServerClient:
     def _wait_until_ready(self, timeout_s: float = 120.0) -> None:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
+            if self._proc is None:
+                raise RuntimeError("llama-server process failed to start")
             rc = self._proc.poll()
             if rc is not None:
                 tail = ""
@@ -1040,7 +1090,6 @@ class _PrismLlamaServerClient:
                         tail = fh.read()[-800:]
                 except Exception:
                     pass
-                self.close()
                 raise RuntimeError(f"llama-server exited with code {rc}: {tail.strip()}")
             try:
                 r = self._session.get(f"{self.base_url}/health", timeout=1.0)
@@ -1049,7 +1098,6 @@ class _PrismLlamaServerClient:
             except requests.RequestException:
                 pass
             time.sleep(0.15)
-        self.close()
         raise TimeoutError(f"Timed out waiting for llama-server on port {self.port}")
 
     def create_chat_completion(
@@ -1086,20 +1134,24 @@ class _PrismLlamaServerClient:
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
 
+        timeout = (SETTINGS.request_connect_timeout, SETTINGS.request_read_timeout)
         if stream:
             resp = self._session.post(
                 f"{self.base_url}/v1/chat/completions",
                 json=payload,
                 stream=True,
-                timeout=(10, 300),
+                timeout=timeout,
             )
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                err_body = resp.text[:400]
+                resp.close()
+                raise RuntimeError(f"llama-server error {resp.status_code}: {err_body}")
             return _SSEStreamWrapper(resp)
 
         resp = self._session.post(
             f"{self.base_url}/v1/chat/completions",
             json=payload,
-            timeout=(10, 300),
+            timeout=timeout,
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"llama-server error {resp.status_code}: {resp.text[:400]}")
@@ -1120,6 +1172,7 @@ class _PrismLlamaServerClient:
                     proc.wait(timeout=2.0)
                 except Exception:
                     pass
+        self._proc = None
         _close_win32_handle(getattr(self, "_job_handle", None))
         self._job_handle = None
         try:
@@ -1140,7 +1193,7 @@ class _PrismLlamaServerClient:
 def _setup_chat_formatter(llm, thinking_override: bool | None = None) -> None:
     global _applied_thinking_state
     target_thinking = is_thinking_enabled() if thinking_override is None else bool(thinking_override)
-    if _applied_thinking_state is target_thinking:
+    if getattr(llm, "enable_thinking", None) is target_thinking and _applied_thinking_state is target_thinking:
         return
     if hasattr(llm, "enable_thinking"):
         llm.enable_thinking = target_thinking
@@ -1156,10 +1209,6 @@ def _release_llm_instance_locked() -> None:
                 _local_llm_instance.close()
         except Exception as e:
             logger.debug("[Local AI Engine] Model close exception: %s", e)
-        try:
-            del _local_llm_instance
-        except Exception as e:
-            logger.debug("[Local AI Engine] Model delete exception: %s", e)
         _local_llm_instance = None
     _LLM_CONFIG = None
     _applied_thinking_state = None
@@ -1225,6 +1274,8 @@ def init_local_llm(force_reload: bool = False):
                     instance.port,
                 )
             except Exception as gpu_err:
+                if server_kwargs["n_gpu_layers"] == 0:
+                    raise
                 logger.warning("[Local AI Engine] GPU load failed (%s), falling back to CPU", gpu_err)
                 server_kwargs["n_gpu_layers"] = 0
                 server_kwargs["flash_attn"] = False
@@ -1322,7 +1373,8 @@ def get_active_model_info() -> dict[str, Any]:
     models = _discover_models()
     spec = models.get(_active_model_key) or next(iter(models.values()))
     backend = _detect_gpu_backend()
-    has_gpu = backend != "CPU"
+    cfg = _get_llm_config()
+    gpu_offload = bool(backend != "CPU" and cfg.get("n_gpu_layers", 0) != 0)
     return {
         "key": spec.key,
         "name": spec.name,
@@ -1331,9 +1383,9 @@ def get_active_model_info() -> dict[str, Any]:
         "downloaded": _is_valid_model_file(spec.path),
         "size_gb": spec.size_gb,
         "vision_ready": is_vision_ready(),
-        "accelerator": backend,
-        "gpu_offload": has_gpu,
-        "flash_attn": has_gpu,
+        "accelerator": backend if gpu_offload else "CPU",
+        "gpu_offload": gpu_offload,
+        "flash_attn": bool(cfg.get("flash_attn", False)),
     }
 
 
@@ -1392,10 +1444,17 @@ def _prepare_chat_messages(
     return [{"role": "system", "content": system_prompt}, {"role": "user", "content": str(prompt)}]
 
 
-def _shrink_messages_for_context(messages: list[dict[str, Any]], max_chars: int = 12000) -> list[dict[str, Any]]:
+def _shrink_messages_for_context(messages: list[dict[str, Any]], max_chars: int | None = None) -> list[dict[str, Any]]:
     """Progressively trim older turns first, then preserve head+tail of the latest turn on context overflow."""
     if not messages:
         return messages
+    if max_chars is None:
+        if SETTINGS.context_shrink_max_chars > 0:
+            max_chars = SETTINGS.context_shrink_max_chars
+        else:
+            n_ctx = int(_get_llm_config().get("n_ctx", 8192))
+            max_chars = max(4000, int(n_ctx * 2.5))
+
     system_msgs = [m for m in messages if m.get("role") == "system"]
     other_msgs = [dict(m) for m in messages if m.get("role") != "system"]
 
@@ -1474,14 +1533,18 @@ def query_local_llm(
                 return ""
         else:
             _inference_lock.acquire()
+        lock_held = True
 
         try:
             active_llm = _local_llm_instance
             if active_llm is None or not active_llm.is_alive():
                 _inference_lock.release()
+                lock_held = False
                 active_llm = init_local_llm(force_reload=True)
                 _inference_lock.acquire()
-                if active_llm is None:
+                lock_held = True
+                active_llm = _local_llm_instance
+                if active_llm is None or not active_llm.is_alive():
                     if raise_on_error:
                         raise RuntimeError("language model unavailable after restart")
                     return "I'm having trouble initializing the AI engine."
@@ -1499,12 +1562,15 @@ def query_local_llm(
                 else:
                     raise
         finally:
-            if _inference_lock.locked():
+            if lock_held:
                 _inference_lock.release()
 
         if not isinstance(res, dict):
             raise TypeError("LLM returned stream for non-streaming query")
-        msg = res["choices"][0]["message"]
+        choices = res.get("choices") or []
+        if not choices:
+            return ""
+        msg = choices[0].get("message") or {}
         output = (msg.get("content") or "").strip()
         if not output and isinstance(msg.get("tool_calls"), list):
             parts = []
@@ -1556,7 +1622,11 @@ def _iter_stream_chunks(
         for chunk in stream_res:
             if interruption_event and interruption_event.is_set():
                 break
-            if delta := chunk["choices"][0]["delta"].get("content"):
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = (choices[0].get("delta") or {}).get("content")
+            if delta:
                 yield delta
     finally:
         if stream_res is not None:
@@ -1591,11 +1661,20 @@ def query_local_llm_stream(
         rep_pen = sampling["repeat_penalty"] if repeat_penalty is None else repeat_penalty
         prepared_messages = _prepare_chat_messages(system_prompt, prompt)
 
-        with _inference_lock:
+        _inference_lock.acquire()
+        lock_held = True
+        try:
             active_llm = _local_llm_instance
             if active_llm is None or not active_llm.is_alive():
-                yield "I'm having trouble initializing the AI engine."
-                return
+                _inference_lock.release()
+                lock_held = False
+                init_local_llm(force_reload=True)
+                _inference_lock.acquire()
+                lock_held = True
+                active_llm = _local_llm_instance
+                if active_llm is None or not active_llm.is_alive():
+                    yield "I'm having trouble initializing the AI engine."
+                    return
 
             _setup_chat_formatter(active_llm, thinking_override=thinking)
             try:
@@ -1626,6 +1705,9 @@ def query_local_llm_stream(
                 else:
                     logger.error("[LLM Stream Error]: %s", e)
                     yield "I'm having trouble processing that request."
+        finally:
+            if lock_held:
+                _inference_lock.release()
     except Exception as e:
         logger.error("[LLM Stream Init Error]: %s", e)
         _safe_reset_llm(_local_llm_instance)
@@ -1654,26 +1736,34 @@ def stream_sentence_chunks(
             return
 
         buffer += token
+
         if in_think:
-            if ">" in token and _RE_THINK_CLOSE.search(buffer):
+            if ">" in token:
                 close_match = _RE_THINK_CLOSE.search(buffer)
                 if close_match:
                     buffer = buffer[close_match.end():]
                     in_think = False
-            continue
-
-        if "<" in token and _RE_THINK_OPEN.search(buffer):
-            in_think = True
-            close_match = _RE_THINK_CLOSE.search(buffer)
-            if close_match:
-                buffer = buffer[close_match.end():]
-                in_think = False
-            else:
+            if in_think:
                 continue
-        elif ">" in token and "</" in buffer:
-            close_match = _RE_THINK_CLOSE.search(buffer)
-            if close_match:
-                buffer = buffer[close_match.end():]
+
+        if ">" in token:
+            open_match = _RE_THINK_OPEN.search(buffer)
+            if open_match:
+                pre_think = buffer[: open_match.start()].strip()
+                if pre_think:
+                    yield pre_think
+                after_open = buffer[open_match.end():]
+                close_match = _RE_THINK_CLOSE.search(after_open)
+                if close_match:
+                    buffer = after_open[close_match.end():]
+                else:
+                    buffer = after_open
+                    in_think = True
+                    continue
+            elif "</" in buffer:
+                close_match = _RE_THINK_CLOSE.search(buffer)
+                if close_match:
+                    buffer = buffer[close_match.end():]
 
         if not any(ch in token for ch in (".", "!", "?", "\n", " ", "\t")):
             continue
