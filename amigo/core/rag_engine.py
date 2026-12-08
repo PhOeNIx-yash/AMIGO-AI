@@ -55,12 +55,7 @@ _PROJECT_ROOT = os.path.abspath(os.path.join(_BASE_DIR, "..", ".."))
 _PROJECT_ROOT_REAL = os.path.realpath(_PROJECT_ROOT).lower()
 
 
-def _is_excluded_project_path(path: str | None) -> bool:
-    """Exclude the Amigo project directory and scratch artifacts from personal document RAG."""
-    if not path:
-        return False
-    p_real = os.path.realpath(os.path.abspath(str(path))).lower()
-    return p_real == _PROJECT_ROOT_REAL or p_real.startswith(_PROJECT_ROOT_REAL + os.sep)
+from amigo.utils.common import is_dense_script_char as _is_dense_script_char, is_excluded_project_path as _is_excluded_project_path
 
 
 def _normalize_path_for_compare(path: str) -> str:
@@ -207,17 +202,6 @@ def _invalidate_user_facts_cache() -> None:
     global _user_facts_cache
     with _user_facts_lock:
         _user_facts_cache = None
-
-
-def _is_dense_script_char(ch: str) -> bool:
-    cp = ord(ch)
-    return (
-        0x0900 <= cp <= 0x0D7F      # Indic scripts
-        or 0x4E00 <= cp <= 0x9FFF   # CJK Unified Ideographs
-        or 0x3040 <= cp <= 0x30FF   # Kana
-        or 0xAC00 <= cp <= 0xD7AF   # Hangul
-        or 0x0600 <= cp <= 0x06FF   # Arabic
-    )
 
 
 def _extract_words(text: str) -> list[str]:

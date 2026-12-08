@@ -130,23 +130,13 @@ def _winreg():
     return winreg
 
 
-def _system_exe(name: str) -> str:
-    root = os.environ.get("SystemRoot") or os.environ.get("windir")
-    if root:
-        candidate = Path(root) / "System32" / f"{name}.exe"
-        if candidate.exists():
-            return str(candidate)
-    return shutil.which(name) or name
+from amigo.utils.common import powershell as _powershell, system_exe as _system_exe
 
 
 def _resolve_exe(name: str) -> str:
     if os.path.dirname(name):
         return name
     return _system_exe(re.sub(r"\.exe$", "", name, flags=re.I))
-
-
-def _powershell() -> str:
-    return shutil.which("powershell") or shutil.which("pwsh") or "powershell"
 
 
 def _run(argv: list[str], env_extra: dict | None = None, timeout: float | None = None):

@@ -682,15 +682,7 @@ def _parse_timestamp(raw_date: str) -> tuple[str, Optional[float]]:
     return "", None
 
 
-def _is_dense_script_char(ch: str) -> bool:
-    cp = ord(ch)
-    return (
-        0x0900 <= cp <= 0x0D7F      # Indic scripts
-        or 0x4E00 <= cp <= 0x9FFF   # CJK Unified Ideographs
-        or 0x3040 <= cp <= 0x30FF   # Kana
-        or 0xAC00 <= cp <= 0xD7AF   # Hangul
-        or 0x0600 <= cp <= 0x06FF   # Arabic
-    )
+from amigo.utils.common import is_dense_script_char as _is_dense_script_char
 
 
 def _token_information_weight(token: str) -> float:

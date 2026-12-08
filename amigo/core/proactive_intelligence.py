@@ -69,6 +69,33 @@ class ProactiveState:
     acknowledged_suggestions: List = field(default_factory=list)
 
 
+def _parse_proactive_json(raw: str) -> Optional[Dict[str, Any]]:
+    """Parse JSON from local LLM output, tolerating markdown fences or surrounding text."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+        return None
+
+
 class ProactiveIntelligence:
     """Main proactive intelligence engine."""
 
@@ -154,15 +181,17 @@ class ProactiveIntelligence:
         self._running = True
         self._stop_event.clear()
         now = time.time()
-        # Initialize check timestamps so alerts don't burst on startup
+        # Initialize check timestamps so alerts don't burst on startup,
+        # while allowing the first contextual check ~2 minutes after launch
         if not self.state.last_weather_check:
             self.state.last_weather_check = now
         if not self.state.last_calendar_check:
             self.state.last_calendar_check = now
         if not self.state.last_system_check:
             self.state.last_system_check = now
+        cooldown_s = self.config.get("notification_cooldown_minutes", 45) * 60
         if not self.state.last_notification_time:
-            self.state.last_notification_time = now
+            self.state.last_notification_time = now - max(0.0, cooldown_s - 120.0)
 
         self._thread = threading.Thread(
             target=self._run_loop, daemon=True, name="ProactiveIntelligence"
@@ -532,7 +561,9 @@ class ProactiveIntelligence:
                 prompt,
                 system_prompt=(
                     f"You are Amigo, an intelligent, perceptive desktop companion for {ctx['user_name']}. "
-                    "Prefer staying silent (notify=false) if the user is in normal flow and has no urgent need. "
+                    "Notify (notify=true) when there is a genuinely helpful, timely insight "
+                    "(focus drift, upcoming reminder/event, 75+ min without a break, weather/battery heads-up, or a relevant learned habit). "
+                    "Stay silent (notify=false) if nothing actionable or new applies. "
                     "Never repeat recent or dismissed topics. Output valid JSON only."
                 ),
                 max_tokens=110,
@@ -545,7 +576,7 @@ class ProactiveIntelligence:
             if not res:
                 return None
 
-            parsed = json.loads(res)
+            parsed = _parse_proactive_json(res)
             if not isinstance(parsed, dict) or not parsed.get("notify"):
                 return None
             msg = str(parsed.get("message") or "").strip().strip('"')
@@ -592,6 +623,45 @@ class ProactiveIntelligence:
         })
         self._send_notification("suggestion", message, level=level, suggestion_id=opp_key)
 
+    def _dispatch_notification(
+        self,
+        notification_id: str,
+        message: str,
+        level: str = "info",
+        suggestion_id: str = None,
+        *,
+        block_voice: bool = False,
+    ) -> None:
+        """Broadcast a proactive notification to UI and speak it if enabled."""
+        if self._broadcast_callback:
+            payload: Dict[str, Any] = {
+                "id": notification_id,
+                "message": message,
+                "level": level,
+                "timestamp": datetime.datetime.now().isoformat(),
+            }
+            if suggestion_id is not None:
+                payload["suggestion_id"] = suggestion_id
+            self._broadcast_callback("proactive_notification", payload)
+
+        voice_allowed = self.config.get("voice_enabled", True)
+        if (voice_allowed or level == "critical") and self._speak_callback:
+            if block_voice:
+                try:
+                    self._speak_callback(message)
+                except Exception as e:
+                    logger.error(f"[Proactive] Error speaking notification: {e}")
+            else:
+                def _speak_async(msg: str) -> None:
+                    try:
+                        self._speak_callback(msg)
+                    except Exception as e:
+                        logger.error(f"[Proactive] Error speaking notification: {e}")
+
+                threading.Thread(target=_speak_async, args=(message,), daemon=True, name="ProactiveSpeak").start()
+
+        self.state.last_notification_time = time.time()
+
     def _send_notification(
         self,
         notification_id: str,
@@ -607,41 +677,13 @@ class ProactiveIntelligence:
         if not is_priority and (now - self.state.last_notification_time < cooldown):
             return
 
-        # 1. Broadcast to UI
-        if self._broadcast_callback:
-            self._broadcast_callback(
-                "proactive_notification",
-                {
-                    "id": notification_id,
-                    "message": message,
-                    "level": level,
-                    "suggestion_id": suggestion_id,
-                    "timestamp": datetime.datetime.now().isoformat(),
-                },
-            )
-            self._broadcast_callback(
-                "chat_message",
-                {
-                    "sender": "assistant",
-                    "text": message,
-                    "user_query": f"Proactive ({level.title()})",
-                    "tool": "proactive",
-                    "level": level,
-                },
-            )
-
-        # 2. Voice output (non-blocking so monitoring loop never stalls)
-        voice_allowed = self.config.get("voice_enabled", True)
-        if (voice_allowed or level == "critical") and self._speak_callback:
-            def _speak_async(msg: str) -> None:
-                try:
-                    self._speak_callback(msg)
-                except Exception as e:
-                    logger.error(f"[Proactive] Error speaking notification: {e}")
-
-            threading.Thread(target=_speak_async, args=(message,), daemon=True, name="ProactiveSpeak").start()
-
-        self.state.last_notification_time = now
+        self._dispatch_notification(
+            notification_id,
+            message,
+            level=level,
+            suggestion_id=suggestion_id,
+            block_voice=False,
+        )
         if level == "suggestion":
             self.state.suggestions_this_hour += 1
 
@@ -658,35 +700,12 @@ class ProactiveIntelligence:
                 return ""
             _, level, message = decision
 
-        if self._broadcast_callback:
-            self._broadcast_callback(
-                "proactive_notification",
-                {
-                    "id": notification_id,
-                    "message": message,
-                    "level": level,
-                    "timestamp": datetime.datetime.now().isoformat(),
-                },
-            )
-            self._broadcast_callback(
-                "chat_message",
-                {
-                    "sender": "assistant",
-                    "text": message,
-                    "user_query": f"Proactive ({level.title()})",
-                    "tool": "proactive",
-                    "level": level,
-                },
-            )
-
-        voice_allowed = self.config.get("voice_enabled", True)
-        if (voice_allowed or level == "critical") and self._speak_callback:
-            try:
-                self._speak_callback(message)
-            except Exception as e:
-                logger.error(f"[Proactive] Error speaking notification: {e}")
-
-        self.state.last_notification_time = time.time()
+        self._dispatch_notification(
+            notification_id,
+            message,
+            level=level,
+            block_voice=True,
+        )
         logger.info(f"Proactive manual trigger [{level}]: {message}")
         return message
 
@@ -700,19 +719,24 @@ class ProactiveIntelligence:
         routine_key = f"{current_day}_{current_hour}"
 
         with self._lock:
-            if routine_key not in self.state.user_routines:
-                self.state.user_routines[routine_key] = {"actions": defaultdict(int), "count": 0}
+            entry = self.state.user_routines.get(routine_key)
+            if not isinstance(entry, dict):
+                entry = {"actions": {}, "count": 0}
+                self.state.user_routines[routine_key] = entry
+            actions = entry.get("actions")
+            if not isinstance(actions, dict):
+                actions = {}
+                entry["actions"] = actions
 
-            self.state.user_routines[routine_key]["actions"][action] += 1
-            self.state.user_routines[routine_key]["count"] += 1
+            actions[action] = int(actions.get(action, 0)) + 1
+            entry["count"] = int(entry.get("count", 0)) + 1
 
-            actions = self.state.user_routines[routine_key]["actions"]
             if actions:
-                self.state.user_routines[routine_key]["common_action"] = max(actions, key=actions.get)
+                entry["common_action"] = max(actions, key=lambda k: actions[k])
 
             if len(actions) > 10:
                 top_actions = dict(sorted(actions.items(), key=lambda x: x[1], reverse=True)[:10])
-                self.state.user_routines[routine_key]["actions"] = top_actions
+                entry["actions"] = top_actions
 
     def dismiss_suggestion(self, suggestion_id: str) -> None:
         """Dismiss a suggestion category so it won't be shown repeatedly."""

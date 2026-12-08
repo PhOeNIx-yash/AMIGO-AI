@@ -9,6 +9,8 @@ import logging
 import re
 import threading
 
+from amigo.utils.common import connect_outlook_mapi, format_outlook_iso as _format_date
+
 logger = logging.getLogger("amigo.mail_integration")
 
 # Outlook Mail disabled per user configuration (set AMIGO_ENABLE_OUTLOOK_MAIL=1 to re-enable)
@@ -31,10 +33,7 @@ def _get_outlook():
         if _outlook is not None:
             return _outlook
         try:
-            import pythoncom
-            pythoncom.CoInitialize()
-            import win32com.client
-            _outlook = win32com.client.Dispatch("Outlook.Application").GetNamespace("MAPI")
+            _outlook = connect_outlook_mapi()
             logger.info("[Mail] Connected to Microsoft Outlook.")
             return _outlook
         except Exception as e:
@@ -54,16 +53,6 @@ def _safe_body(msg, max_len: int = 500) -> str:
         body = re.sub(r"<[^>]+>", "", body)  # Strip any HTML tags
         body = re.sub(r"\s+", " ", body).strip()
         return body[:max_len]
-    except Exception:
-        return ""
-
-
-def _format_date(dt) -> str:
-    """Format Outlook datetime to ISO string."""
-    try:
-        if hasattr(dt, "isoformat"):
-            return dt.isoformat()
-        return str(dt)
     except Exception:
         return ""
 

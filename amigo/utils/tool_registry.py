@@ -73,18 +73,7 @@ from amigo.utils.settings_resolver import open_setting
 logger = logging.getLogger("amigo.tool_registry")
 
 
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, default))
-    except (ValueError, TypeError):
-        return default
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, default))
-    except (ValueError, TypeError):
-        return default
+from amigo.utils.common import env_float as _env_float, env_int as _env_int, safe_int as _safe_int
 
 
 # Runtime-tunable settings (env-configurable, no scattered magic numbers)
@@ -169,18 +158,7 @@ def _safe_float(val: Any, default: float, min_val: float | None = None, max_val:
     return num
 
 
-def _safe_int(val: Any, default: int, min_val: int | None = None, max_val: int | None = None) -> int:
-    try:
-        if val is None or isinstance(val, bool):
-            return default
-        num = int(round(float(val)))
-    except (ValueError, TypeError, OverflowError):
-        return default
-    if min_val is not None:
-        num = max(min_val, num)
-    if max_val is not None:
-        num = min(max_val, num)
-    return num
+
 
 
 def _normalize_http_url(raw_url: str) -> str | None:
@@ -3229,6 +3207,12 @@ def execute_tool(
     }
     try:
         result = handler(params, query, spoken)
+        if tool:
+            try:
+                from amigo.core.proactive_intelligence import get_proactive_intelligence
+                get_proactive_intelligence().record_user_action(tool)
+            except Exception:
+                pass
         if isinstance(result, tuple):
             if len(result) >= 3:
                 return result[0] or "", result[1], result[2] if isinstance(result[2], dict) else {}

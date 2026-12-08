@@ -47,18 +47,7 @@ for _cand in (_PROJECT_ROOT, _PROJECT_ROOT / "amigo"):
         sys.path.insert(0, str(_cand))
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except (ValueError, TypeError):
-        return default
-
-
-def _env_float(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except (ValueError, TypeError):
-        return default
+from amigo.utils.common import env_float as _env_float, env_int as _env_int
 
 
 def _env_bool(name: str, default: bool) -> bool:

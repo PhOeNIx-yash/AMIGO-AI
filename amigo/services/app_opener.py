@@ -36,11 +36,7 @@ _PROJECT_ROOT = os.path.abspath(os.path.join(BASE_DIR, "..", ".."))
 _PROJECT_ROOT_REAL = os.path.realpath(_PROJECT_ROOT).lower()
 
 
-def _is_excluded_project_path(path: str) -> bool:
-    if not path:
-        return False
-    p_real = os.path.realpath(os.path.abspath(path)).lower()
-    return p_real == _PROJECT_ROOT_REAL or p_real.startswith(_PROJECT_ROOT_REAL + os.sep)
+from amigo.utils.common import is_excluded_project_path as _is_excluded_project_path
 
 APP_CACHE_FILE = os.path.join(_PROJECT_ROOT, "rag_data", "app_index.json")
 FILE_CACHE_FILE = os.path.join(_PROJECT_ROOT, "rag_data", "file_index.json")

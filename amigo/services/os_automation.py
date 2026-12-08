@@ -57,11 +57,7 @@ if not log.handlers:
 # --------------------------------------------------------------------------- #
 # CONFIG (overridable via AMIGO_* environment variables)
 # --------------------------------------------------------------------------- #
-def _env_number(name: str, default, cast=float):
-    try:
-        return cast(os.environ[name])
-    except (KeyError, ValueError):
-        return default
+from amigo.utils.common import env_number as _env_number, powershell as _powershell, system_exe as _system_exe
 
 
 FOCUS_SETTLE_DELAY = _env_number("AMIGO_FOCUS_DELAY", 0.1)
@@ -178,17 +174,7 @@ def _parse_percent(level) -> int:
     return max(0, min(100, int(round(value))))
 
 
-def _system_exe(name: str) -> str:
-    root = os.environ.get("SystemRoot") or os.environ.get("windir")
-    if root:
-        candidate = Path(root) / "System32" / f"{name}.exe"
-        if candidate.exists():
-            return str(candidate)
-    return shutil.which(name) or name
 
-
-def _powershell() -> str:
-    return shutil.which("powershell") or shutil.which("pwsh") or "powershell"
 
 
 def _run_hidden(cmd: list[str], timeout: float | None = None) -> subprocess.CompletedProcess:

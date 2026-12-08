@@ -57,11 +57,7 @@ __all__ = [
 # Configuration
 # --------------------------------------------------------------------------- #
 
-def _env_number(name: str, default: float) -> float:
-    try:
-        return float(os.environ.get(name, default))
-    except (TypeError, ValueError):
-        return default
+from amigo.utils.common import env_number as _env_number
 
 
 DEFAULT_MAX_TOKENS = 2000

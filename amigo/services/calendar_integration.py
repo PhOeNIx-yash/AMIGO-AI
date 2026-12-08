@@ -9,6 +9,8 @@ import datetime
 import logging
 import threading
 
+from amigo.utils.common import connect_outlook_mapi, format_outlook_iso as _format_iso
+
 logger = logging.getLogger("amigo.calendar_integration")
 
 # Outlook Calendar disabled per user configuration (set AMIGO_ENABLE_OUTLOOK_CALENDAR=1 to re-enable)
@@ -31,10 +33,7 @@ def _get_namespace():
         if _outlook_ns is not None:
             return _outlook_ns
         try:
-            import pythoncom
-            pythoncom.CoInitialize()
-            import win32com.client
-            _outlook_ns = win32com.client.Dispatch("Outlook.Application").GetNamespace("MAPI")
+            _outlook_ns = connect_outlook_mapi()
             logger.info("[Calendar] Connected to Outlook Calendar.")
             return _outlook_ns
         except Exception as e:
@@ -52,16 +51,6 @@ def _format_dt(dt) -> str:
         return str(dt)
     except Exception:
         return str(dt)
-
-
-def _format_iso(dt) -> str:
-    """Format Outlook datetime to ISO string."""
-    try:
-        if hasattr(dt, "isoformat"):
-            return dt.isoformat()
-        return str(dt)
-    except Exception:
-        return ""
 
 
 def is_outlook_available() -> bool:

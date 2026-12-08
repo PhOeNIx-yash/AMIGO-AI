@@ -136,11 +136,7 @@ print("[ AMIGO UI SERVER ] All imports loaded.", flush=True)
 #  Environment-Backed Configuration & Dynamic Tool Capabilities
 # ═══════════════════════════════════════════════════════════════
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except (ValueError, TypeError):
-        return default
+from amigo.utils.common import env_int as _env_int, safe_int as _safe_int
 
 
 DEFAULT_PORT = _env_int("AMIGO_SERVER_PORT", 5000)
@@ -234,16 +230,7 @@ def _json_body() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _safe_int(val: Any, default: int, min_val: int | None = None, max_val: int | None = None) -> int:
-    try:
-        parsed = int(val)
-    except (ValueError, TypeError):
-        parsed = default
-    if min_val is not None:
-        parsed = max(min_val, parsed)
-    if max_val is not None:
-        parsed = min(max_val, parsed)
-    return parsed
+
 
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
