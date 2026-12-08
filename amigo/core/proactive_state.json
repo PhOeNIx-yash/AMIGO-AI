@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1796723551.8499207,
-  "last_calendar_check": 1796723551.8499207,
-  "last_system_check": 1796724408.5830731,
+  "last_weather_check": 1796729285.4582822,
+  "last_calendar_check": 1796729285.4582822,
+  "last_system_check": 1796729476.50163,
   "last_notification_time": 1795956366.5096862,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1796723551.8499207,
-  "active_window_start": 1796724215.0045626,
-  "current_window_title": "Amigo - Windows 11 Voice Assistant and 2 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1796729285.4582822,
+  "active_window_start": 1796729476.50163,
+  "current_window_title": "Amigo - Windows 11 Voice Assistant and 3 more pages - Personal - Microsoft\u200b Edge",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -36,6 +36,13 @@
         "find_file": 1
       },
       "count": 7,
+      "common_action": "chat"
+    },
+    "1_16": {
+      "actions": {
+        "chat": 2
+      },
+      "count": 2,
       "common_action": "chat"
     }
   },

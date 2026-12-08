@@ -1,5 +1,5 @@
 """
-UI Web Dashboard Server & Background Voice Engine for Amigo Assistant.
+UI Web Dashboard Server & Background Voice Engine.
 - Separates attachment document context from router query so routing & vector search stay fast and accurate.
 - Records `/api/action/execute` turns into conversation memory so follow-up questions work after clicking UI cards.
 - Delegates action chaining to `tool_registry.execute_actions`.
@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import atexit
 import base64
+import binascii
+import getpass
 import json
 import logging
+import mimetypes
 import os
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
@@ -40,14 +43,32 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, os.getenv("AMIGO_LOG_LEVEL", "INFO").upper(), logging.INFO),
     format="[%(asctime)s] %(levelname)s %(name)s - %(message)s",
     datefmt="%H:%M:%S",
     stream=sys.stdout,
     force=True,
 )
 
-for _noisy_logger in (
+
+def _env_csv(name: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+_DEFAULT_QUIET_LOGGERS = (
     "werkzeug",
     "primp",
     "phonemizer",
@@ -62,15 +83,18 @@ for _noisy_logger in (
     "httpx",
     "httpcore",
     "huggingface_hub",
-):
+)
+
+for _noisy_logger in _env_csv("AMIGO_QUIET_LOGGERS", _DEFAULT_QUIET_LOGGERS):
     _l = logging.getLogger(_noisy_logger)
     _l.setLevel(logging.ERROR)
     _l.propagate = False
 
-print("[ AMIGO UI SERVER ] Starting up...", flush=True)
+logger = logging.getLogger("amigo.ui_server")
 
 import psutil
 from flask import Flask, Response, jsonify, request, send_from_directory
+from werkzeug.exceptions import HTTPException
 
 import amigo.core.rag_engine as rag_engine
 import amigo.utils.tool_registry as tool_registry
@@ -108,6 +132,7 @@ from amigo.core.reminder_timer import (
 )
 from amigo.services.os_automation import next_track, play_pause_media, prev_track, set_volume
 from amigo.services.weather import get_weather_data
+from amigo.utils.common import env_int as _env_int, safe_int as _safe_int
 from amigo.utils.tool_registry import (
     UI_TOOL_HANDLERS,
     execute_actions,
@@ -129,68 +154,113 @@ from amigo.utils.tts import (
     transcribe_b64,
 )
 
-print("[ AMIGO UI SERVER ] All imports loaded.", flush=True)
-
 
 # ═══════════════════════════════════════════════════════════════
-#  Environment-Backed Configuration & Dynamic Tool Capabilities
+#  Environment-Backed Configuration & Dynamic Capabilities
 # ═══════════════════════════════════════════════════════════════
 
-from amigo.utils.common import env_int as _env_int, safe_int as _safe_int
-
-
+SERVER_HOST = os.getenv("AMIGO_SERVER_HOST", "0.0.0.0")
 DEFAULT_PORT = _env_int("AMIGO_SERVER_PORT", 5000)
+CORS_ALLOW_ORIGIN = os.getenv("AMIGO_CORS_ORIGIN", "*")
 DEFAULT_HOTKEY = os.getenv("AMIGO_HOTKEY", "Alt+V")
-SERVICE_NAME = os.getenv("AMIGO_SERVICE_NAME", "Amigo AI Engine")
-SERVICE_VERSION = os.getenv("AMIGO_APP_VERSION", "Voice Assistant")
+SERVICE_NAME = os.getenv("AMIGO_SERVICE_NAME", "AI Engine")
+SERVICE_VERSION = os.getenv("AMIGO_APP_VERSION", "")
 HEALTHCHECK_SENTINEL = os.getenv("AMIGO_HEALTHCHECK_PROMPT", "ping_health_check")
-DEFAULT_ATTACHMENT_PROMPT = os.getenv(
-    "AMIGO_DEFAULT_ATTACHMENT_PROMPT",
-    "Summarize and analyze {filename}",
+DEFAULT_ATTACHMENT_PROMPT = os.getenv("AMIGO_DEFAULT_ATTACHMENT_PROMPT", "Summarize and analyze {filename}")
+DEFAULT_IMAGE_PROMPT = os.getenv("AMIGO_DEFAULT_IMAGE_PROMPT", "Summarize and describe what is visible in this image.")
+DEFAULT_ERROR_MESSAGE = os.getenv("AMIGO_ERROR_MESSAGE", "Unable to complete the request. Please try again.")
+MULTI_COMMAND_TOOL = os.getenv(
+    "AMIGO_MULTI_COMMAND_TOOL",
+    getattr(tool_registry, "MULTI_COMMAND_TOOL", "multi_command"),
+)
+DEFAULT_CHAT_TOOL = os.getenv(
+    "AMIGO_DEFAULT_CHAT_TOOL",
+    getattr(tool_registry, "DEFAULT_TOOL", "chat"),
+)
+MEDIA_PLAY_TOOL = os.getenv(
+    "AMIGO_MEDIA_PLAY_TOOL",
+    getattr(tool_registry, "MEDIA_PLAY_TOOL", ""),
 )
 
-# Pull tool capability sets from tool_registry if defined, with safe fallbacks
-_SILENT_TOOLS: frozenset[str] = frozenset(
-    getattr(tool_registry, "SILENT_TOOLS", {"stop", "stop_speaking", "blocked", "exit"})
-)
-_SKIP_NATURALIZE_TOOLS: frozenset[str] = frozenset(
-    getattr(
-        tool_registry,
-        "SKIP_NATURALIZE_TOOLS",
-        {
-            "chat",
-            "web_search",
-            "document_qa",
-            "ask_document",
-            "summarize_document",
-            "generate_content",
-            "read_screen",
-            "read_window",
-            "system_status",
-            "clarification",
-            "stop",
-            "stop_speaking",
-            "exit",
-            "blocked",
-            "calculate",
-        },
-    )
-)
-_DOC_CONTEXT_TOOLS: frozenset[str] = frozenset(
-    getattr(
-        tool_registry,
-        "DOC_CONTEXT_TOOLS",
-        {
-            "chat",
-            "summarize_document",
-            "ask_document",
-            "document_qa",
-            "generate_content",
-            "draft_email",
-            "search_knowledge",
-        },
-    )
-)
+BG_MAX_WORKERS = _env_int("AMIGO_BG_WORKERS", 4)
+SSE_QUEUE_MAXSIZE = _env_int("AMIGO_SSE_QUEUE_MAXSIZE", 50)
+SSE_KEEPALIVE_SECONDS = _env_float("AMIGO_SSE_KEEPALIVE_SECONDS", 15.0)
+VOICE_HISTORY_LIMIT = _env_int("AMIGO_VOICE_HISTORY_LIMIT", 6)
+TEXT_HISTORY_LIMIT = _env_int("AMIGO_TEXT_HISTORY_LIMIT", 10)
+PREVIEW_MAX_CHARS = _env_int("AMIGO_PREVIEW_MAX_CHARS", 800)
+OCR_MAX_CHARS = _env_int("AMIGO_OCR_MAX_CHARS", 1000)
+DOC_CONTEXT_MAX_CHARS = _env_int("AMIGO_DOC_CONTEXT_MAX_CHARS", 3000)
+MAX_CLARIFICATION_CARDS = _env_int("AMIGO_MAX_CLARIFICATION_CARDS", 4)
+MAX_UPLOAD_MB = _env_int("AMIGO_MAX_UPLOAD_MB", 50)
+MEMORY_MIN_LENGTH = _env_int("AMIGO_MEMORY_MIN_LENGTH", 3)
+DEFAULT_MEMORY_CATEGORY = os.getenv("AMIGO_DEFAULT_MEMORY_CATEGORY", "custom")
+DEFAULT_MEMORY_SOURCE = os.getenv("AMIGO_DEFAULT_MEMORY_SOURCE", "user-stated")
+DEFAULT_MEDIA_VOLUME = _env_int("AMIGO_DEFAULT_MEDIA_VOLUME", 50)
+INDEXER_INTERVAL_MINUTES = _env_int("AMIGO_INDEXER_INTERVAL_MINUTES", 30)
+BROWSER_OPEN_DELAY = _env_float("AMIGO_BROWSER_OPEN_DELAY", 1.5)
+SHUTDOWN_DELAY_SECONDS = _env_float("AMIGO_SHUTDOWN_DELAY_SECONDS", 0.5)
+LLM_POLL_INTERVAL = _env_float("AMIGO_LLM_POLL_INTERVAL", 0.5)
+DETAIL_MAX_CHARS = _env_int("AMIGO_DETAIL_MAX_CHARS", 40)
+
+UPLOAD_DIR = os.getenv("AMIGO_UPLOAD_DIR", os.path.join(_PROJECT_ROOT, "rag_data", "uploads"))
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
+def _get_tool_capability_set(attr_name: str, env_name: str) -> frozenset[str]:
+    """Dynamically resolve tool capability sets from tool_registry and optional env overrides."""
+    registry_vals = getattr(tool_registry, attr_name, ()) or ()
+    env_vals = _env_csv(env_name)
+    return frozenset(str(v).strip().lower() for v in (*registry_vals, *env_vals) if str(v).strip())
+
+
+def _is_silent_tool(tool_name: str, metadata: dict[str, Any] | None = None) -> bool:
+    if isinstance(metadata, dict) and metadata.get("silent") is not None:
+        return bool(metadata["silent"])
+    return (tool_name or "").strip().lower() in _get_tool_capability_set("SILENT_TOOLS", "AMIGO_SILENT_TOOLS")
+
+
+def _should_skip_naturalize(tool_name: str, metadata: dict[str, Any] | None = None) -> bool:
+    if isinstance(metadata, dict):
+        if metadata.get("skip_naturalize") is not None:
+            return bool(metadata["skip_naturalize"])
+        if metadata.get("requires_confirmation") or metadata.get("requires_clarification"):
+            return True
+    tool_low = (tool_name or "").strip().lower()
+    if _is_silent_tool(tool_low, metadata):
+        return True
+    return tool_low in _get_tool_capability_set("SKIP_NATURALIZE_TOOLS", "AMIGO_SKIP_NATURALIZE_TOOLS")
+
+
+def _accepts_doc_context(tool_name: str) -> bool:
+    allowed = _get_tool_capability_set("DOC_CONTEXT_TOOLS", "AMIGO_DOC_CONTEXT_TOOLS")
+    if not allowed:
+        return True
+    return (tool_name or "").strip().lower() in allowed
+
+
+def _is_allowed_attachment_path(path: str) -> bool:
+    """Prevent arbitrary file reads by restricting attachment paths to configured directories."""
+    if not path:
+        return False
+    allowed_roots = [UPLOAD_DIR]
+    extra_roots = getattr(rag_engine, "ALLOWED_DIRS", None) or getattr(rag_engine, "WATCH_DIRS", None) or ()
+    if isinstance(extra_roots, (list, tuple, set)):
+        allowed_roots.extend(str(r) for r in extra_roots if r)
+
+    try:
+        real_target = os.path.realpath(path)
+    except OSError:
+        return False
+
+    for root in allowed_roots:
+        try:
+            real_root = os.path.realpath(root)
+            if os.path.commonpath([real_target, real_root]) == real_root:
+                return True
+        except (ValueError, OSError):
+            continue
+    return False
+
 
 try:
     _init_settings = rag_engine.load_profile().get("ui_settings", {})
@@ -198,17 +268,16 @@ try:
 except Exception:
     pass
 
-# Prime psutil CPU counter so subsequent calls with interval=None are non-blocking
 try:
     psutil.cpu_percent(interval=None)
 except Exception:
     pass
 
-logger = logging.getLogger("amigo.ui_server")
-
-_bg_tasks = ThreadPoolExecutor(max_workers=4, thread_name_prefix="AmigoBg")
+_bg_tasks = ThreadPoolExecutor(max_workers=max(1, BG_MAX_WORKERS), thread_name_prefix="ServerBg")
 _html_cache_lock = threading.Lock()
 _html_cache: dict[str, tuple[float, str]] = {}
+_reindex_lock = threading.Lock()
+_reindex_active = False
 
 
 def _read_cached_html(path: str) -> str:
@@ -230,10 +299,31 @@ def _json_body() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _safe_float(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
+
+def _detect_file_type(filename: str) -> str:
+    """Classify uploaded file using MIME type and RAG engine supported extensions."""
+    ext = os.path.splitext(filename)[1].lower()
+    mime, _ = mimetypes.guess_type(filename)
+    if mime == "application/pdf" or ext == ".pdf":
+        return "pdf"
+    if mime and mime.startswith("image/"):
+        return "image"
+    supported_exts = getattr(rag_engine, "SUPPORTED_EXTENSIONS", ()) or ()
+    if ext in supported_exts or (mime and mime.startswith("text/")):
+        return "document"
+    return "generic"
 
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -241,12 +331,13 @@ app = Flask(__name__, template_folder="templates", static_folder="static")
 # ═══════════════════════════════════════════════════════════════
 
 class EventBroadcaster:
-    def __init__(self) -> None:
+    def __init__(self, maxsize: int = SSE_QUEUE_MAXSIZE) -> None:
+        self._maxsize = max(1, maxsize)
         self.listeners: list[queue.Queue[str]] = []
         self.lock = threading.Lock()
 
     def subscribe(self) -> queue.Queue[str]:
-        q: queue.Queue[str] = queue.Queue(maxsize=50)
+        q: queue.Queue[str] = queue.Queue(maxsize=self._maxsize)
         with self.lock:
             self.listeners.append(q)
         return q
@@ -264,7 +355,11 @@ class EventBroadcaster:
                 try:
                     q.put_nowait(msg)
                 except queue.Full:
-                    pass
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(msg)
+                    except (queue.Empty, queue.Full):
+                        pass
 
 
 broadcaster = EventBroadcaster()
@@ -274,12 +369,12 @@ current_state = "idle"
 
 _media_lock = threading.Lock()
 _current_media: dict[str, Any] = {
-    "title": "No music playing",
-    "artist": "Amigo Media Player",
+    "title": "",
+    "artist": "",
     "video_id": "",
     "url": "",
     "status": "idle",
-    "volume": 75,
+    "volume": DEFAULT_MEDIA_VOLUME,
 }
 
 
@@ -293,6 +388,19 @@ def set_assistant_state(state_name: str) -> None:
     with _state_lock:
         current_state = state_name
     broadcaster.broadcast("state_change", {"state": state_name})
+
+
+def reset_assistant_state_if(expected: str, target: str) -> bool:
+    """Atomically transition state only if it still matches `expected`."""
+    global current_state
+    changed = False
+    with _state_lock:
+        if current_state == expected:
+            current_state = target
+            changed = True
+    if changed:
+        broadcaster.broadcast("state_change", {"state": target})
+    return changed
 
 
 def _get_media_snapshot() -> dict[str, Any]:
@@ -326,28 +434,38 @@ set_ui_broadcast_callback(broadcaster.broadcast)
 #  Model, Voice & Speech Formatting Helpers
 # ═══════════════════════════════════════════════════════════════
 
-def get_active_model_info() -> dict[str, Any]:
+def _get_raw_llm_info() -> dict[str, Any]:
     try:
-        info = get_llm_model_info() or {}
+        info = get_llm_model_info()
+        if isinstance(info, dict) and info:
+            return info
     except Exception:
+        pass
+    try:
         models = get_llm_available_models() or {}
-        info = next(iter(models.values()), {})
+        first = next(iter(models.values()), {})
+        return first if isinstance(first, dict) else {}
+    except Exception:
+        return {}
 
-    name = info.get("name") or "Local LLM"
-    key = info.get("key") or "default"
+
+def get_active_model_info() -> dict[str, Any]:
+    info = _get_raw_llm_info()
+    name = str(info.get("name") or "")
+    key = str(info.get("key") or "")
     vision_ok = is_vision_ready()
-    ctx_len = _env_int("AMIGO_LLM_N_CTX", 8192)
+    ctx_len = _safe_int(info.get("context_length"), _env_int("AMIGO_LLM_N_CTX", 8192), min_val=1)
     return {
         "key": key,
         "name": name,
-        "type": "local_gguf",
+        "type": info.get("type", ""),
         "context_length": ctx_len,
         "tts_engine": get_tts_engine_name(),
-        "system1_router": f"LLM Agent ({name})",
+        "system1_router": info.get("router") or name,
         "vision_ready": vision_ok,
-        "vision_mode": f"Native Multimodal ({name})" if vision_ok else "OCR Fallback",
+        "vision_mode": info.get("vision_mode") or ("multimodal" if vision_ok else "ocr"),
         "hotkey": DEFAULT_HOTKEY,
-        "accelerator": info.get("accelerator", "CPU"),
+        "accelerator": info.get("accelerator", ""),
         "gpu_offload": bool(info.get("gpu_offload", False)),
         "flash_attn": bool(info.get("flash_attn", False)),
     }
@@ -355,35 +473,37 @@ def get_active_model_info() -> dict[str, Any]:
 
 def get_available_models() -> list[dict[str, Any]]:
     try:
-        active_key = get_active_model_info().get("key", "")
+        active_key = str(_get_raw_llm_info().get("key") or "")
         models = get_llm_available_models() or {}
         return [
             {
                 "key": k,
                 "name": v.get("name", k),
                 "status": "active" if k == active_key else ("downloaded" if v.get("downloaded") else "available"),
-                "type": "local",
+                "type": v.get("type", "local"),
             }
             for k, v in models.items()
+            if isinstance(v, dict)
         ]
     except Exception:
         return []
 
 
-def _apply_voice_preference(memory: dict[str, Any], target_voice: str) -> str:
-    """Update voice across TTS engine and memory dicts."""
+def _apply_voice_preference(memory: dict[str, Any], target_voice: str) -> tuple[str, str]:
+    """Update voice across TTS engine and memory dicts. Returns (voice_key, display_name)."""
     v_clean = target_voice.strip().lower()
     v_name = set_voice(v_clean)
-    memory.setdefault("ui_settings", {})["voice"] = v_clean
-    memory.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = v_clean
-    memory.setdefault("preferences", {})["voice"] = v_clean
-    return v_name
+    active_key = get_active_voice() or v_clean
+    memory.setdefault("ui_settings", {})["voice"] = active_key
+    memory.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = active_key
+    memory.setdefault("preferences", {})["voice"] = active_key
+    return active_key, v_name
 
 
-def _format_tool_label(tool_name: str) -> str:
-    """Cleanly format any snake_case tool name into a readable title without brittle verb conjugation."""
-    cleaned = (tool_name or "processing").replace("_", " ").strip()
-    return cleaned.title() if cleaned else "Processing"
+def _format_label(identifier: str, fallback: str = "") -> str:
+    """Convert any snake_case or kebab-case identifier into a readable title."""
+    cleaned = re.sub(r"[_\-]+", " ", (identifier or "")).strip()
+    return cleaned.title() if cleaned else fallback
 
 
 def _extract_primary_detail(params: Any, fallback: str) -> str:
@@ -391,17 +511,15 @@ def _extract_primary_detail(params: Any, fallback: str) -> str:
     if isinstance(params, dict):
         for val in params.values():
             if isinstance(val, str) and val.strip():
-                return val.strip()[:40]
-    return fallback[:35]
+                return val.strip()[:DETAIL_MAX_CHARS]
+    return fallback[:DETAIL_MAX_CHARS]
 
 
-def _normalize_llm_markdown(t: str) -> str:
-    if not t:
-        return t
-    t = t.replace("\r\n", "\n")
+def _normalize_llm_markdown(text: str) -> str:
+    if not text:
+        return text
+    text = text.replace("\r\n", "\n")
 
-    # Protect fenced code blocks and LaTeX math ($...$, $$...$$, \[...\], \(...\))
-    # from bullet/list/table regexes so minus signs and operators are never mangled.
     protected: list[str] = []
 
     def _stash(match: re.Match[str]) -> str:
@@ -409,29 +527,55 @@ def _normalize_llm_markdown(t: str) -> str:
         protected.append(match.group(0))
         return f"\x00PROT{idx}\x00"
 
-    t = re.sub(
-        r"```[\s\S]*?```|\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\$)\$(?!\s|\d+(?:[.,]\d+)?(?:\s|$))[^\n$]+?\$(?!\$)",
+    # Protect fenced code blocks, inline code, and LaTeX math from markdown rewrites.
+    text = re.sub(
+        r"```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\$)\$(?!\s|\d+(?:[.,]\d+)?(?:\s|$))[^\n$]+?\$(?!\$)",
         _stash,
-        t,
+        text,
     )
 
-    has_table = bool(re.search(r"(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)", t))
+    has_table = bool(re.search(r"(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)", text))
     if has_table:
-        t = re.sub(r"\|\s*\|+", "|\n|", t)
-        t = re.sub(r"^([^|\n]+?)\s*(\|\s*[^|\n]+\|)", r"\1\n\n\2", t, flags=re.MULTILINE)
-        t = re.sub(r"(\|\s*)(#{1,6}\s+)", r"\1\n\n\2", t)
-        t = re.sub(r"(\|)\s*([A-Za-z*#][^|\n]*)$", r"\1\n\n\2", t, flags=re.MULTILINE)
+        text = re.sub(r"^([^|\n]+?)\s*(\|\s*[^|\n]+\|)", r"\1\n\n\2", text, flags=re.MULTILINE)
+        text = re.sub(r"(\|\s*)(#{1,6}\s+)", r"\1\n\n\2", text)
+        text = re.sub(r"^(\|[^\n]*\|)\s*([A-Za-z*#][^|\n]*)$", r"\1\n\n\2", text, flags=re.MULTILINE)
 
-    # Only convert actual bullet markers (must be followed by whitespace, never **bold**)
-    t = re.sub(r"^[•–—]\s*", "- ", t, flags=re.MULTILINE)
-    t = re.sub(r"^\*\s+", "- ", t, flags=re.MULTILINE)
-    # Only split inline bullets after sentence-ending punctuation, never inside math/hyphens
-    t = re.sub(r"([.!?;:])\s+[-•–—]\s+([A-Za-z0-9*])", r"\1\n- \2", t)
-    t = re.sub(r"([^\n])\s+(\d+\.)\s+([A-Za-z0-9*])", r"\1\n\2 \3", t)
+    # Convert unicode/asterisk bullet markers into standard dash bullets.
+    text = re.sub(r"^[•–—]\s*", "- ", text, flags=re.MULTILINE)
+    text = re.sub(r"^\*\s+", "- ", text, flags=re.MULTILINE)
+    # Split inline lists only after sentence-ending punctuation to avoid breaking prose.
+    text = re.sub(r"([.!?;:])\s+[-•–—]\s+([A-Za-z0-9*])", r"\1\n- \2", text)
+    text = re.sub(r"([.!?;:])\s+(\d+\.)\s+([A-Za-z0-9*])", r"\1\n\2 \3", text)
 
     for idx, original in enumerate(protected):
-        t = t.replace(f"\x00PROT{idx}\x00", original)
-    return t
+        text = text.replace(f"\x00PROT{idx}\x00", original)
+    return text
+
+
+def _clean_assistant_reply(raw_text: str) -> tuple[str, str]:
+    """Extract text from JSON wrappers, strip reasoning blocks, and normalize markdown."""
+    if not raw_text:
+        return "", ""
+    cleaned = _extract_text_from_json(raw_text)
+    cleaned, thought = _strip_reasoning(cleaned, fallback_to_thought=True)
+    if "</think>" in cleaned.lower() or "<think>" in cleaned.lower():
+        cleaned, extra_thought = _strip_reasoning(cleaned)
+        if extra_thought and not thought:
+            thought = extra_thought
+    cleaned = _normalize_llm_markdown(cleaned)
+    return cleaned, thought
+
+
+def _join_prefix_and_body(prefix: str, body: str) -> str:
+    prefix = str(prefix or "")
+    body = str(body or "")
+    if not prefix:
+        return body
+    if not body:
+        return prefix
+    if prefix[-1].isspace() or body[0].isspace():
+        return prefix + body
+    return f"{prefix} {body}"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -444,24 +588,32 @@ def _process_query(
     request_id: str | None = None,
     display_prompt: str | None = None,
     attached_context: str = "",
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bool]:
     """
     Core query processor:
     1. Routes using the clean user query + multi-turn conversation history.
     2. Injects attached file/image context into compatible tool actions without polluting router JSON.
     3. Delegates execution and chaining to `tool_registry.execute_actions`.
+    Returns `(result_dict, speech_dispatched)`.
     """
     stop_speaking()
     set_assistant_state("processing")
     clean_user_query = (display_prompt or query).strip()
-    history = rag_engine.get_recent_conversations(6 if is_voice else 10)
-    clipboard_used = False
+    history_limit = VOICE_HISTORY_LIMIT if is_voice else TEXT_HISTORY_LIMIT
+    history = rag_engine.get_recent_conversations(history_limit)
 
     t0 = time.perf_counter()
-    actions = get_agent_action(clean_user_query, conversation_history=history)
+    raw_actions = get_agent_action(clean_user_query, conversation_history=history)
+    if isinstance(raw_actions, dict):
+        actions = [raw_actions]
+    elif isinstance(raw_actions, list):
+        actions = [a for a in raw_actions if isinstance(a, dict)]
+    else:
+        actions = []
+
     if attached_context and actions:
         for act in actions:
-            if isinstance(act, dict) and act.get("tool") in _DOC_CONTEXT_TOOLS:
+            if _accepts_doc_context(str(act.get("tool") or "")):
                 p = act.setdefault("params", {})
                 if isinstance(p, dict) and not p.get("doc_context") and not p.get("context"):
                     p["doc_context"] = attached_context
@@ -473,8 +625,8 @@ def _process_query(
         (time.perf_counter() - t0) * 1000,
     )
 
-    first_tool = actions[0].get("tool", "chat") if actions else "chat"
-    first_params = actions[0].get("params", {}) if actions else {}
+    first_tool = str(actions[0].get("tool") or DEFAULT_CHAT_TOOL) if actions else DEFAULT_CHAT_TOOL
+    first_params = actions[0].get("params", {}) if actions and isinstance(actions[0].get("params"), dict) else {}
 
     broadcaster.broadcast(
         "intent_detected",
@@ -482,12 +634,12 @@ def _process_query(
             "intent": first_tool.lower(),
             "tool": first_tool.lower(),
             "params": first_params,
-            "label": _format_tool_label(first_tool),
+            "label": _format_label(first_tool),
             "detail": _extract_primary_detail(first_params, clean_user_query),
         },
     )
 
-    exec_results = execute_actions(actions, query=clean_user_query, conversation_history=history)
+    exec_results = execute_actions(actions, query=clean_user_query, conversation_history=history) if actions else []
 
     combined_spoken: list[str] = []
     last_tool = first_tool
@@ -496,15 +648,16 @@ def _process_query(
     last_url: str | None = None
     response_metadata: dict[str, Any] = {}
 
-    for action, (res_spoken, res_url, meta) in zip(actions, exec_results):
-        tool = action.get("tool", "chat")
+    for action, result_tuple in zip(actions, exec_results):
+        res_spoken, res_url, meta = result_tuple
+        tool = str(action.get("tool") or DEFAULT_CHAT_TOOL)
         params = action.get("params", {}) if isinstance(action.get("params"), dict) else {}
         speak_prefix = action.get("speak_prefix", "")
         if action.get("remember"):
-            last_remember = action["remember"]
+            last_remember = str(action["remember"])
         last_tool, last_params = tool, params
 
-        if meta:
+        if isinstance(meta, dict):
             if response_metadata.get("showGeneratedPanel") is True:
                 meta = {**meta, "showGeneratedPanel": True}
             response_metadata.update(meta)
@@ -513,34 +666,30 @@ def _process_query(
             last_url = res_url
 
         raw_to_speak = res_spoken or action.get("speak", "")
-        final_to_speak = (speak_prefix + raw_to_speak) if raw_to_speak else speak_prefix
+        final_to_speak = _join_prefix_and_body(speak_prefix, raw_to_speak)
         if final_to_speak and final_to_speak not in combined_spoken:
             combined_spoken.append(final_to_speak)
 
-    primary_tool = "multi_command" if len(actions) > 1 else last_tool
-    final_reply = "\n\n".join(combined_spoken).strip()
+    primary_tool = MULTI_COMMAND_TOOL if len(actions) > 1 else last_tool
+    raw_reply = "\n\n".join(combined_spoken).strip()
     last_thought = get_last_thought()
-    if final_reply:
-        final_reply = _extract_text_from_json(final_reply)
-        final_reply, reply_thought = _strip_reasoning(final_reply, fallback_to_thought=True)
-        final_reply = _normalize_llm_markdown(final_reply)
-        if "</think>" in final_reply.lower() or "<think>" in final_reply.lower():
-            final_reply, extra_thought = _strip_reasoning(final_reply)
-            if extra_thought and not reply_thought:
-                reply_thought = extra_thought
-        if reply_thought and not last_thought:
-            last_thought = reply_thought
+
+    final_reply, reply_thought = _clean_assistant_reply(raw_reply)
+    if reply_thought and not last_thought:
+        last_thought = reply_thought
 
     if last_thought:
         response_metadata["thought"] = last_thought
 
-    if (
-        primary_tool not in _SKIP_NATURALIZE_TOOLS
-        and not response_metadata.get("requires_confirmation")
-        and not response_metadata.get("requires_clarification")
-    ):
+    if not _should_skip_naturalize(primary_tool, response_metadata):
         raw_context = final_reply or json.dumps(response_metadata, default=str)
-        final_reply = naturalize_tool_reply(clean_user_query, primary_tool, raw_context, is_voice=is_voice)
+        naturalized = naturalize_tool_reply(clean_user_query, primary_tool, raw_context, is_voice=is_voice)
+        final_reply, nat_thought = _clean_assistant_reply(naturalized)
+        if nat_thought and not last_thought:
+            last_thought = nat_thought
+            response_metadata["thought"] = last_thought
+
+    clipboard_used = bool(response_metadata.get("clipboard_used", False))
 
     broadcaster.broadcast(
         "chat_message",
@@ -569,17 +718,22 @@ def _process_query(
             logger.debug("[Memory] Async save failed: %s", e)
 
     _bg_tasks.submit(_async_persist)
-    if final_reply and primary_tool not in _SILENT_TOOLS:
+
+    speech_dispatched = bool(final_reply and not _is_silent_tool(primary_tool, response_metadata))
+    if speech_dispatched:
         _bg_tasks.submit(speak, final_reply, request_id=request_id)
 
-    return {
-        "tool": primary_tool,
-        "params": last_params,
-        "response": final_reply,
-        "url": last_url,
-        "metadata": response_metadata,
-        "thought": last_thought,
-    }
+    return (
+        {
+            "tool": primary_tool,
+            "params": last_params,
+            "response": final_reply,
+            "url": last_url,
+            "metadata": response_metadata,
+            "thought": last_thought,
+        },
+        speech_dispatched,
+    )
 
 
 def process_query(
@@ -590,8 +744,9 @@ def process_query(
 ) -> dict[str, Any]:
     request_id = uuid.uuid4().hex[:12]
     request_started = time.perf_counter()
+    speech_dispatched = False
     try:
-        result = _process_query(
+        result, speech_dispatched = _process_query(
             query,
             is_voice=is_voice,
             request_id=request_id,
@@ -601,41 +756,42 @@ def process_query(
         meta = result.setdefault("metadata", {})
         meta["request_id"] = request_id
         meta["duration_ms"] = round((time.perf_counter() - request_started) * 1000, 1)
-        if result.get("tool") == "clarification" or meta.get("requires_clarification"):
-            meta["status"] = "requires_clarification"
+        if meta.get("requires_clarification") or meta.get("candidates"):
+            meta.setdefault("status", "requires_clarification")
         elif not meta.get("status"):
             meta["status"] = "completed"
         return result
     except Exception as exc:
         logger.exception("[Query Error] %s", exc)
-        error_reply = "I couldn't complete that request. Please try again."
-        broadcaster.broadcast("chat_message", {"sender": "assistant", "text": error_reply, "tool": "error"})
+        broadcaster.broadcast("chat_message", {"sender": "assistant", "text": DEFAULT_ERROR_MESSAGE, "tool": "error"})
         return {
             "tool": "error",
             "params": {},
-            "response": error_reply,
+            "response": DEFAULT_ERROR_MESSAGE,
             "url": None,
             "metadata": {"status": "failed", "request_id": request_id},
         }
     finally:
-        set_assistant_state("idle")
+        if not speech_dispatched:
+            reset_assistant_state_if("processing", "idle")
 
 
 # ═══════════════════════════════════════════════════════════════
-#  Modular Action Card Builders (Registry Dispatch)
+#  Modular Action Card Builders (Dynamic Metadata Dispatch)
 # ═══════════════════════════════════════════════════════════════
 
 def _card_weather(tool: str, params: dict, response_text: str, url: str, meta: dict, prompt: str) -> list[dict]:
-    city = meta.get("city") or params.get("city") or ""
-    w_data = get_weather_data(str(city))
+    city = str(meta.get("city") or params.get("city") or "")
+    has_weather_payload = any(k in meta for k in ("temperature", "temp", "condition", "forecast"))
+    w_data = meta if has_weather_payload else get_weather_data(city)
     if isinstance(w_data, dict) and w_data.get("success", True):
         return [{
             "id": f"card-weather-{uuid.uuid4().hex[:8]}",
             "type": "weather",
-            "title": w_data.get("city") or city or "Local Weather",
-            "subtitle": w_data.get("condition", "Clear"),
+            "title": str(w_data.get("city") or city or _format_label(tool)),
+            "subtitle": str(w_data.get("condition") or ""),
             "selected": True,
-            "badge": "Live Weather",
+            "badge": _format_label(meta.get("card_type") or "weather"),
             "payload": w_data,
         }]
     return []
@@ -647,20 +803,20 @@ def _card_stock(tool: str, params: dict, response_text: str, url: str, meta: dic
     return [{
         "id": f"card-stock-{uuid.uuid4().hex[:8]}",
         "type": "stock",
-        "title": str(meta.get("name") or meta.get("symbol") or "Stock"),
+        "title": str(meta.get("name") or meta.get("symbol") or _format_label(tool)),
         "subtitle": str(meta.get("symbol") or ""),
         "url": meta.get("url") or url,
         "selected": True,
-        "badge": meta.get("exchange") or "Market",
+        "badge": str(meta.get("exchange") or _format_label(meta.get("card_type") or "stock")),
         "payload": meta,
     }]
 
 
 def _card_media(tool: str, params: dict, response_text: str, url: str, meta: dict, prompt: str) -> list[dict]:
     snap = _get_media_snapshot()
-    title = meta.get("title") or snap.get("title") or params.get("query") or "Now Playing"
-    artist = meta.get("artist") or snap.get("artist") or "Amigo Media"
-    status = meta.get("status") or snap.get("status") or "playing"
+    title = meta.get("title") or snap.get("title") or params.get("query") or _format_label(tool)
+    artist = meta.get("artist") or snap.get("artist") or ""
+    status = meta.get("status") or snap.get("status") or ""
     return [{
         "id": f"card-media-{uuid.uuid4().hex[:8]}",
         "type": "media",
@@ -668,12 +824,12 @@ def _card_media(tool: str, params: dict, response_text: str, url: str, meta: dic
         "subtitle": str(artist),
         "url": url or meta.get("url"),
         "selected": True,
-        "badge": str(status).title(),
+        "badge": _format_label(str(status or "media")),
         "payload": {
             "title": title,
             "artist": artist,
             "status": status,
-            "volume": snap.get("volume", 50),
+            "volume": snap.get("volume", DEFAULT_MEDIA_VOLUME),
             "url": url or meta.get("url"),
         },
     }]
@@ -683,16 +839,16 @@ def _card_timer(tool: str, params: dict, response_text: str, url: str, meta: dic
     if not meta.get("seconds"):
         return []
     secs = _safe_int(meta["seconds"], 0, min_val=0)
-    label = params.get("label") or "Timer"
+    label = str(params.get("label") or meta.get("label") or _format_label(tool))
     mins, rem_s = divmod(secs, 60)
     return [{
         "id": f"card-timer-{uuid.uuid4().hex[:8]}",
         "type": "timer",
-        "title": str(label),
-        "subtitle": f"{mins}m {rem_s}s countdown",
+        "title": label,
+        "subtitle": f"{mins}m {rem_s}s",
         "selected": True,
-        "badge": "Timer",
-        "payload": {"tool": "set_timer", "seconds": secs, "duration_seconds": secs, "label": label},
+        "badge": _format_label("timer"),
+        "payload": {"tool": tool, "seconds": secs, "duration_seconds": secs, "label": label},
     }]
 
 
@@ -703,10 +859,10 @@ def _card_reminder(tool: str, params: dict, response_text: str, url: str, meta: 
     return [{
         "id": f"card-reminder-{uuid.uuid4().hex[:8]}",
         "type": "reminder",
-        "title": "Reminders" if tool == "list_reminders" else "Reminder Set",
-        "subtitle": f"{len(reminders)} active" if isinstance(reminders, list) else response_text,
+        "title": _format_label(tool),
+        "subtitle": str(len(reminders)) if isinstance(reminders, list) else response_text,
         "selected": True,
-        "badge": "Reminders",
+        "badge": _format_label("reminder"),
         "payload": {"reminders": reminders or []},
     }]
 
@@ -715,20 +871,34 @@ _CardBuilder = Callable[[str, dict, str, str, dict, str], list[dict]]
 
 _CARD_BUILDERS: dict[str, _CardBuilder] = {
     "weather": _card_weather,
-    "get_weather": _card_weather,
-    "stock_quote": _card_stock,
-    "get_stock": _card_stock,
-    "play_youtube": _card_media,
-    "get_current_media": _card_media,
-    "play_media": _card_media,
-    "pause_media": _card_media,
-    "next_track": _card_media,
-    "prev_track": _card_media,
-    "media_control": _card_media,
-    "set_timer": _card_timer,
-    "set_reminder": _card_reminder,
-    "list_reminders": _card_reminder,
+    "stock": _card_stock,
+    "media": _card_media,
+    "timer": _card_timer,
+    "reminder": _card_reminder,
 }
+
+
+def _infer_card_type(tool_low: str, meta: dict[str, Any]) -> str:
+    """Resolve card type from explicit metadata, registry declarations, or payload structure."""
+    if meta.get("card_type"):
+        return str(meta["card_type"]).strip().lower()
+
+    registry_map = getattr(tool_registry, "TOOL_CARD_TYPES", None)
+    if isinstance(registry_map, dict) and tool_low in registry_map:
+        return str(registry_map[tool_low]).strip().lower()
+
+    if meta.get("price") is not None:
+        return "stock"
+    if meta.get("seconds"):
+        return "timer"
+    if "reminders" in meta:
+        return "reminder"
+    if any(k in meta for k in ("temperature", "temp", "condition", "forecast", "humidity")):
+        return "weather"
+    if any(k in meta for k in ("video_id", "artist", "track", "playback_status")):
+        return "media"
+
+    return tool_low if tool_low in _CARD_BUILDERS else ""
 
 
 def _build_action_cards(
@@ -745,45 +915,44 @@ def _build_action_cards(
     safe_params = params if isinstance(params, dict) else {}
 
     if meta.get("requires_confirmation"):
-        pending_tool = meta.get("action_type") or tool_low
+        pending_tool = str(meta.get("action_type") or tool_low)
         return [{
             "id": f"card-confirm-{uuid.uuid4().hex[:8]}",
             "type": "confirmation",
-            "title": "Confirmation Required",
-            "subtitle": response_text or f"Confirm {_format_tool_label(pending_tool)}",
+            "title": _format_label("confirmation_required"),
+            "subtitle": response_text or _format_label(pending_tool),
             "selected": True,
-            "badge": "Confirm",
+            "badge": _format_label("confirm"),
             "actionType": "execute",
             "payload": {**safe_params, "tool": pending_tool, "confirmed": True, "original_prompt": prompt},
         }]
 
-    if tool_low == "clarification" or meta.get("requires_clarification"):
-        candidates = meta.get("candidates") or []
+    candidates = meta.get("candidates")
+    if meta.get("requires_clarification") or (isinstance(candidates, list) and candidates):
         cards: list[dict[str, Any]] = []
-        for idx, cand in enumerate(candidates[:4]):
-            cand_tool = cand.get("tool") if isinstance(cand, dict) else str(cand)
+        for idx, cand in enumerate((candidates or [])[:MAX_CLARIFICATION_CARDS]):
+            cand_tool = str(cand.get("tool") if isinstance(cand, dict) else cand)
             cand_label = (
-                cand.get("label")
+                str(cand["label"])
                 if isinstance(cand, dict) and cand.get("label")
-                else _format_tool_label(cand_tool)
+                else _format_label(cand_tool)
             )
-            cand_params = cand.get("params", {}) if isinstance(cand, dict) else {}
+            cand_params = cand.get("params", {}) if isinstance(cand, dict) and isinstance(cand.get("params"), dict) else {}
             cards.append({
                 "id": f"card-clarify-{idx}-{uuid.uuid4().hex[:6]}",
                 "type": "general",
                 "title": cand_label,
-                "subtitle": f"Run {_format_tool_label(cand_tool)}",
+                "subtitle": _format_label(cand_tool),
                 "selected": idx == 0,
-                "badge": "Option",
+                "badge": _format_label("option"),
                 "actionType": "execute",
                 "payload": {**cand_params, "tool": cand_tool, "query": prompt, "original_prompt": prompt},
             })
         if cards:
             return cards
 
-    # Allow metadata to override card type dynamically for any future tool
-    card_key = str(meta.get("card_type") or tool_low).lower()
-    builder = _CARD_BUILDERS.get(card_key)
+    card_type = _infer_card_type(tool_low, meta)
+    builder = _CARD_BUILDERS.get(card_type)
     if builder:
         built = builder(tool_low, safe_params, response_text, url, meta, prompt)
         if built:
@@ -793,11 +962,11 @@ def _build_action_cards(
         return [{
             "id": f"card-link-{uuid.uuid4().hex[:8]}",
             "type": "link",
-            "title": safe_params.get("query") or safe_params.get("url") or "Open Resource",
+            "title": str(safe_params.get("query") or safe_params.get("url") or url),
             "subtitle": str(url),
             "url": str(url),
             "selected": True,
-            "badge": _format_tool_label(tool_low),
+            "badge": _format_label(tool_low),
             "actionType": "navigate",
         }]
 
@@ -805,15 +974,34 @@ def _build_action_cards(
 
 
 # ═══════════════════════════════════════════════════════════════
-#  Flask HTTP Routes & API
+#  Flask Hooks, Static Serving & Error Handling
 # ═══════════════════════════════════════════════════════════════
+
+@app.before_request
+def handle_cors_preflight():
+    if request.method == "OPTIONS":
+        return Response(status=204)
+    return None
+
 
 @app.after_request
 def add_cors_headers(response):
-    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Origin"] = CORS_ALLOW_ORIGIN
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
     return response
+
+
+@app.errorhandler(Exception)
+def handle_api_exception(exc: Exception):
+    if isinstance(exc, HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify({"success": False, "error": exc.description}), exc.code
+        return exc
+    logger.exception("[Unhandled Error] %s %s: %s", request.method, request.path, exc)
+    if request.path.startswith("/api/"):
+        return jsonify({"success": False, "error": str(exc)}), 500
+    return Response(DEFAULT_ERROR_MESSAGE, status=500, mimetype="text/plain")
 
 
 _UI_DIST_DIR = os.path.join(_PROJECT_ROOT, "ui_app", "dist")
@@ -830,7 +1018,7 @@ def index():
     return jsonify({
         "status": "online",
         "service": SERVICE_NAME,
-        "model": info.get("name", "Local LLM"),
+        "model": info.get("name", ""),
     })
 
 
@@ -845,63 +1033,64 @@ def favicon():
     return send_from_directory(_UI_DIST_DIR, "favicon.ico") if os.path.exists(fav) else Response(status=204)
 
 
-UPLOAD_DIR = os.environ.get("AMIGO_UPLOAD_DIR", os.path.join(_PROJECT_ROOT, "rag_data", "uploads"))
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".svg", ".ico"})
+# ═══════════════════════════════════════════════════════════════
+#  File Upload & Core Assistant API
+# ═══════════════════════════════════════════════════════════════
+
+def _build_safe_upload_path(raw_filename: str) -> tuple[str, str]:
+    base = os.path.basename(raw_filename or "").strip()
+    if not base or base in {".", ".."}:
+        base = "upload.bin"
+    sanitized = re.sub(r"[^a-zA-Z0-9_.-]", "_", base).lstrip(".") or "upload.bin"
+    unique_name = f"{int(time.time())}_{uuid.uuid4().hex[:8]}_{sanitized}"
+    return base, os.path.join(UPLOAD_DIR, unique_name)
 
 
-@app.route("/api/upload", methods=["POST", "OPTIONS"])
+@app.route("/api/upload", methods=["POST"])
 def api_upload():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
-
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     filename: str | None = None
     saved_path: str | None = None
+    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
 
     if "file" in request.files and request.files["file"].filename:
         f = request.files["file"]
-        raw_filename = os.path.basename(f.filename or "upload.bin")
-        safe_name = f"{int(time.time())}_{re.sub(r'[^a-zA-Z0-9_.-]', '_', raw_filename)}"
-        saved_path = os.path.join(UPLOAD_DIR, safe_name)
+        filename, saved_path = _build_safe_upload_path(f.filename or "")
         f.save(saved_path)
-        filename = raw_filename
     elif request.is_json:
         data = _json_body()
-        raw_filename = os.path.basename(str(data.get("filename") or "upload.bin"))
-        b64_data = str(data.get("fileData") or "")
-        if b64_data:
-            if "," in b64_data:
-                b64_data = b64_data.split(",", 1)[1]
-            try:
-                safe_name = f"{int(time.time())}_{re.sub(r'[^a-zA-Z0-9_.-]', '_', raw_filename)}"
-                saved_path = os.path.join(UPLOAD_DIR, safe_name)
-                with open(saved_path, "wb") as wf:
-                    wf.write(base64.b64decode(b64_data))
-                filename = raw_filename
-            except Exception as be:
-                logger.error("[Upload] Base64 decode error: %s", be)
+        b64_data = str(data.get("fileData") or "").strip()
+        if not b64_data:
+            return jsonify({"success": False, "error": "Missing fileData"}), 400
+        if "," in b64_data:
+            b64_data = b64_data.split(",", 1)[1]
+        try:
+            decoded = base64.b64decode(b64_data, validate=True)
+        except (binascii.Error, ValueError) as be:
+            logger.warning("[Upload] Invalid base64 data: %s", be)
+            return jsonify({"success": False, "error": "Invalid base64 file data"}), 400
+        if not decoded:
+            return jsonify({"success": False, "error": "Empty file data"}), 400
+        if len(decoded) > max_bytes:
+            return jsonify({"success": False, "error": f"File exceeds {MAX_UPLOAD_MB}MB limit"}), 413
+        filename, saved_path = _build_safe_upload_path(str(data.get("filename") or ""))
+        with open(saved_path, "wb") as wf:
+            wf.write(decoded)
 
     if not saved_path or not os.path.exists(saved_path):
         return jsonify({"success": False, "error": "No file uploaded or invalid file data"}), 400
 
-    ext = os.path.splitext(filename or saved_path)[1].lower()
     file_size = os.path.getsize(saved_path)
-    if ext == ".pdf":
-        file_type = "pdf"
-    elif ext in IMAGE_EXTENSIONS:
-        file_type = "image"
-    elif ext in rag_engine.SUPPORTED_EXTENSIONS:
-        file_type = "document"
-    else:
-        file_type = "generic"
-
+    file_type = _detect_file_type(filename or saved_path)
     extracted_preview = ""
+    indexed = False
+
     if file_type in ("pdf", "document"):
         try:
             extracted_text = rag_engine.extract_text(saved_path)
-            extracted_preview = (extracted_text or "").strip()[:800]
+            extracted_preview = (extracted_text or "").strip()[:PREVIEW_MAX_CHARS]
             rag_engine.index_document(saved_path)
+            indexed = True
             rag_engine.update_active_state("active_file", {"path": saved_path, "name": filename, "type": file_type})
         except Exception as e:
             logger.error("[Upload] Error indexing %s: %s", saved_path, e)
@@ -912,8 +1101,9 @@ def api_upload():
 
             with Image.open(saved_path) as img:
                 ocr_text = read_text_from_image(img) or ""
-            visual_desc = analyze_image(saved_path, question="Summarize and describe what is visible in this image.")
-            extracted_preview = visual_desc or ocr_text.strip()[:800]
+            visual_desc = analyze_image(saved_path, question=DEFAULT_IMAGE_PROMPT)
+            extracted_preview = visual_desc or ocr_text.strip()[:PREVIEW_MAX_CHARS]
+            indexed = True
             rag_engine.update_active_state(
                 "active_file",
                 {
@@ -921,7 +1111,7 @@ def api_upload():
                     "name": filename,
                     "type": "image",
                     "description": visual_desc,
-                    "ocr_text": ocr_text.strip()[:1000],
+                    "ocr_text": ocr_text.strip()[:OCR_MAX_CHARS],
                 },
             )
         except Exception as e:
@@ -929,20 +1119,18 @@ def api_upload():
 
     return jsonify({
         "success": True,
+        "indexed": indexed,
         "filename": filename,
         "filepath": saved_path,
         "fileType": file_type,
         "size": file_size,
         "extractedPreview": extracted_preview,
-        "message": f"Successfully uploaded and indexed {filename}",
+        "message": f"Uploaded {filename}" + (" (indexed)" if indexed else ""),
     })
 
 
-@app.route("/api/assistant/process", methods=["POST", "OPTIONS"])
+@app.route("/api/assistant/process", methods=["POST"])
 def api_assistant_process():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
-
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
@@ -952,7 +1140,7 @@ def api_assistant_process():
         return jsonify({
             "status": "online",
             "message": f"{SERVICE_NAME} online",
-            "model": info.get("name", "Local LLM"),
+            "model": info.get("name", ""),
             "version": SERVICE_VERSION,
         })
 
@@ -962,25 +1150,37 @@ def api_assistant_process():
 
     if not prompt:
         if isinstance(attachment, dict) and attachment.get("filename"):
-            prompt = DEFAULT_ATTACHMENT_PROMPT.format(filename=attachment.get("filename"))
+            att_name = str(attachment["filename"])
+            try:
+                prompt = DEFAULT_ATTACHMENT_PROMPT.format(filename=att_name)
+            except Exception:
+                prompt = f"{DEFAULT_ATTACHMENT_PROMPT} {att_name}".strip()
         else:
             return jsonify({"error": "Empty prompt"}), 400
 
     attached_file_context = ""
     if isinstance(attachment, dict):
-        att_filename = attachment.get("filename", "")
-        att_path = attachment.get("filepath", "")
-        att_type = attachment.get("fileType", "")
-        att_preview = attachment.get("extractedPreview", "")
-        if att_path and os.path.exists(att_path):
-            rag_engine.update_active_state("active_file", {"path": att_path, "name": att_filename})
+        att_filename = str(attachment.get("filename") or "")
+        att_path = str(attachment.get("filepath") or "")
+        att_type = str(attachment.get("fileType") or _detect_file_type(att_filename))
+        att_preview = str(attachment.get("extractedPreview") or "")
+
+        if att_path and os.path.exists(att_path) and _is_allowed_attachment_path(att_path):
+            active_payload: dict[str, Any] = {"path": att_path, "name": att_filename, "type": att_type}
+            if att_type == "image" and att_preview:
+                active_payload["description"] = att_preview
+            rag_engine.update_active_state("active_file", active_payload)
+
             if att_type in ("pdf", "document"):
-                doc_ctx = rag_engine.build_file_context(att_path, prompt) or rag_engine.extract_text(att_path)[:3000]
+                doc_ctx = (
+                    rag_engine.build_file_context(att_path, prompt)
+                    or (rag_engine.extract_text(att_path) or "")[:DOC_CONTEXT_MAX_CHARS]
+                )
                 attached_file_context = f"[Attached Document: {att_filename}]\n{doc_ctx}"
             elif att_type == "image":
-                attached_file_context = f"[Attached Image: {att_filename}]\nExtracted Visual OCR Text:\n{att_preview}"
+                attached_file_context = f"[Attached Image: {att_filename}]\n{att_preview}"
         elif att_preview:
-            attached_file_context = f"[Attached File: {att_filename}]\nContent:\n{att_preview}"
+            attached_file_context = f"[Attached File: {att_filename}]\n{att_preview}"
 
     broadcaster.broadcast("chat_message", {"sender": "user", "text": prompt})
 
@@ -990,13 +1190,13 @@ def api_assistant_process():
         display_prompt=prompt,
         attached_context=attached_file_context,
     )
-    tool = result.get("tool", "chat")
-    params = result.get("params", {})
-    response_text = _extract_text_from_json(result.get("response", ""))
-    url = result.get("url") or ""
-    result_metadata = result.get("metadata", {})
+    tool = str(result.get("tool") or DEFAULT_CHAT_TOOL)
+    params = result.get("params") if isinstance(result.get("params"), dict) else {}
+    response_text = _extract_text_from_json(str(result.get("response") or ""))
+    url = str(result.get("url") or "")
+    result_metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
 
-    speech_reply = normalize_text_for_tts(response_text) if tool not in _SILENT_TOOLS else ""
+    speech_reply = normalize_text_for_tts(response_text) if not _is_silent_tool(tool, result_metadata) else ""
 
     action_cards = _build_action_cards(
         tool=tool,
@@ -1007,18 +1207,13 @@ def api_assistant_process():
         prompt=prompt,
     )
     has_multiple_cards = bool(
-        tool == "clarification"
-        or result_metadata.get("requires_clarification")
+        result_metadata.get("requires_clarification")
+        or result_metadata.get("candidates")
         or len(action_cards) > 1
     )
 
-    status = result_metadata.get("status") or "completed"
-    headlines = {
-        "requires_clarification": "Clarification Needed",
-        "offline": "Offline",
-        "failed": "Action Failed",
-    }
-    headline = headlines.get(status, "Action Completed")
+    status = str(result_metadata.get("status") or "completed")
+    headline = str(result_metadata.get("headline") or _format_label(status))
 
     return jsonify({
         "speechReply": speech_reply,
@@ -1031,135 +1226,146 @@ def api_assistant_process():
         "executionSummary": {
             "status": status,
             "headline": headline,
-            "details": response_text or f"{headline}: {_format_tool_label(tool)}.",
+            "details": response_text or f"{headline}: {_format_label(tool)}.",
             "secondaryDetails": url,
         },
         "metadata": {**result_metadata, "params": params},
         "generatedContent": result_metadata.get("generated_content"),
         "contentType": result_metadata.get("content_type"),
         "contentTopic": result_metadata.get("topic"),
-        "showGeneratedPanel": result_metadata.get("showGeneratedPanel", False),
+        "showGeneratedPanel": bool(result_metadata.get("showGeneratedPanel", False)),
         "url": url,
     })
 
 
-@app.route("/api/assistant/process/action", methods=["POST", "OPTIONS"])
-@app.route("/api/action/execute", methods=["POST", "OPTIONS"])
+@app.route("/api/assistant/process/action", methods=["POST"])
+@app.route("/api/action/execute", methods=["POST"])
 def api_action_execute():
-    """Execute action card callback AND record it in conversation memory for follow-ups."""
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
+    """Execute action card callback and record the cleaned turn in conversation memory."""
     data = _json_body()
     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-    tool = payload.get("tool") or data.get("type", "chat")
-    if tool in UI_TOOL_HANDLERS:
-        try:
-            stop_speaking()
-            history = rag_engine.get_recent_conversations(6)
-            query_text = data.get("title") or payload.get("query") or payload.get("path") or tool
-            spoken, url, metadata = execute_tool(
-                tool,
-                payload,
-                query=str(query_text),
-                conversation_history=history,
+    tool = str(payload.get("tool") or data.get("type") or "").strip()
+
+    if not tool or tool not in UI_TOOL_HANDLERS:
+        return jsonify({"success": False, "error": f"Unsupported action tool: {tool or 'none'}"}), 400
+
+    speech_dispatched = False
+    try:
+        stop_speaking()
+        set_assistant_state("processing")
+        history = rag_engine.get_recent_conversations(VOICE_HISTORY_LIMIT)
+        query_text = str(data.get("title") or payload.get("query") or payload.get("path") or tool)
+        raw_spoken, url, metadata = execute_tool(
+            tool,
+            payload,
+            query=query_text,
+            conversation_history=history,
+        )
+        safe_meta = metadata if isinstance(metadata, dict) else {}
+        cleaned_spoken, _ = _clean_assistant_reply(str(raw_spoken or ""))
+
+        orig_prompt = payload.get("original_prompt") or payload.get("query")
+        if orig_prompt:
+            rag_engine.add_user_fact(
+                f"Clarification: '{orig_prompt}' -> tool '{tool}'",
+                category="user_correction",
+                source="correction",
+                confidence=1.0,
             )
 
-            orig_prompt = payload.get("original_prompt") or payload.get("query")
-            if orig_prompt:
-                rag_engine.add_user_fact(
-                    f"User clarification: For request '{orig_prompt}', user chose tool '{tool}'",
-                    category="user_correction",
-                    source="correction",
-                    confidence=1.0,
-                )
+        memory_reply = cleaned_spoken or _format_label(tool)
+        _bg_tasks.submit(add_to_memory, query_text, memory_reply, tool=tool, params=payload, url=url)
 
-            add_to_memory(str(query_text), spoken or f"Executed {tool}", tool=tool, params=payload)
-
-            if spoken:
-                spoken, _ = _strip_reasoning(spoken)
-                spoken = _extract_text_from_json(spoken)
-                spoken = _normalize_llm_markdown(spoken)
-                if tool not in _SILENT_TOOLS:
-                    _bg_tasks.submit(speak, spoken)
-                broadcaster.broadcast(
-                    "chat_message",
-                    {
-                        "sender": "assistant",
-                        "text": spoken,
-                        "tool": tool,
-                        "url": url,
-                    },
-                )
-
-            success = (metadata or {}).get("status") not in {"blocked", "failed"}
-            return (
-                jsonify({"success": success, "message": spoken or "Executed", "url": url, "metadata": metadata or {}}),
-                403 if not success else 200,
+        if cleaned_spoken:
+            if not _is_silent_tool(tool, safe_meta):
+                speech_dispatched = True
+                _bg_tasks.submit(speak, cleaned_spoken)
+            broadcaster.broadcast(
+                "chat_message",
+                {
+                    "sender": "assistant",
+                    "text": cleaned_spoken,
+                    "tool": tool,
+                    "url": url,
+                },
             )
-        except Exception as err:
-            logger.exception("[Action Execute Error]: %s", err)
-            return jsonify({"success": False, "error": str(err)}), 500
-    return jsonify({"success": True, "message": "Action completed"})
+
+        status = str(safe_meta.get("status") or "completed").lower()
+        if status == "blocked":
+            http_code, success = 403, False
+        elif status == "failed":
+            http_code, success = 500, False
+        else:
+            http_code, success = 200, True
+
+        return (
+            jsonify({
+                "success": success,
+                "message": cleaned_spoken or _format_label(status),
+                "url": url,
+                "metadata": safe_meta,
+            }),
+            http_code,
+        )
+    except Exception as err:
+        logger.exception("[Action Execute Error]: %s", err)
+        return jsonify({"success": False, "error": str(err)}), 500
+    finally:
+        if not speech_dispatched:
+            reset_assistant_state_if("processing", "idle")
 
 
-@app.route("/api/feedback", methods=["POST", "OPTIONS"])
+@app.route("/api/feedback", methods=["POST"])
 def api_feedback():
-    """Record user feedback (Good / Wrong correction) into memory."""
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
+    """Record user feedback (positive verification or correction) into memory."""
     data = _json_body()
-    fb_type = str(data.get("type") or "good").strip().lower()
+    fb_type = str(data.get("type") or "").strip().lower()
     query = str(data.get("query") or "").strip()
     resp = str(data.get("response") or "").strip()
     correction = str(data.get("correction") or "").strip()
 
-    try:
-        if fb_type == "good":
-            fact = f"User verified helpful: For '{query or 'query'}', the answer was accurate."
-            rag_engine.add_user_fact(fact, category="user_preference", source="inferred", confidence=0.8)
-            logger.info("[Feedback] Recorded positive reinforcement: %s", fact)
-            return jsonify({"status": "ok", "message": "Positive feedback recorded"})
-        if fb_type == "wrong":
-            fact = f"User correction: For '{query or 'query'}', the user clarified: '{correction}' (correction over '{resp[:120]}')"
-            rag_engine.add_user_fact(fact, category="user_correction", source="correction", confidence=1.0)
-            logger.info("[Feedback] Recorded correction: %s", fact)
-            return jsonify({"status": "ok", "message": "Correction saved to memory"})
-        return jsonify({"status": "error", "message": "Unknown feedback type"}), 400
-    except Exception as err:
-        logger.exception("[Feedback Error]: %s", err)
-        return jsonify({"status": "error", "error": str(err)}), 500
+    if fb_type == "good":
+        fact = f"Verified accurate for '{query}'" if query else "Verified response accurate"
+        rag_engine.add_user_fact(fact, category="user_preference", source="inferred", confidence=0.8)
+        logger.info("[Feedback] Recorded positive reinforcement: %s", fact)
+        return jsonify({"status": "ok", "message": "Feedback recorded"})
+
+    if fb_type == "wrong":
+        if not correction:
+            return jsonify({"status": "error", "message": "Correction text is required"}), 400
+        fact = f"Correction for '{query}': '{correction}' (replaced '{resp[:120]}')"
+        rag_engine.add_user_fact(fact, category="user_correction", source="correction", confidence=1.0)
+        logger.info("[Feedback] Recorded correction: %s", fact)
+        return jsonify({"status": "ok", "message": "Correction recorded"})
+
+    return jsonify({"status": "error", "message": "Unknown feedback type"}), 400
 
 
-@app.route("/api/transcribe", methods=["POST", "OPTIONS"])
+@app.route("/api/transcribe", methods=["POST"])
 def api_transcribe():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     data = _json_body()
     audio_b64 = data.get("audioData") or data.get("audio") or ""
-    if audio_b64:
-        try:
-            return jsonify({"transcription": transcribe_b64(audio_b64)})
-        except Exception as e:
-            return jsonify({"transcription": "", "error": str(e)}), 500
-    return jsonify({"transcription": data.get("text", "")})
+    if isinstance(audio_b64, str) and audio_b64.strip():
+        return jsonify({"transcription": transcribe_b64(audio_b64)})
+    return jsonify({"transcription": str(data.get("text") or "")})
 
 
-@app.route("/api/speak", methods=["POST", "OPTIONS"])
+@app.route("/api/speak", methods=["POST"])
 def api_speak():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     data = _json_body()
     text = str(data.get("text") or "").strip()
     if not text:
         return jsonify({"success": False, "error": "Empty text"}), 400
-    speak(text, voice=data.get("voice"))
+    voice = data.get("voice")
+    if bool(data.get("blocking", False)):
+        speak(text, voice=voice)
+    else:
+        _bg_tasks.submit(speak, text, voice=voice)
     return jsonify({"success": True})
 
 
-@app.route("/api/stop-speaking", methods=["POST", "OPTIONS"])
+@app.route("/api/stop-speaking", methods=["POST"])
 def api_stop_speaking():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     stop_speaking()
     return jsonify({"success": True})
 
@@ -1172,7 +1378,7 @@ def events():
             yield "data: " + json.dumps({"type": "state_change", "state": get_assistant_state()}) + "\n\n"
             while True:
                 try:
-                    yield q.get(timeout=15.0)
+                    yield q.get(timeout=SSE_KEEPALIVE_SECONDS)
                 except queue.Empty:
                     yield ": ping\n\n"
         except GeneratorExit:
@@ -1182,7 +1388,7 @@ def events():
             while not q.empty():
                 try:
                     q.get_nowait()
-                except Exception:
+                except queue.Empty:
                     break
 
     return Response(stream(), mimetype="text/event-stream")
@@ -1212,12 +1418,12 @@ def get_system_stats():
         return jsonify({"cpu": 0, "ram": 0, "battery": None, "plugged": None, "online": False})
 
 
-@app.route("/api/internal/broadcast", methods=["POST", "OPTIONS"])
+@app.route("/api/internal/broadcast", methods=["POST"])
 def api_internal_broadcast():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     payload = _json_body()
-    event_type = str(payload.get("type") or "chat_message")
+    event_type = str(payload.get("type") or "").strip()
+    if not event_type:
+        return jsonify({"status": "error", "error": "Missing event type"}), 400
     broadcaster.broadcast(event_type, payload.get("data") if isinstance(payload.get("data"), dict) else {})
     return jsonify({"status": "ok", "broadcasted": event_type})
 
@@ -1225,12 +1431,21 @@ def api_internal_broadcast():
 @app.route("/api/history")
 def get_history():
     mem = rag_engine.load_memory()
-    if isinstance(mem, dict):
-        for key in ("recent_conversations", "conversations"):
-            for c in mem.get(key, []):
-                if isinstance(c, dict) and "assistant" in c:
-                    c["assistant"] = _normalize_llm_markdown(c.get("assistant") or "")
-    return jsonify(mem)
+    if not isinstance(mem, dict):
+        return jsonify({})
+    out = dict(mem)
+    for key in ("recent_conversations", "conversations"):
+        if isinstance(out.get(key), list):
+            normalized_list = []
+            for item in out[key]:
+                if isinstance(item, dict) and "assistant" in item:
+                    entry = dict(item)
+                    entry["assistant"] = _normalize_llm_markdown(str(entry.get("assistant") or ""))
+                    normalized_list.append(entry)
+                else:
+                    normalized_list.append(item)
+            out[key] = normalized_list
+    return jsonify(out)
 
 
 @app.route("/api/query", methods=["POST"])
@@ -1238,7 +1453,7 @@ def handle_query():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
-    user_query = str(data.get("query", "")).strip()
+    user_query = str(data.get("query") or "").strip()
     if not user_query:
         return jsonify({"error": "Empty query"}), 400
     broadcaster.broadcast("chat_message", {"sender": "user", "text": user_query})
@@ -1254,123 +1469,95 @@ def handle_quick_action():
     return jsonify(process_query(query, is_voice=False))
 
 
-@app.route("/api/clear-memory", methods=["POST", "OPTIONS"])
-@app.route("/api/history/clear", methods=["POST", "OPTIONS"])
-@app.route("/api/memory/clear", methods=["POST", "OPTIONS"])
+@app.route("/api/clear-memory", methods=["POST"])
+@app.route("/api/history/clear", methods=["POST"])
+@app.route("/api/memory/clear", methods=["POST"])
 def clear_memory():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
-    try:
-        data = _json_body()
-        clear_profile = bool(data.get("clear_profile", False))
-        clear_facts = bool(data.get("clear_facts", False))
-        clear_conversations_memory(clear_profile=clear_profile)
-        if clear_facts and not clear_profile:
-            rag_engine.clear_user_facts()
-        broadcaster.broadcast("history_cleared", {})
-        return jsonify({"success": True, "message": "Memory cleared"})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    data = _json_body()
+    clear_profile = bool(data.get("clear_profile", False))
+    clear_facts = bool(data.get("clear_facts", False))
+    clear_conversations_memory(clear_profile=clear_profile)
+    if clear_facts and not clear_profile:
+        rag_engine.clear_user_facts()
+    broadcaster.broadcast("history_cleared", {})
+    return jsonify({"success": True, "message": "Memory cleared"})
 
 
-@app.route("/api/memories", methods=["GET", "POST", "OPTIONS"])
+@app.route("/api/memories", methods=["GET", "POST"])
 def api_memories_collection():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     if request.method == "GET":
-        try:
-            memories = rag_engine.list_user_memories()
-            return jsonify({"success": True, "memories": memories, "count": len(memories)})
-        except Exception as e:
-            return jsonify({"success": False, "error": str(e)}), 500
+        memories = rag_engine.list_user_memories()
+        return jsonify({"success": True, "memories": memories, "count": len(memories)})
 
     data = _json_body()
     text = str(data.get("text") or "").strip()
-    if len(text) < 3:
-        return jsonify({"success": False, "error": "Memory text must be at least 3 characters"}), 400
-    category = str(data.get("category") or "custom").strip() or "custom"
-    source = str(data.get("source") or "user-stated").strip()
-    raw_conf = data.get("confidence")
-    try:
-        confidence = float(raw_conf) if raw_conf is not None else None
-    except (ValueError, TypeError):
-        confidence = None
-    try:
-        fid = rag_engine.add_user_fact(text, category=category, confidence=confidence, source=source)
-        return jsonify({"success": True, "id": fid, "memories": rag_engine.list_user_memories()})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    if len(text) < MEMORY_MIN_LENGTH:
+        return jsonify({"success": False, "error": f"Memory text must be at least {MEMORY_MIN_LENGTH} characters"}), 400
+    category = str(data.get("category") or DEFAULT_MEMORY_CATEGORY).strip() or DEFAULT_MEMORY_CATEGORY
+    source = str(data.get("source") or DEFAULT_MEMORY_SOURCE).strip() or DEFAULT_MEMORY_SOURCE
+    confidence = _safe_float(data.get("confidence"))
+    fid = rag_engine.add_user_fact(text, category=category, confidence=confidence, source=source)
+    return jsonify({"success": True, "id": fid, "memories": rag_engine.list_user_memories()})
 
 
-@app.route("/api/memories/<path:memory_id>", methods=["PUT", "PATCH", "DELETE", "OPTIONS"])
+@app.route("/api/memories/<path:memory_id>", methods=["PUT", "PATCH", "DELETE"])
 def api_memory_item(memory_id: str):
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     if request.method == "DELETE":
-        try:
-            ok = rag_engine.delete_user_memory(memory_id)
-            if not ok:
-                return jsonify({"success": False, "error": "Memory not found"}), 404
-            return jsonify({"success": True, "id": memory_id})
-        except Exception as e:
-            return jsonify({"success": False, "error": str(e)}), 500
+        ok = rag_engine.delete_user_memory(memory_id)
+        if not ok:
+            return jsonify({"success": False, "error": "Memory not found"}), 404
+        return jsonify({"success": True, "id": memory_id})
 
     data = _json_body()
-    try:
-        updated = rag_engine.update_user_memory(
-            memory_id,
-            text=data.get("text"),
-            category=data.get("category"),
-            confidence=data.get("confidence"),
-            source=data.get("source"),
-            importance=data.get("importance"),
-        )
-        if not updated:
-            return jsonify({"success": False, "error": "Memory not found"}), 404
-        return jsonify({"success": True, "memory": updated})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    updated = rag_engine.update_user_memory(
+        memory_id,
+        text=data.get("text"),
+        category=data.get("category"),
+        confidence=_safe_float(data.get("confidence")),
+        source=data.get("source"),
+        importance=data.get("importance"),
+    )
+    if not updated:
+        return jsonify({"success": False, "error": "Memory not found"}), 404
+    return jsonify({"success": True, "memory": updated})
 
 
 def get_current_user_name() -> str:
     try:
         memory = load_memory()
-        name = memory.get("user_profile", {}).get("identity", {}).get("name") or memory.get("identity", {}).get("name")
-        if name and str(name).strip():
-            return str(name).strip()
+        if isinstance(memory, dict):
+            name = (
+                memory.get("user_profile", {}).get("identity", {}).get("name")
+                or memory.get("identity", {}).get("name")
+            )
+            if name and str(name).strip():
+                return str(name).strip()
     except Exception:
         pass
-    uname = os.getenv("USERNAME") or os.getenv("USER") or ""
-    return uname.strip().capitalize()
+    try:
+        return getpass.getuser().strip().capitalize()
+    except Exception:
+        return (os.getenv("USERNAME") or os.getenv("USER") or "").strip().capitalize()
 
 
-@app.route("/api/settings", methods=["GET", "POST", "OPTIONS"])
+_RESERVED_SETTINGS_KEYS = frozenset({"user_profile", "ui_settings"})
+
+
+@app.route("/api/settings", methods=["GET", "POST"])
 def handle_settings():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     memory = load_memory()
+    if not isinstance(memory, dict):
+        memory = {}
+
     if request.method == "POST":
         data = _json_body()
         ui_settings = memory.setdefault("ui_settings", {})
-        for k in (
-            "isDark",
-            "soundEnabled",
-            "colorTheme",
-            "visualizerMode",
-            "textAnimationStyle",
-            "pluginMode",
-            "greetingText",
-            "autoCycleGreetings",
-            "autoCycleInterval",
-            "backendConfig",
-            "theme",
-            "autoSpeech",
-            "model",
-            "thinkingEnabled",
-            "voice",
-        ):
-            if k in data:
-                ui_settings[k] = data[k]
+
+        if isinstance(data.get("ui_settings"), dict):
+            ui_settings.update(data["ui_settings"])
+        for k, v in data.items():
+            if k not in _RESERVED_SETTINGS_KEYS:
+                ui_settings[k] = v
 
         thinking_val = data.get("thinkingEnabled")
         if thinking_val is None and isinstance(data.get("backendConfig"), dict):
@@ -1392,8 +1579,9 @@ def handle_settings():
 
         if "theme" in data:
             memory.setdefault("user_profile", {}).setdefault("preferences", {})["theme"] = data["theme"]
-        if "model" in data:
-            set_active_model(data["model"])
+        if data.get("model"):
+            if set_active_model(str(data["model"])):
+                broadcaster.broadcast("model_change", get_active_model_info())
 
         save_memory(memory)
         broadcaster.broadcast("settings_updated", data)
@@ -1401,28 +1589,30 @@ def handle_settings():
 
     info = get_active_model_info()
     curr_voice = get_active_voice()
-    ui_settings_resp = memory.get("ui_settings", {})
+    ui_settings_resp = dict(memory.get("ui_settings") or {})
     ui_settings_resp["voice"] = curr_voice
-    u_prof = memory.get("user_profile", {})
-    u_prof.setdefault("preferences", {})["voice"] = curr_voice
+    u_prof = dict(memory.get("user_profile") or {})
+    u_prefs = dict(u_prof.get("preferences") or {})
+    u_prefs["voice"] = curr_voice
+    u_prof["preferences"] = u_prefs
     return jsonify({
         "ui_settings": ui_settings_resp,
         "user_profile": u_prof,
         "user_name": get_current_user_name(),
         "voice": curr_voice,
-        "model": info.get("key", "default"),
-        "model_name": info.get("name", "Local LLM"),
+        "model": info.get("key", ""),
+        "model_name": info.get("name", ""),
         "thinking_enabled": is_thinking_enabled(),
         "available_models": get_available_models(),
         "available_voices": get_voice_catalog(),
     })
 
 
-@app.route("/api/user-profile", methods=["GET", "POST", "OPTIONS"])
+@app.route("/api/user-profile", methods=["GET", "POST"])
 def handle_user_profile():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     memory = load_memory()
+    if not isinstance(memory, dict):
+        memory = {}
     if request.method == "POST":
         data = _json_body()
         user_prof = memory.setdefault("user_profile", {})
@@ -1430,10 +1620,9 @@ def handle_user_profile():
             user_prof.setdefault("identity", {}).update(data["identity"])
         if isinstance(data.get("custom_facts"), list):
             user_prof["custom_facts"] = data["custom_facts"]
-        if "name" in data:
-            user_prof.setdefault("identity", {})["name"] = data["name"]
-        if "role" in data:
-            user_prof.setdefault("identity", {})["role"] = data["role"]
+        for identity_field in ("name", "role"):
+            if identity_field in data:
+                user_prof.setdefault("identity", {})[identity_field] = data[identity_field]
         if isinstance(data.get("preferences"), dict):
             user_prof.setdefault("preferences", {}).update(data["preferences"])
             if v_target := data["preferences"].get("voice"):
@@ -1443,19 +1632,19 @@ def handle_user_profile():
     return jsonify(memory.get("user_profile", {}))
 
 
-@app.route("/api/voices", methods=["GET", "POST", "OPTIONS"])
+@app.route("/api/voices", methods=["GET", "POST"])
 def manage_voices():
-    if request.method == "OPTIONS":
-        return jsonify({"status": "ok"})
     if request.method == "POST":
         data = _json_body()
         v_key = data.get("voice") or data.get("id") or data.get("voice_id")
-        if v_key and isinstance(v_key, str):
+        if v_key and isinstance(v_key, str) and v_key.strip():
             memory = load_memory()
-            v_name = _apply_voice_preference(memory, v_key)
+            if not isinstance(memory, dict):
+                memory = {}
+            active_key, v_name = _apply_voice_preference(memory, v_key)
             save_memory(memory)
-            broadcaster.broadcast("voice_change", {"voice": v_key.lower(), "name": v_name})
-            return jsonify({"success": True, "active_voice": v_key.lower(), "name": v_name})
+            broadcaster.broadcast("voice_change", {"voice": active_key, "name": v_name})
+            return jsonify({"success": True, "active_voice": active_key, "name": v_name})
         return jsonify({"error": "No voice specified"}), 400
 
     return jsonify({"active_voice": get_active_voice(), "catalog": get_voice_catalog()})
@@ -1473,7 +1662,11 @@ def handle_health():
 
 @app.route("/api/shutdown", methods=["POST"])
 def shutdown_server():
-    threading.Thread(target=lambda: (time.sleep(0.5), _graceful_exit(0)), daemon=True).start()
+    threading.Thread(
+        target=lambda: (time.sleep(SHUTDOWN_DELAY_SECONDS), _graceful_exit(0)),
+        daemon=True,
+        name="ServerShutdown",
+    ).start()
     return jsonify({"status": "shutting_down"})
 
 
@@ -1519,49 +1712,81 @@ def get_media_status():
     return jsonify(_get_media_snapshot())
 
 
+def _media_play_pause(_data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    play_pause_media()
+    with _media_lock:
+        _current_media["status"] = "paused" if _current_media.get("status") == "playing" else "playing"
+        snapshot = dict(_current_media)
+    broadcaster.broadcast("media_update", snapshot)
+    return {"success": True, "status": snapshot["status"]}, 200
+
+
+def _media_next(_data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    next_track()
+    return {"success": True}, 200
+
+
+def _media_prev(_data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    prev_track()
+    return {"success": True}, 200
+
+
+def _media_volume(data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    vol = _safe_int(data.get("level"), DEFAULT_MEDIA_VOLUME, min_val=0, max_val=100)
+    set_volume(vol)
+    with _media_lock:
+        _current_media["volume"] = vol
+        snapshot = dict(_current_media)
+    broadcaster.broadcast("media_update", snapshot)
+    return {"success": True, "volume": vol}, 200
+
+
+def _media_play_query(data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    q = str(data.get("query") or "").strip()
+    if not q:
+        return {"success": False, "error": "Empty media query"}, 400
+    tool_name = str(data.get("tool") or MEDIA_PLAY_TOOL).strip()
+    if not tool_name:
+        registry_map = getattr(tool_registry, "TOOL_CARD_TYPES", None)
+        if isinstance(registry_map, dict):
+            tool_name = next((k for k, v in registry_map.items() if v == "media" and k in UI_TOOL_HANDLERS), "")
+    if not tool_name or tool_name not in UI_TOOL_HANDLERS:
+        return {"success": False, "error": "No media playback tool configured"}, 503
+    spoken, url, meta = execute_tool(tool_name, {"query": q}, query=q)
+    return {"success": True, "message": spoken, "url": url, "metadata": meta or {}}, 200
+
+
+_MEDIA_ACTION_HANDLERS: dict[str, Callable[[dict[str, Any]], tuple[dict[str, Any], int]]] = {
+    "play_pause": _media_play_pause,
+    "next": _media_next,
+    "prev": _media_prev,
+    "volume": _media_volume,
+    "play_query": _media_play_query,
+}
+
+
 @app.route("/api/media/control", methods=["POST"])
 def handle_media_control():
     data = _json_body()
-    action = str(data.get("action") or "")
-    if action == "play_pause":
-        play_pause_media()
-        with _media_lock:
-            _current_media["status"] = "paused" if _current_media.get("status") == "playing" else "playing"
-            snapshot = dict(_current_media)
-        broadcaster.broadcast("media_update", snapshot)
-        return jsonify({"success": True, "status": snapshot["status"]})
-    if action == "next":
-        next_track()
-        return jsonify({"success": True})
-    if action == "prev":
-        prev_track()
-        return jsonify({"success": True})
-    if action == "volume":
-        vol = _safe_int(data.get("level"), 50, min_val=0, max_val=100)
-        set_volume(vol)
-        with _media_lock:
-            _current_media["volume"] = vol
-            snapshot = dict(_current_media)
-        broadcaster.broadcast("media_update", snapshot)
-        return jsonify({"success": True, "volume": vol})
-    if action == "play_query":
-        q = str(data.get("query") or "").strip()
-        if q:
-            execute_tool("play_youtube", {"query": q}, query=q, spoken=f"Playing {q}")
-        return jsonify({"success": True})
-    return jsonify({"error": "Unknown action"}), 400
+    action = str(data.get("action") or "").strip().lower()
+    handler = _MEDIA_ACTION_HANDLERS.get(action)
+    if not handler:
+        return jsonify({"error": f"Unknown media action: {action or 'none'}"}), 400
+    body, code = handler(data)
+    return jsonify(body), code
 
 
 @app.route("/api/models", methods=["GET", "POST"])
 def manage_models():
     if request.method == "POST":
         model_key = str(_json_body().get("model") or "").strip()
-        if model_key:
-            ok = set_active_model(model_key)
-            info = get_active_model_info()
+        if not model_key:
+            return jsonify({"error": "No model specified"}), 400
+        ok = set_active_model(model_key)
+        info = get_active_model_info()
+        if ok:
             broadcaster.broadcast("model_change", info)
-            return jsonify({"success": ok, "active_model": info})
-        return jsonify({"error": "No model specified"}), 400
+        return jsonify({"success": ok, "active_model": info}), (200 if ok else 400)
     return jsonify({"active": get_active_model_info(), "available": get_available_models()})
 
 
@@ -1575,10 +1800,11 @@ def trigger_listen():
 def manage_reminders():
     if request.method == "POST":
         data = _json_body()
+        is_timer = data.get("type") == "timer" or "duration" in data
         res = (
-            handle_set_timer(data, str(data.get("query", "")))
-            if "duration" in data
-            else handle_set_reminder(data, str(data.get("query", "")))
+            handle_set_timer(data, str(data.get("query") or ""))
+            if is_timer
+            else handle_set_reminder(data, str(data.get("query") or ""))
         )
         return jsonify({"success": True, "message": res})
     if request.method == "DELETE":
@@ -1639,26 +1865,33 @@ def rag_debug_search_endpoint():
 
 @app.route("/api/rag/reindex", methods=["POST"])
 def rag_reindex_endpoint():
-    try:
-        force = bool(_json_body().get("force", True))
-        indexer = get_indexer(rag_engine)
+    global _reindex_active
+    force = bool(_json_body().get("force", True))
+    indexer = get_indexer(rag_engine)
 
-        def _progress_cb(processed, total, indexed, skipped, fname):
-            broadcaster.broadcast(
-                "rag_indexing_progress",
-                {
-                    "is_indexing": True,
-                    "files_total": total,
-                    "files_processed": processed,
-                    "files_indexed": indexed,
-                    "files_skipped": skipped,
-                    "progress_percent": round((processed / max(total, 1)) * 100, 1),
-                    "current_file": fname,
-                    "status_message": f"Processing ({processed}/{total}): {fname}",
-                },
-            )
+    with _reindex_lock:
+        if _reindex_active or indexer.get_status().get("is_indexing"):
+            return jsonify({"success": False, "message": "Re-indexing already in progress"}), 409
+        _reindex_active = True
 
-        def _run():
+    def _progress_cb(processed, total, indexed, skipped, fname):
+        broadcaster.broadcast(
+            "rag_indexing_progress",
+            {
+                "is_indexing": True,
+                "files_total": total,
+                "files_processed": processed,
+                "files_indexed": indexed,
+                "files_skipped": skipped,
+                "progress_percent": round((processed / max(total, 1)) * 100, 1),
+                "current_file": fname,
+                "status_message": f"{processed}/{total}: {fname}",
+            },
+        )
+
+    def _run():
+        global _reindex_active
+        try:
             broadcaster.broadcast(
                 "rag_indexing_progress",
                 {
@@ -1666,11 +1899,16 @@ def rag_reindex_endpoint():
                     "files_total": 0,
                     "files_processed": 0,
                     "progress_percent": 0.0,
-                    "current_file": "Scanning...",
-                    "status_message": "Scanning directories...",
+                    "current_file": "",
+                    "status_message": "scanning",
                 },
             )
             indexer.full_index(force=force, progress_cb=_progress_cb)
+        except Exception as err:
+            logger.exception("[RAG Reindex Error]: %s", err)
+        finally:
+            with _reindex_lock:
+                _reindex_active = False
             st = indexer.get_status()
             broadcaster.broadcast(
                 "rag_indexing_progress",
@@ -1682,144 +1920,117 @@ def rag_reindex_endpoint():
                 },
             )
 
-        threading.Thread(target=_run, daemon=True, name="rag-manual-reindex").start()
-        return jsonify({"success": True, "message": "Re-indexing started in background."})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    threading.Thread(target=_run, daemon=True, name="rag-manual-reindex").start()
+    return jsonify({"success": True, "message": "Re-indexing started"})
 
 
 @app.route("/api/emails")
 def emails_endpoint():
-    try:
-        from amigo.services.mail_integration import get_recent_emails, is_outlook_available
+    from amigo.services import mail_integration
 
-        if not is_outlook_available():
-            return jsonify({"error": "Outlook not available"}), 503
-        count = _safe_int(request.args.get("count"), 5, min_val=1, max_val=50)
-        return jsonify({"emails": get_recent_emails(count)})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    provider = getattr(mail_integration, "PROVIDER_NAME", "Mail service")
+    if not mail_integration.is_outlook_available():
+        return jsonify({"error": f"{provider} unavailable"}), 503
+    count = _safe_int(request.args.get("count"), 5, min_val=1, max_val=50)
+    return jsonify({"emails": mail_integration.get_recent_emails(count)})
 
 
 @app.route("/api/emails/unread")
 def emails_unread_endpoint():
-    try:
-        from amigo.services.mail_integration import get_unread_count, get_unread_emails, is_outlook_available
+    from amigo.services import mail_integration
 
-        if not is_outlook_available():
-            return jsonify({"error": "Outlook not available"}), 503
-        count = get_unread_count()
-        return jsonify({"unread_count": count, "emails": get_unread_emails(min(count, 10)) if count > 0 else []})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    provider = getattr(mail_integration, "PROVIDER_NAME", "Mail service")
+    if not mail_integration.is_outlook_available():
+        return jsonify({"error": f"{provider} unavailable"}), 503
+    count = mail_integration.get_unread_count()
+    return jsonify({
+        "unread_count": count,
+        "emails": mail_integration.get_unread_emails(min(count, 10)) if count > 0 else [],
+    })
 
 
 @app.route("/api/emails/search", methods=["POST"])
 def emails_search_endpoint():
-    try:
-        from amigo.services.mail_integration import is_outlook_available, search_emails
+    from amigo.services import mail_integration
 
-        if not is_outlook_available():
-            return jsonify({"error": "Outlook not available"}), 503
-        q = str(_json_body().get("query") or "").strip()
-        if not q:
-            return jsonify({"error": "Empty query"}), 400
-        return jsonify({"query": q, "results": search_emails(q)})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    provider = getattr(mail_integration, "PROVIDER_NAME", "Mail service")
+    if not mail_integration.is_outlook_available():
+        return jsonify({"error": f"{provider} unavailable"}), 503
+    q = str(_json_body().get("query") or "").strip()
+    if not q:
+        return jsonify({"error": "Empty query"}), 400
+    return jsonify({"query": q, "results": mail_integration.search_emails(q)})
 
 
 @app.route("/api/calendar")
 def calendar_endpoint():
-    try:
-        from amigo.services.calendar_integration import get_todays_events, is_outlook_available
+    from amigo.services import calendar_integration
 
-        if not is_outlook_available():
-            return jsonify({"error": "Outlook Calendar not available"}), 503
-        return jsonify({"events": get_todays_events()})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    provider = getattr(calendar_integration, "PROVIDER_NAME", "Calendar service")
+    if not calendar_integration.is_outlook_available():
+        return jsonify({"error": f"{provider} unavailable"}), 503
+    return jsonify({"events": calendar_integration.get_todays_events()})
 
 
 @app.route("/api/calendar/upcoming")
 def calendar_upcoming_endpoint():
-    try:
-        from amigo.services.calendar_integration import get_upcoming_events, is_outlook_available
+    from amigo.services import calendar_integration
 
-        if not is_outlook_available():
-            return jsonify({"error": "Outlook Calendar not available"}), 503
-        days = _safe_int(request.args.get("days"), 7, min_val=1, max_val=90)
-        return jsonify({"events": get_upcoming_events(days=days)})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    provider = getattr(calendar_integration, "PROVIDER_NAME", "Calendar service")
+    if not calendar_integration.is_outlook_available():
+        return jsonify({"error": f"{provider} unavailable"}), 503
+    days = _safe_int(request.args.get("days"), 7, min_val=1, max_val=90)
+    return jsonify({"events": calendar_integration.get_upcoming_events(days=days)})
 
 
 @app.route("/api/proactive/status")
 def api_proactive_status():
-    try:
-        return jsonify(get_proactive_intelligence().get_status())
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    return jsonify(get_proactive_intelligence().get_status())
 
 
 @app.route("/api/proactive/config", methods=["GET", "POST"])
 def api_proactive_config():
-    try:
-        proactive = get_proactive_intelligence()
-        if request.method == "POST":
-            proactive.update_config(_json_body())
-            return jsonify({"success": True, "config": proactive.config})
-        return jsonify(proactive.config)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    proactive = get_proactive_intelligence()
+    if request.method == "POST":
+        proactive.update_config(_json_body())
+        return jsonify({"success": True, "config": proactive.config})
+    return jsonify(proactive.config)
 
 
 @app.route("/api/proactive/dismiss", methods=["POST"])
 def api_proactive_dismiss():
-    try:
-        sid = _json_body().get("suggestion_id")
-        if not sid:
-            return jsonify({"error": "Missing suggestion_id"}), 400
-        get_proactive_intelligence().dismiss_suggestion(sid)
-        return jsonify({"success": True})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    sid = _json_body().get("suggestion_id")
+    if not sid:
+        return jsonify({"error": "Missing suggestion_id"}), 400
+    get_proactive_intelligence().dismiss_suggestion(sid)
+    return jsonify({"success": True})
 
 
 @app.route("/api/proactive/acknowledge", methods=["POST"])
 def api_proactive_acknowledge():
-    try:
-        sid = _json_body().get("suggestion_id")
-        if not sid:
-            return jsonify({"error": "Missing suggestion_id"}), 400
-        get_proactive_intelligence().acknowledge_suggestion(sid)
-        return jsonify({"success": True})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    sid = _json_body().get("suggestion_id")
+    if not sid:
+        return jsonify({"error": "Missing suggestion_id"}), 400
+    get_proactive_intelligence().acknowledge_suggestion(sid)
+    return jsonify({"success": True})
 
 
 @app.route("/api/proactive/trigger", methods=["POST"])
 def api_proactive_trigger():
-    try:
-        data = _json_body()
-        level = str(data.get("level") or "info")
-        message = data.get("message")
-        if not isinstance(message, str):
-            message = ""
-        sent = get_proactive_intelligence().trigger_notification(message, level)
-        return jsonify({"success": True, "message": sent, "level": level})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    data = _json_body()
+    level = str(data.get("level") or "info")
+    message = data.get("message")
+    if not isinstance(message, str):
+        message = ""
+    sent = get_proactive_intelligence().trigger_notification(message, level)
+    return jsonify({"success": True, "message": sent, "level": level})
 
 
 @app.route("/api/hotkey/status")
 def api_hotkey_status():
-    try:
-        from amigo.ui.hotkey_service import is_hotkey_service_running
+    from amigo.ui.hotkey_service import is_hotkey_service_running
 
-        return jsonify({"hotkey": DEFAULT_HOTKEY, "running": is_hotkey_service_running()})
-    except Exception as e:
-        return jsonify({"running": False, "error": str(e)})
+    return jsonify({"hotkey": DEFAULT_HOTKEY, "running": is_hotkey_service_running()})
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1828,21 +2039,26 @@ def api_hotkey_status():
 
 _llm_ready = threading.Event()
 _llm_load_error: Optional[Exception] = None
+_cleanup_lock = threading.Lock()
+_cleaned_up = False
 
 
 def _cleanup_all() -> None:
-    try:
-        shutdown_proactive_intelligence()
-    except Exception:
-        pass
-    try:
-        _bg_tasks.shutdown(wait=False, cancel_futures=True)
-    except Exception:
-        pass
-    try:
-        _cleanup_llm_model()
-    except Exception:
-        pass
+    global _cleaned_up
+    with _cleanup_lock:
+        if _cleaned_up:
+            return
+        _cleaned_up = True
+
+    for fn in (
+        shutdown_proactive_intelligence,
+        lambda: _bg_tasks.shutdown(wait=False, cancel_futures=True),
+        _cleanup_llm_model,
+    ):
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def _graceful_exit(code: int = 0) -> None:
@@ -1860,21 +2076,25 @@ def _load_llm_background() -> None:
         from amigo.core.llm_agent import warmup_router_prefix
 
         warmup_router_prefix()
-        _llm_ready.set()
     except Exception as e:
         _llm_load_error = e
+    finally:
         _llm_ready.set()
 
 
 def initialize_amigo_async() -> None:
-    print("[ AMIGO ] Starting async initialization...")
+    global _llm_load_error
+    logger.info("[%s] Starting async initialization...", SERVICE_NAME)
+    _llm_load_error = None
+    _llm_ready.clear()
+
     rag_engine.init_rag(background=True)
     threading.Thread(
-        target=lambda: rag_engine.get_user_profile_prompt("warmup", semantic_search=True),
+        target=lambda: rag_engine.get_user_profile_prompt("", semantic_search=True),
         daemon=True,
         name="RAGWarmup",
     ).start()
-    start_background_indexer(rag_engine, interval_minutes=30)
+    start_background_indexer(rag_engine, interval_minutes=INDEXER_INTERVAL_MINUTES)
 
     try:
         from amigo.services.web_search import warmup
@@ -1893,22 +2113,20 @@ def initialize_amigo_async() -> None:
 
     threading.Thread(target=_load_llm_background, daemon=True, name="LLMLoader").start()
 
-    spinner = ["|", "/", "-", "\\"]
-    i, start_time = 0, time.time()
-    while not _llm_ready.wait(timeout=0.5):
-        print(f"\r[ AMIGO ] Loading AI model... {spinner[i % 4]} ({time.time() - start_time:.1f}s)", end="", flush=True)
-        i += 1
+    start_time = time.time()
+    while not _llm_ready.wait(timeout=LLM_POLL_INTERVAL):
+        logger.debug("[%s] Loading model... (%.1fs)", SERVICE_NAME, time.time() - start_time)
 
     if _llm_load_error:
-        print(f"\r[ AMIGO ] AI model load FAILED: {_llm_load_error}")
+        logger.error("[%s] Model load failed: %s", SERVICE_NAME, _llm_load_error)
         raise _llm_load_error
-    print(f"\r[ AMIGO ] AI model loaded in {time.time() - start_time:.1f}s OK")
+    logger.info("[%s] Model loaded in %.1fs", SERVICE_NAME, time.time() - start_time)
 
     init_proactive_intelligence(speak_callback=speak, broadcast_callback=broadcaster.broadcast)
-    print("[ AMIGO ] All systems ready!")
+    logger.info("[%s] Ready.", SERVICE_NAME)
 
 
-def launch_server(port: int = DEFAULT_PORT, open_browser: bool = True) -> None:
+def launch_server(host: str = SERVER_HOST, port: int = DEFAULT_PORT, open_browser: bool = True) -> None:
     def sig_handler(_signum, _frame):
         _graceful_exit(0)
 
@@ -1919,25 +2137,29 @@ def launch_server(port: int = DEFAULT_PORT, open_browser: bool = True) -> None:
             pass
 
     if open_browser:
-        threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+        browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
+        threading.Timer(BROWSER_OPEN_DELAY, lambda: webbrowser.open(f"http://{browser_host}:{port}")).start()
 
     init_reminders(speak_callback=speak, broadcast_callback=broadcaster.broadcast)
 
     try:
         from werkzeug.serving import run_simple
 
-        run_simple("0.0.0.0", port, app, use_reloader=False, threaded=True)
+        run_simple(host, port, app, use_reloader=False, threaded=True)
     except Exception:
-        app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+        app.run(host=host, port=port, debug=False, use_reloader=False)
     finally:
         _cleanup_all()
 
 
 if __name__ == "__main__":
     _info = get_active_model_info()
-    print("==================================================")
-    print("   AMIGO VOICE ASSISTANT - UI DASHBOARD SERVER   ")
-    print(f"   [ {_info['name'].upper()} | {_info['tts_engine'].upper()} | RAG + AGENTIC ]")
-    print("==================================================")
+    logger.info(
+        "Starting %s (%s) | model=%s | tts=%s",
+        SERVICE_NAME,
+        SERVICE_VERSION or "server",
+        _info.get("name") or "unconfigured",
+        _info.get("tts_engine") or "unconfigured",
+    )
     initialize_amigo_async()
-    launch_server(port=DEFAULT_PORT, open_browser=True)
+    launch_server(host=SERVER_HOST, port=DEFAULT_PORT, open_browser=True)
