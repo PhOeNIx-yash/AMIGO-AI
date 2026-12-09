@@ -90,7 +90,6 @@ _VISUAL_SUMMARY_MAX_TOKENS = _env_int("AMIGO_VISUAL_SUMMARY_MAX_TOKENS", 140)
 _POWER_GRACE_SECONDS = _env_int("AMIGO_POWER_GRACE_SECONDS", 30)
 _FILE_RESULT_LIMIT = _env_int("AMIGO_FILE_RESULT_LIMIT", 5)
 _RAG_CONTEXT_SCORE_THRESHOLD = _env_float("AMIGO_RAG_SCORE_THRESHOLD", 0.35)
-_MEMORY_SCORE_THRESHOLD = _env_float("AMIGO_MEMORY_SCORE_THRESHOLD", 0.40)
 _IO_MAX_WORKERS = _env_int("AMIGO_IO_MAX_WORKERS", 4)
 _CONV_HISTORY_DEFAULT = _env_int("AMIGO_CONV_HISTORY_DEFAULT", 5)
 _ROUTER_HISTORY_TURNS = _env_int("AMIGO_ROUTER_HISTORY_TURNS", 4)
@@ -875,52 +874,6 @@ def _tool_read_window(params, query, spoken):
     if elsewhere:
         lines.append("\nElsewhere (scrollable): " + " | ".join(str(e_item) for e_item in elsewhere[:10]))
     return "\n".join(lines), None, res
-
-
-def _tool_memory_recall(params, query, spoken):
-    params = params if isinstance(params, dict) else {}
-    action = _as_str(params.get("action")).lower()
-    conv_history = _get_conv_history()
-    q = _as_str(params.get("query") or query)
-    fact = _as_str(params.get("fact") or params.get("content"))
-
-    if action == "store":
-        to_store = fact or q
-        if not to_store:
-            return "What would you like me to remember?", None, {"status": "missing_fact"}
-        rag_engine.add_user_fact(to_store, category="user_memory", source="user-stated")
-        return f"I've remembered that: {to_store}.", None, {"status": "stored", "fact": to_store}
-
-    if fact and not q:
-        q = fact
-    q_low = q.lower()
-
-    recalled_facts = []
-    recalled = rag_engine.search(
-        q,
-        target_collections=[rag_engine.USER_FACTS, rag_engine.CONVERSATIONS],
-        top_k=_FILE_RESULT_LIMIT,
-        query_type="conversation_recall",
-        conversation_history=conv_history,
-    )
-    for r in recalled:
-        if r.get("score", 0) >= _MEMORY_SCORE_THRESHOLD and r.get("text"):
-            recalled_facts.append(r["text"])
-
-    prefs = (rag_engine.load_profile() or {}).get("preferences") or {}
-    for k, v in prefs.items():
-        if str(k).lower() in q_low or (_as_str(v) and str(v).lower() in q_low):
-            recalled_facts.append(f"{k}: {v}")
-
-    if recalled_facts:
-        mem_context = "Remembered User Facts & Conversations:\n" + "\n".join(f"- {f}" for f in recalled_facts)
-        return (
-            get_ai_response(q, doc_context=mem_context, conversation_history=conv_history),
-            None,
-            {"status": "recalled", "recalled_facts": recalled_facts[:3]},
-        )
-
-    return "I don't have anything saved about that yet.", None, {"status": "not_found"}
 
 
 def _tool_ask_document(params, query, spoken, conversation_history=None):
@@ -2288,8 +2241,6 @@ UI_TOOL_HANDLERS = {
     "open_file":              _tool_file_action,
     "reveal_file":            _make_file_handler("reveal"),
     "copy_file_path":         _make_file_handler("copy_path"),
-    "memory_recall":          _tool_memory_recall,
-    "memory_store":           _tool_memory_recall,
     "current_media":          _tool_get_current_media,
     "get_current_media":      _tool_get_current_media,
     "clarification":          _tool_clarification,
@@ -2423,7 +2374,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "filepath": _p("string", "Optional concrete filename or path"),
             "target_index": _p("integer", "Optional ordinal index: 0=first, 1=second, -1=last"),
         },
-        groups=("writing",),
+        core=True,
         produces_output=True,
     ),
     _tool(
@@ -2454,7 +2405,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "Open a known local folder in File Explorer.",
         {"name": _p("string", "Folder name")},
         ["name"],
-        groups=("system",),
+        core=True,
         opens_window=True,
     ),
     _tool(
@@ -2490,7 +2441,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         {"symbol": _p("string", "Company name or ticker symbol")},
         ["symbol"],
         core=True,
-        groups=("finance",),
         tool_aliases={"get_stock_quote": {}, "market_quote": {}, "stock_price": {}},
     ),
     _tool(
@@ -2540,7 +2490,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "Adjust display brightness percentage.",
         {"level": _p("integer", "Brightness percentage", minimum=0, maximum=100)},
         ["level"],
-        groups=("system",),
+        core=True,
     ),
     _tool("take_screenshot", "Capture and save a screenshot of the display.", {}, core=True),
     _tool(
@@ -2561,7 +2511,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "target": _p("string", "Control text, field label, or scroll direction"),
             "text": _p("string", "Text to type/fill, option to choose, or key/shortcut to press"),
         },
-        groups=("windows_ui",),
+        core=True,
         any_required=("steps", "action"),
         conditional_skip_if_present="steps",
         conditional_required={
@@ -2581,7 +2531,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "read_window",
         "Inspect controls and visible text of the active or named window.",
         {"target": _p("string", "Optional application name; omit for the active window")},
-        groups=("windows_ui",),
+        core=True,
         produces_output=True,
     ),
     _tool(
@@ -2592,7 +2542,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "title": _p("string", "Optional title"),
         },
         ["url"],
-        groups=("finance",),
+        core=True,
         opens_window=True,
         state_fallback_slots=("last_link", "last_search"),
         prior_tool_fallback_attr="produces_url",
@@ -2627,10 +2577,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "Control PC power state.",
         {"action": _p("string", "Power action", enum=list(_POWER_ACTION_HANDLERS))},
         ["action"],
-        groups=("system",),
+        core=True,
         tool_aliases={"system_control": {}},
     ),
-    _tool("empty_recycle_bin", "Empty the Windows Recycle Bin.", {}, groups=("system",)),
+    _tool("empty_recycle_bin", "Empty the Windows Recycle Bin.", {}, core=True),
     _tool("system_status", "Report PC hardware utilization and status.", {}, core=True, tool_aliases={"hardware_metrics": {}}),
     _tool(
         "open_settings",
@@ -2639,7 +2589,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "setting": _p("string", "Settings section name"),
             "action": _p("string", "Open or close settings", enum=["open", "close"]),
         },
-        groups=("system",),
+        core=True,
     ),
     _tool(
         "control_windows_system",
@@ -2652,7 +2602,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "level": _p("integer", "Optional numeric level"),
         },
         any_required=("category", "action"),
-        groups=("system",),
+        core=True,
     ),
     _tool(
         "screen_pen_annotate",
@@ -2674,7 +2624,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "y": _p("number", "Normalized Y coordinate", minimum=0, maximum=1000),
             "color": _p("string", "Palette tone"),
         },
-        groups=("windows_ui",),
+        core=True,
         tool_aliases={"screen_pen": {}, "screen_annotate": {}},
     ),
     _tool(
@@ -2685,7 +2635,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "topic": _p("string", "Walkthrough title"),
             "app": _p("string", "Target app"),
         },
-        groups=("windows_ui",),
+        core=True,
     ),
     _tool(
         "change_setting",
@@ -2695,7 +2645,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "value": _p("string", "Target state", enum=["on", "off", "toggle"]),
         },
         ["setting"],
-        groups=("settings_voice",),
+        core=True,
         tool_aliases={"toggle_setting": {}},
     ),
     _tool(
@@ -2703,13 +2653,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "Check the state of a named system setting.",
         {"setting": _p("string", "Setting name")},
         ["setting"],
-        groups=("settings_voice",),
+        core=True,
     ),
     _tool(
         "open_history",
         "Open or close the history drawer.",
         {"action": _p("string", "Drawer action", enum=["open", "close"])},
-        groups=("settings_voice",),
+        core=True,
     ),
     _tool("get_weather", "Fetch current weather or forecast.", {"city": _p("string", "City name")}, core=True),
     _tool(
@@ -2734,7 +2684,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ["message", "time"],
         core=True,
     ),
-    _tool("list_reminders", "List active scheduled reminders.", {}, groups=("reminders",)),
+    _tool("list_reminders", "List active scheduled reminders.", {}, core=True),
     _tool(
         "cancel_reminder",
         "Cancel a scheduled reminder or timer.",
@@ -2742,7 +2692,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "query": _p("string", "Reminder topic"),
             "all": _p("boolean", "Cancel all"),
         },
-        groups=("reminders",),
+        core=True,
     ),
     _tool(
         "snooze_reminder",
@@ -2752,7 +2702,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "duration_seconds": _p("number", "Duration in seconds", minimum=1),
             "reminder_id": _p("string", "Reminder ID"),
         },
-        groups=("reminders",),
+        core=True,
     ),
     _tool(
         "start_focus_mode",
@@ -2761,29 +2711,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "duration_minutes": _p("integer", "Session duration in minutes", minimum=1, maximum=480),
             "goal": _p("string", "Session goal"),
         },
-        groups=("reminders",),
+        core=True,
         tool_aliases={"focus_mode": {}},
     ),
-    _tool("morning_briefing", "Provide a daily overview of weather, schedule, reminders, and system status.", {}, groups=("reminders",)),
-    _tool(
-        "memory_recall",
-        "Store or recall user facts and preferences.",
-        {
-            "action": _p("string", "Memory operation", enum=["store", "recall"]),
-            "fact": _p("string", "Fact to store"),
-            "query": _p("string", "Recall query"),
-        },
-        ["action"],
-        core=True,
-        conditional_required={"action": {"store": ["fact"], "recall": ["query"]}},
-        prev_param="fact",
-        tool_aliases={"memory_store": {"action": "store"}},
-    ),
+    _tool("morning_briefing", "Provide a daily overview of weather, schedule, reminders, and system status.", {}, core=True),
     _tool(
         "get_calendar",
         "Retrieve upcoming calendar events.",
         {"days": _p("integer", "Days ahead", minimum=1, maximum=365)},
-        groups=("email_calendar",),
+        core=True,
     ),
     _tool(
         "read_emails",
@@ -2793,10 +2729,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "query": _p("string", "Search query"),
             "count": _p("integer", "Max emails", minimum=1, maximum=50),
         },
-        groups=("email_calendar",),
+        core=True,
         conditional_required={"action": {"search": ["query"]}},
     ),
-    _tool("unread_emails", "Report unread email count and subjects.", {}, groups=("email_calendar",)),
+    _tool("unread_emails", "Report unread email count and subjects.", {}, core=True),
     _tool(
         "draft_email",
         "Compose an email draft (supports '$prev').",
@@ -2806,7 +2742,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "prompt": _p("string", "Email instructions or content"),
         },
         ["prompt"],
-        groups=("email_calendar",),
+        core=True,
         prev_param="prompt",
     ),
     _tool(
@@ -2819,7 +2755,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "destination": _p("string", "Target app"),
         },
         ["type", "topic"],
-        groups=("writing",),
+        core=True,
         produces_output=True,
     ),
     _tool(
@@ -2827,16 +2763,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "Revise the last generated draft.",
         {"feedback": _p("string", "Revision instructions")},
         ["feedback"],
-        groups=("writing",),
+        core=True,
         produces_output=True,
     ),
-    _tool("revert_content", "Revert active draft to previous version.", {}, groups=("writing",)),
+    _tool("revert_content", "Revert active draft to previous version.", {}, core=True),
     _tool(
         "insert_content",
         "Insert active draft into a target app.",
         {"destination": _p("string", "Target app")},
         ["destination"],
-        groups=("writing",),
+        core=True,
         needs_window_focus=True,
     ),
     _tool(
@@ -2848,7 +2784,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         ["text"],
         core=True,
-        groups=("windows_ui",),
         prev_param="text",
         needs_window_focus=True,
     ),
@@ -2858,14 +2793,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         {"keys": _p("string", "Key or shortcut")},
         ["keys"],
         core=True,
-        groups=("windows_ui",),
         needs_window_focus=True,
     ),
-    _tool("confirm_action", "Confirm a pending action.", {}, groups=("settings_voice",)),
-    _tool("cancel_action", "Cancel a pending action.", {}, groups=("settings_voice",)),
-    _tool("get_clipboard", "Read text from the clipboard.", {}, groups=("writing",), produces_output=True, tool_aliases={"get_clipboard_content": {}}),
-    _tool("stop", "Stop active speech output.", {}, groups=("settings_voice",)),
-    _tool("exit", "Exit the assistant.", {}, groups=("settings_voice",)),
+    _tool("confirm_action", "Confirm a pending action.", {}, core=True),
+    _tool("cancel_action", "Cancel a pending action.", {}, core=True),
+    _tool("get_clipboard", "Read text from the clipboard.", {}, core=True, produces_output=True, tool_aliases={"get_clipboard_content": {}}),
+    _tool("stop", "Stop active speech output.", {}, core=True),
+    _tool("exit", "Exit the assistant.", {}, core=True),
     _tool(
         "manage_voices",
         "List or switch TTS voices.",
@@ -2875,7 +2809,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "gender": _p("string", "Voice gender"),
         },
         ["action"],
-        groups=("settings_voice",),
+        core=True,
     ),
 ]
 

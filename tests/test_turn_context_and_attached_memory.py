@@ -74,3 +74,31 @@ def test_build_ai_messages_suppresses_memory_for_attached_context():
     assert attached_msgs[0]["role"] == "system"
     assert attached_msgs[1]["role"] == "user"
     assert "[Attached Image: receipt.png]" in attached_msgs[1]["content"]
+
+
+def test_memory_is_automatic_not_a_tool(monkeypatch):
+    from amigo.utils import tool_registry
+
+    assert "memory_recall" not in tool_registry.VALID_TOOL_NAMES
+    assert "memory_store" not in tool_registry.VALID_TOOL_NAMES
+    assert "memory_recall" not in tool_registry._TOOL_HANDLERS
+    assert "memory_store" not in tool_registry._TOOL_HANDLERS
+
+    with llm_agent._turn_context_lock:
+        llm_agent._turn_context_cache = None
+
+    monkeypatch.setattr(
+        llm_agent.rag_engine,
+        "search",
+        lambda q, **kwargs: [
+            {"text": "User: i liked a movie a lot name is jaanemann\nAssistant: Glad you enjoyed it.", "score": 0.62}
+        ],
+    )
+
+    ctx_on = llm_agent.build_turn_runtime_context(query="What movie we talked about", use_memory=True)
+    assert "[Recalled Memory & Past Conversations]:" in ctx_on
+    assert "jaanemann" in ctx_on
+
+    ctx_off = llm_agent.build_turn_runtime_context(query="What movie we talked about", use_memory=False)
+    assert "[Recalled Memory & Past Conversations]:" not in ctx_off
+

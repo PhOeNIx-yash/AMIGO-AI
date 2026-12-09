@@ -219,8 +219,8 @@ class AgentSettings(BaseModel):
     screen_text_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_SCREEN_TEXT_TTL", 60.0))
     screen_text_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_SCREEN_TEXT_MAX_CHARS", 1500))
     clipboard_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_CLIPBOARD_MAX_CHARS", 1000))
-    voice_history_turns: int = Field(default_factory=lambda: _env_int("AMIGO_VOICE_HISTORY_TURNS", 3))
-    text_history_turns: int = Field(default_factory=lambda: _env_int("AMIGO_TEXT_HISTORY_TURNS", 5))
+    voice_history_turns: int = Field(default_factory=lambda: _env_int("AMIGO_VOICE_HISTORY_TURNS", 6))
+    text_history_turns: int = Field(default_factory=lambda: _env_int("AMIGO_TEXT_HISTORY_TURNS", 10))
     voice_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_VOICE_MAX_TOKENS", 320))
     text_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_TEXT_MAX_TOKENS", 1024))
     thinking_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_THINKING_MAX_TOKENS", 1024))
@@ -433,16 +433,19 @@ def build_turn_runtime_context(
     web_context: str = "",
     doc_context: str = "",
     pending_confirmation: str = "",
+    use_memory: bool = True,
 ) -> str:
     global _turn_context_cache
     now_ts = time.time()
     with _screen_state_lock:
         screen_ts = _last_screen_time
+    q_clean = (query or "").strip()
     cache_key = (
-        query.strip(),
+        q_clean,
         web_context,
         doc_context,
         pending_confirmation.strip(),
+        bool(use_memory),
         _current_profile_version(),
         screen_ts,
     )
@@ -457,9 +460,36 @@ def build_turn_runtime_context(
     if pending_confirmation:
         ctx_blocks.append(pending_confirmation)
 
-    user_prof = _get_cached_user_profile()
-    if user_prof:
-        ctx_blocks.append(f"[User Profile & Memory]:\n{user_prof}")
+    user_prof = ""
+    if use_memory:
+        user_prof = _get_cached_user_profile()
+        if user_prof:
+            ctx_blocks.append(f"[User Profile & Memory]:\n{user_prof}")
+
+        if q_clean:
+            try:
+                recalled = rag_engine.search(
+                    q_clean,
+                    target_collections=[rag_engine.USER_FACTS, rag_engine.CONVERSATIONS],
+                    top_k=4,
+                    query_type="conversation_recall",
+                )
+                prof_low = user_prof.lower()
+                seen_hits: set[str] = set()
+                mem_lines: list[str] = []
+                for hit in recalled or []:
+                    txt = str(hit.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    norm_txt = txt.lower()
+                    if norm_txt in seen_hits or (prof_low and norm_txt in prof_low):
+                        continue
+                    seen_hits.add(norm_txt)
+                    mem_lines.append(f"- {txt[:350]}")
+                if mem_lines:
+                    ctx_blocks.append("[Recalled Memory & Past Conversations]:\n" + "\n".join(mem_lines))
+            except Exception as exc:
+                logger.debug("[Runtime Context] Memory recall skipped: %s", exc)
 
     active_ctx = ""
     try:
@@ -558,7 +588,12 @@ def _build_ai_messages(
         history_count = SETTINGS.voice_history_turns if is_voice else SETTINGS.text_history_turns
         messages.extend(build_unified_history_messages(conversation_history=conversation_history, max_turns=history_count))
 
-    runtime_ctx = build_turn_runtime_context(query, web_context=web_context, doc_context=doc_context)
+    runtime_ctx = build_turn_runtime_context(
+        query,
+        web_context=web_context,
+        doc_context=doc_context,
+        use_memory=use_memory,
+    )
     if doc_context:
         mode_tag = (
             "[Mode: Document Analysis | Answer the question directly and concisely using ONLY the document that matches the user's specific request. "

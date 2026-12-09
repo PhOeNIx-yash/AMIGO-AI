@@ -1,32 +1,24 @@
 r"""
-web_search.py - Ultra-Fast, Zero-Hardcoding Global Epistemic Retrieval Engine for Amigo.
+web_search.py - Adaptive, Tiered, Zero-Hardcoding Web Retrieval Engine.
 
-Key Capabilities:
-  1. Zero Hardcoded Word/Phrase/Domain/Backend/Version Lists:
-     - Uses Unicode tokenization, corpus-aware Okapi BM25 + IDF weighting,
-       structural URL/domain authority scoring, MMR snippet deduplication,
-       and cross-domain claim corroboration across any topic, language, or script.
-  2. True Non-Blocking Async + Pooled HTTP/2 Transport:
-     - Uses `httpx.AsyncClient(http2=True)` keyed safely per event loop via
-       `WeakKeyDictionary`, with a non-blocking `_AsyncSingleFlight` for async
-       callers and a sync `_SingleFlight` bridge for sync callers.
-  3. Idempotent Multi-Stage Reranking:
-     - Preserves multi-oracle Reciprocal Rank Fusion (RRF) scores and oracle
-       support counts across deep page-verification passes.
-  4. High-Density Evidence Extraction:
-     - Extracts JSON-LD, meta descriptions, headings, timestamps, and
-       BM25-aligned factual passages from top corroborated pages.
+Drop-in replacement built from scratch for low-latency, leak-free,
+multi-provider web search, deep DOM evidence extraction, media lookup,
+and live financial quotes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import atexit
+import base64
 from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import email.utils
+from enum import Enum
 import html
+from html.parser import HTMLParser
 import json
 import locale
 import logging
@@ -36,8 +28,9 @@ import re
 import threading
 import time
 from typing import Any, Awaitable, Callable, Iterable, Optional
+import unicodedata
 import urllib.parse
-import weakref
+import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 
@@ -48,18 +41,29 @@ except ImportError:
     httpx = None  # type: ignore[assignment]
     _HAS_HTTPX = False
 
-import requests
-from requests.adapters import HTTPAdapter
+try:
+    import trafilatura  # type: ignore[import-untyped]
+    _HAS_TRAFILATURA = True
+except ImportError:
+    trafilatura = None  # type: ignore[assignment]
+    _HAS_TRAFILATURA = False
 
 logger = logging.getLogger("amigo.web_search")
-for _lg in ("ddgs", "ddgs.ddgs", "duckduckgo_search", "httpx", "httpcore", "primp", "urllib3"):
-    logging.getLogger(_lg).setLevel(logging.ERROR)
+for _noisy in ("ddgs", "ddgs.ddgs", "duckduckgo_search", "httpx", "httpcore", "primp", "urllib3"):
+    logging.getLogger(_noisy).setLevel(logging.ERROR)
 
 __all__ = [
+    "ProviderTier",
+    "SearchConfig",
+    "SearchProvider",
+    "SearchEngine",
     "SearchResult",
     "SearchResponse",
     "YTVideo",
     "Quote",
+    "register_provider",
+    "unregister_provider",
+    "get_default_engine",
     "search_web",
     "async_search_web",
     "async_search_images",
@@ -83,7 +87,7 @@ __all__ = [
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 1. Dynamic Environment Introspection (Zero Hardcoded Fallbacks)
+# 1. Dynamic Runtime Environment Discovery & Configuration
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _discover_os_locale() -> tuple[str, str, str]:
@@ -99,9 +103,9 @@ def _discover_os_locale() -> tuple[str, str, str]:
                 parts = [p for p in buf.value.replace("_", "-").split("-") if p]
                 if parts and len(parts[0]) in (2, 3) and parts[0].isalpha():
                     lang_code = parts[0].lower()
-                for p in reversed(parts):
-                    if len(p) == 2 and p.isalpha():
-                        country_code = p.upper()
+                for part in reversed(parts):
+                    if len(part) == 2 and part.isalpha():
+                        country_code = part.upper()
                         break
         except Exception:
             pass
@@ -146,11 +150,117 @@ def _discover_os_locale() -> tuple[str, str, str]:
 
 
 OS_LANG, PC_COUNTRY_CODE, _OS_REGION_TAG = _discover_os_locale()
-SEARCH_REGION = os.getenv("AMIGO_SEARCH_REGION", "").strip() or _OS_REGION_TAG
-SEARXNG_URL = os.getenv("AMIGO_SEARXNG_URL", "").rstrip("/")
-BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "").strip()
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
-YT_REGION = os.getenv("AMIGO_YT_REGION", "").strip() or PC_COUNTRY_CODE
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+@dataclass
+class SearchConfig:
+    """Dynamic runtime configuration driven by environment variables or caller overrides."""
+    lang: str = ""
+    country: str = ""
+    region: str = ""
+    yt_region: str = ""
+    user_agent: str = ""
+    proxy: Optional[str] = None
+
+    connect_timeout_s: float = 2.5
+    provider_timeout_s: float = 4.2
+    fast_provider_timeout_s: float = 2.6
+    race_budget_s: float = 4.8
+    fast_race_budget_s: float = 2.9
+    grace_window_s: float = 0.55
+    fast_grace_window_s: float = 0.30
+    fetch_budget_s: float = 2.6
+    fast_fetch_budget_s: float = 1.4
+    per_page_fetch_timeout_s: float = 2.2
+    max_fetch_bytes: int = 393_216  # 384 KiB streaming cap
+    max_deep_fetch_pages: int = 4
+    min_primary_quorum: int = 2
+    max_per_domain: int = 2
+
+    cache_capacity: int = 512
+    result_cache_ttl_s: float = 300.0
+    media_cache_ttl_s: float = 1800.0
+    quote_cache_ttl_s: float = 30.0
+    max_workers: int = 16
+
+    # Optional provider credentials / endpoints (auto-discovered from env)
+    searxng_urls: tuple[str, ...] = ()
+    tavily_api_key: str = ""
+    brave_api_key: str = ""
+    serper_api_key: str = ""
+    exa_api_key: str = ""
+    google_cse_key: str = ""
+    google_cse_cx: str = ""
+
+    @classmethod
+    def from_env(cls) -> SearchConfig:
+        lang = os.getenv("AMIGO_SEARCH_LANG", "").strip().lower() or OS_LANG
+        country = os.getenv("AMIGO_SEARCH_COUNTRY", "").strip().upper() or PC_COUNTRY_CODE
+        region = os.getenv("AMIGO_SEARCH_REGION", "").strip() or (
+            f"{country.lower()}-{lang}" if (country and lang) else _OS_REGION_TAG
+        )
+        yt_region = os.getenv("AMIGO_YT_REGION", "").strip().upper() or country
+
+        raw_searx = os.getenv("AMIGO_SEARXNG_URLS", "") or os.getenv("AMIGO_SEARXNG_URL", "")
+        searx_urls = tuple(u.strip().rstrip("/") for u in raw_searx.split(",") if u.strip())
+
+        ua = os.getenv("AMIGO_USER_AGENT", "").strip() or (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+        )
+        proxy = os.getenv("AMIGO_SEARCH_PROXY", "").strip() or None
+
+        return cls(
+            lang=lang,
+            country=country,
+            region=region,
+            yt_region=yt_region,
+            user_agent=ua,
+            proxy=proxy,
+            connect_timeout_s=_env_float("AMIGO_SEARCH_CONNECT_TIMEOUT", 2.5),
+            provider_timeout_s=_env_float("AMIGO_SEARCH_PROVIDER_TIMEOUT", 4.2),
+            fast_provider_timeout_s=_env_float("AMIGO_SEARCH_FAST_PROVIDER_TIMEOUT", 2.6),
+            race_budget_s=_env_float("AMIGO_SEARCH_RACE_BUDGET", 4.8),
+            fast_race_budget_s=_env_float("AMIGO_SEARCH_FAST_RACE_BUDGET", 2.9),
+            grace_window_s=_env_float("AMIGO_SEARCH_GRACE_WINDOW", 0.55),
+            fast_grace_window_s=_env_float("AMIGO_SEARCH_FAST_GRACE_WINDOW", 0.30),
+            fetch_budget_s=_env_float("AMIGO_SEARCH_FETCH_BUDGET", 2.6),
+            fast_fetch_budget_s=_env_float("AMIGO_SEARCH_FAST_FETCH_BUDGET", 1.4),
+            per_page_fetch_timeout_s=_env_float("AMIGO_SEARCH_PAGE_TIMEOUT", 2.2),
+            max_fetch_bytes=_env_int("AMIGO_SEARCH_MAX_FETCH_BYTES", 393_216),
+            max_deep_fetch_pages=_env_int("AMIGO_SEARCH_MAX_FETCH_PAGES", 4),
+            min_primary_quorum=_env_int("AMIGO_SEARCH_PRIMARY_QUORUM", 2),
+            max_per_domain=_env_int("AMIGO_SEARCH_MAX_PER_DOMAIN", 2),
+            cache_capacity=_env_int("AMIGO_SEARCH_CACHE_CAP", 512),
+            result_cache_ttl_s=_env_float("AMIGO_SEARCH_CACHE_TTL", 300.0),
+            searxng_urls=searx_urls,
+            tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
+            brave_api_key=os.getenv("BRAVE_API_KEY", "").strip(),
+            serper_api_key=os.getenv("SERPER_API_KEY", "").strip(),
+            exa_api_key=os.getenv("EXA_API_KEY", "").strip(),
+            google_cse_key=os.getenv("GOOGLE_CSE_KEY", "").strip(),
+            google_cse_cx=os.getenv("GOOGLE_CSE_CX", "").strip(),
+        )
 
 
 def _normalize_timelimit(freshness: Optional[str]) -> Optional[str]:
@@ -170,6 +280,12 @@ def _normalize_timelimit(freshness: Optional[str]) -> Optional[str]:
 # 2. Data Structures
 # ──────────────────────────────────────────────────────────────────────────────
 
+class ProviderTier(Enum):
+    PRIMARY = "primary"      # General web search engines (required for quorum)
+    NEWS = "news"            # Real-time news feeds
+    KNOWLEDGE = "knowledge"  # Structured encyclopedic / reference stores
+
+
 @dataclass
 class SearchResult:
     title: str
@@ -186,6 +302,7 @@ class SearchResult:
     consensus_score: float = 0.0
     corroborated_by: list[str] = field(default_factory=list)
     trust_tier: str = "UNVERIFIED"
+    is_redirect_wrapper: bool = False
 
     @property
     def relevance_score(self) -> float:
@@ -193,7 +310,7 @@ class SearchResult:
 
     @property
     def credibility(self) -> float:
-        return round(min(1.0, max(0.1, self.authority_score * 0.5 + self.consensus_score * 0.5)), 3)
+        return round(min(1.0, max(0.1, self.authority_score * 0.45 + self.consensus_score * 0.55)), 3)
 
     def clone(self) -> SearchResult:
         return replace(self, corroborated_by=list(self.corroborated_by))
@@ -203,7 +320,7 @@ class SearchResult:
 class SearchResponse:
     query: str
     results: list[SearchResult]
-    query_type: str = "epistemic_consensus"
+    query_type: str = "adaptive_consensus"
     structured_data: dict[str, Any] = field(default_factory=dict)
     cache_hit: bool = False
     search_time_ms: int = 0
@@ -265,205 +382,388 @@ class Quote:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 3. Connection-Pooled Transport, Telemetry, Cache & Non-Blocking Singleflight
+# 3. Leak-Free Background Event Loop, Bounded HTTP Transport & Telemetry
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _build_default_headers() -> dict[str, str]:
-    accept_lang = (
-        f"{OS_LANG}-{PC_COUNTRY_CODE},{OS_LANG};q=0.9,*;q=0.5"
-        if (OS_LANG and PC_COUNTRY_CODE)
-        else f"{OS_LANG};q=0.9,*;q=0.5" if OS_LANG else "*;q=0.8"
-    )
-    ua_override = os.getenv("AMIGO_USER_AGENT", "").strip()
-    return {
-        "User-Agent": ua_override or (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
-        "Accept-Language": accept_lang,
-        "Accept-Encoding": "gzip, deflate, br",
-    }
-
-
-class _Transport:
-    """Thread-safe pooled HTTP client (sync fallback + loop-safe async HTTP/2 client)."""
+class _BackgroundLoop:
+    """
+    Persistent daemon event loop for synchronous callers.
+    Keeps HTTP/2 pools, TLS sessions, and DNS warm across sync calls
+    with zero leaked clients and full re-entrancy safety.
+    """
 
     def __init__(self) -> None:
-        self._headers = _build_default_headers()
-        self._sync_session = requests.Session()
-        adapter = HTTPAdapter(max_retries=1, pool_connections=64, pool_maxsize=128)
-        self._sync_session.mount("http://", adapter)
-        self._sync_session.mount("https://", adapter)
-        self._sync_session.headers.update(self._headers)
-        self._async_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
-        self._async_lock = threading.Lock()
-        self._http2_available: Optional[bool] = None
+        self._lock = threading.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def _ensure_started(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and self._loop.is_running():
+                return self._loop
+            ready = threading.Event()
+            created: list[asyncio.AbstractEventLoop] = []
+
+            def _runner() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                created.append(loop)
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    loop.close()
+
+            self._thread = threading.Thread(target=_runner, name="amigo-search-loop", daemon=True)
+            self._thread.start()
+            ready.wait(timeout=3.0)
+            self._loop = created[0]
+            return self._loop
+
+    def run(self, coro: Awaitable[Any], timeout: Optional[float] = 20.0) -> Any:
+        loop = self._ensure_started()
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=timeout)
+
+    def stop(self, cleanup_coro_factory: Optional[Callable[[], Awaitable[None]]] = None) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+
+        if loop is None or loop.is_closed():
+            return
+        try:
+            if cleanup_coro_factory is not None and loop.is_running():
+                fut = asyncio.run_coroutine_threadsafe(cleanup_coro_factory(), loop)
+                try:
+                    fut.result(timeout=2.0)
+                except Exception:
+                    pass
+            if loop.is_running():
+                loop.call_soon_threadsafe(loop.stop)
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=2.0)
+        except Exception:
+            pass
+
+
+@dataclass
+class _HttpResponse:
+    status_code: int
+    url: str
+    headers: dict[str, str]
+    text: str
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+class _HttpTransport:
+    """
+    Loop-safe pooled HTTP/2 async transport with bounded streaming reads
+    and stdlib urllib fallback if httpx is unavailable.
+    """
+
+    def __init__(self, config: SearchConfig, pool: ThreadPoolExecutor) -> None:
+        self._config = config
+        self._pool = pool
+        self._headers = self._build_headers(config)
+        self._clients: dict[int, tuple[asyncio.AbstractEventLoop, Any]] = {}
+        self._lock = threading.Lock()
+        self._http2_ok: Optional[bool] = None
+
+    @staticmethod
+    def _build_headers(cfg: SearchConfig) -> dict[str, str]:
+        if cfg.lang and cfg.country:
+            accept_lang = f"{cfg.lang}-{cfg.country},{cfg.lang};q=0.9,*;q=0.5"
+        elif cfg.lang:
+            accept_lang = f"{cfg.lang};q=0.9,*;q=0.5"
+        else:
+            accept_lang = "*;q=0.8"
+        return {
+            "User-Agent": cfg.user_agent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
+            "Accept-Language": accept_lang,
+            "Accept-Encoding": "gzip, deflate, br",
+            "DNT": "1",
+        }
 
     def _supports_http2(self) -> bool:
-        if self._http2_available is None:
+        if self._http2_ok is None:
             try:
                 import h2  # noqa: F401
-                self._http2_available = True
+                self._http2_ok = True
             except ImportError:
-                self._http2_available = False
-        return self._http2_available
+                self._http2_ok = False
+        return self._http2_ok
 
-    def get_sync(
-        self,
-        url: str,
-        *,
-        params: Optional[dict] = None,
-        headers: Optional[dict] = None,
-        cookies: Optional[dict] = None,
-        timeout: float = 2.0,
-    ):
-        resp = self._sync_session.get(
-            url, params=params, headers=headers, cookies=cookies, timeout=(0.8, timeout)
-        )
-        resp.raise_for_status()
-        return resp
-
-    def post_sync(
-        self,
-        url: str,
-        *,
-        json_body: Optional[dict] = None,
-        data: Optional[dict] = None,
-        headers: Optional[dict] = None,
-        cookies: Optional[dict] = None,
-        timeout: float = 2.0,
-    ):
-        resp = self._sync_session.post(
-            url, json=json_body, data=data, headers=headers, cookies=cookies, timeout=(0.8, timeout)
-        )
-        resp.raise_for_status()
-        return resp
-
-    async def _get_async_client(self):
+    async def _get_client(self):
         if not _HAS_HTTPX:
             return None
         loop = asyncio.get_running_loop()
-        with self._async_lock:
-            client = self._async_clients.get(loop)
-            if client is None or client.is_closed:
-                client = httpx.AsyncClient(
-                    http2=self._supports_http2(),
-                    headers=self._headers,
-                    follow_redirects=True,
-                    timeout=httpx.Timeout(2.0, connect=0.8),
-                    limits=httpx.Limits(max_connections=128, max_keepalive_connections=64, keepalive_expiry=30.0),
-                )
-                self._async_clients[loop] = client
+        loop_id = id(loop)
+        with self._lock:
+            entry = self._clients.get(loop_id)
+            if entry is not None:
+                stored_loop, client = entry
+                if stored_loop is loop and not client.is_closed:
+                    return client
+            kwargs: dict[str, Any] = {
+                "http2": self._supports_http2(),
+                "headers": self._headers,
+                "follow_redirects": True,
+                "timeout": httpx.Timeout(
+                    self._config.provider_timeout_s,
+                    connect=self._config.connect_timeout_s,
+                ),
+                "limits": httpx.Limits(
+                    max_connections=128,
+                    max_keepalive_connections=64,
+                    keepalive_expiry=30.0,
+                ),
+            }
+            if self._config.proxy:
+                kwargs["proxy"] = self._config.proxy
+            client = httpx.AsyncClient(**kwargs)
+            self._clients[loop_id] = (loop, client)
             return client
 
-    async def get_async(
+    def _stdlib_request(
         self,
+        method: str,
         url: str,
         *,
-        params: Optional[dict] = None,
-        headers: Optional[dict] = None,
-        cookies: Optional[dict] = None,
-        timeout: float = 1.9,
-    ):
-        client = await self._get_async_client()
-        if client is not None:
-            resp = await client.get(url, params=params, headers=headers, cookies=cookies, timeout=timeout)
-            resp.raise_for_status()
-            return resp
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            _POOL,
-            lambda: self.get_sync(url, params=params, headers=headers, cookies=cookies, timeout=timeout),
-        )
+        params: Optional[dict[str, Any]] = None,
+        data: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        headers: Optional[dict[str, str]] = None,
+        cookies: Optional[dict[str, str]] = None,
+        timeout: float = 4.0,
+        max_bytes: Optional[int] = None,
+        skip_binary: bool = False,
+    ) -> _HttpResponse:
+        full_url = url
+        if params:
+            sep = "&" if "?" in full_url else "?"
+            full_url = f"{full_url}{sep}{urllib.parse.urlencode(params)}"
 
-    async def post_async(
+        req_headers = dict(self._headers)
+        req_headers.pop("Accept-Encoding", None)  # stdlib urllib does not auto-decode br/gzip
+        if headers:
+            req_headers.update(headers)
+        if cookies:
+            req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+        body_bytes: Optional[bytes] = None
+        if json_body is not None:
+            body_bytes = json.dumps(json_body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        elif data is not None:
+            body_bytes = urllib.parse.urlencode(data).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+
+        req = urllib.request.Request(full_url, data=body_bytes, headers=req_headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            ctype = resp_headers.get("content-type", "").lower()
+            if skip_binary and any(b in ctype for b in ("pdf", "image/", "audio/", "video/", "octet-stream", "zip")):
+                return _HttpResponse(resp.status, resp.geturl(), resp_headers, "")
+            raw = resp.read(max_bytes) if max_bytes else resp.read()
+            charset = resp.headers.get_content_charset() or "utf-8"
+            return _HttpResponse(resp.status, resp.geturl(), resp_headers, raw.decode(charset, errors="replace"))
+
+    async def request(
         self,
+        method: str,
         url: str,
         *,
-        json_body: Optional[dict] = None,
-        data: Optional[dict] = None,
-        headers: Optional[dict] = None,
-        cookies: Optional[dict] = None,
-        timeout: float = 1.9,
-    ):
-        client = await self._get_async_client()
-        if client is not None:
-            resp = await client.post(
-                url, json=json_body, data=data, headers=headers, cookies=cookies, timeout=timeout
+        params: Optional[dict[str, Any]] = None,
+        data: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        headers: Optional[dict[str, str]] = None,
+        cookies: Optional[dict[str, str]] = None,
+        timeout: Optional[float] = None,
+        max_bytes: Optional[int] = None,
+        skip_binary: bool = False,
+    ) -> _HttpResponse:
+        eff_timeout = timeout or self._config.provider_timeout_s
+        client = await self._get_client()
+        if client is None:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                self._pool,
+                lambda: self._stdlib_request(
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    json_body=json_body,
+                    headers=headers,
+                    cookies=cookies,
+                    timeout=eff_timeout,
+                    max_bytes=max_bytes,
+                    skip_binary=skip_binary,
+                ),
             )
-            resp.raise_for_status()
-            return resp
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            _POOL,
-            lambda: self.post_sync(url, json_body=json_body, data=data, headers=headers, cookies=cookies, timeout=timeout),
+
+        req_timeout = httpx.Timeout(eff_timeout, connect=min(self._config.connect_timeout_s, eff_timeout))
+        if max_bytes is not None or skip_binary:
+            async with client.stream(
+                method,
+                url,
+                params=params,
+                data=data,
+                json=json_body,
+                headers=headers,
+                cookies=cookies,
+                timeout=req_timeout,
+            ) as resp:
+                resp.raise_for_status()
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                ctype = resp_headers.get("content-type", "").lower()
+                if skip_binary and any(b in ctype for b in ("pdf", "image/", "audio/", "video/", "octet-stream", "zip")):
+                    return _HttpResponse(resp.status_code, str(resp.url), resp_headers, "")
+                chunks: list[bytes] = []
+                total = 0
+                limit = max_bytes or self._config.max_fetch_bytes
+                async for chunk in resp.aiter_bytes(chunk_size=16_384):
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= limit:
+                        break
+                raw = b"".join(chunks)[:limit]
+                enc = resp.encoding or "utf-8"
+                return _HttpResponse(resp.status_code, str(resp.url), resp_headers, raw.decode(enc, errors="replace"))
+
+        resp = await client.request(
+            method,
+            url,
+            params=params,
+            data=data,
+            json=json_body,
+            headers=headers,
+            cookies=cookies,
+            timeout=req_timeout,
         )
+        resp.raise_for_status()
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        return _HttpResponse(resp.status_code, str(resp.url), resp_headers, resp.text)
 
-    async def close_async(self) -> None:
+    async def get(self, url: str, **kwargs: Any) -> _HttpResponse:
+        return await self.request("GET", url, **kwargs)
+
+    async def post(self, url: str, **kwargs: Any) -> _HttpResponse:
+        return await self.request("POST", url, **kwargs)
+
+    async def close_for_current_loop(self) -> None:
         loop = asyncio.get_running_loop()
-        with self._async_lock:
-            client = self._async_clients.pop(loop, None)
-        if client is not None and not client.is_closed:
-            try:
-                await client.aclose()
-            except Exception:
-                pass
+        loop_id = id(loop)
+        with self._lock:
+            entry = self._clients.pop(loop_id, None)
+        if entry is not None:
+            _, client = entry
+            if client is not None and not client.is_closed:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
 
-    def close_sync(self) -> None:
-        try:
-            self._sync_session.close()
-        except Exception:
-            pass
-        with self._async_lock:
-            items = list(self._async_clients.items())
-            self._async_clients.clear()
+    def close_all_sync(self) -> None:
+        with self._lock:
+            items = list(self._clients.values())
+            self._clients.clear()
         for loop, client in items:
-            if client is None or client.is_closed:
+            if client is None or client.is_closed or loop.is_closed():
                 continue
             try:
                 if loop.is_running():
                     asyncio.run_coroutine_threadsafe(client.aclose(), loop)
-                elif not loop.is_closed():
-                    loop.run_until_complete(client.aclose())
             except Exception:
                 pass
 
 
-class _ProviderTelemetry:
-    """Tracks EMA latency and exponential circuit-breaker backoff per search oracle."""
+@dataclass
+class _ProviderStats:
+    ewma_ms: float = 900.0
+    success_rate: float = 0.85
+    yield_rate: float = 0.80
+    consecutive_failures: int = 0
+    cooldown_until: float = 0.0
+    probe_inflight: bool = False
+    disabled_permanently: bool = False
+
+
+class _AdaptiveTelemetry:
+    """
+    Self-tuning provider health, dynamic fusion weight, and half-open circuit breaker.
+    Eliminates static hardcoded engine weights and permanent lockouts from transient glitches.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._failures: dict[str, int] = defaultdict(int)
-        self._cooldown_until: dict[str, float] = {}
-        self._ema_ms: dict[str, float] = {}
+        self._stats: dict[str, _ProviderStats] = defaultdict(_ProviderStats)
 
-    def is_healthy(self, provider: str) -> bool:
+    def can_query(self, provider: str) -> bool:
+        now = time.monotonic()
         with self._lock:
-            return time.monotonic() >= self._cooldown_until.get(provider, 0.0)
+            st = self._stats[provider]
+            if st.disabled_permanently:
+                return False
+            if now >= st.cooldown_until:
+                if st.consecutive_failures >= 3:
+                    # Half-open state: allow a single probe request
+                    if st.probe_inflight:
+                        return False
+                    st.probe_inflight = True
+                return True
+            return False
 
-    def latency_ms(self, provider: str) -> float:
+    def record_success(self, provider: str, elapsed_ms: float, result_count: int) -> None:
         with self._lock:
-            return self._ema_ms.get(provider, 550.0)
+            st = self._stats[provider]
+            st.consecutive_failures = 0
+            st.cooldown_until = 0.0
+            st.probe_inflight = False
+            st.ewma_ms = 0.72 * st.ewma_ms + 0.28 * max(50.0, elapsed_ms)
+            st.success_rate = 0.80 * st.success_rate + 0.20 * 1.0
+            st.yield_rate = 0.75 * st.yield_rate + 0.25 * (1.0 if result_count > 0 else 0.0)
 
-    def record_success(self, provider: str, elapsed_ms: float) -> None:
+    def record_failure(self, provider: str, *, permanent: bool = False) -> None:
         with self._lock:
-            self._failures.pop(provider, None)
-            self._cooldown_until.pop(provider, None)
-            prev = self._ema_ms.get(provider, elapsed_ms)
-            self._ema_ms[provider] = 0.7 * prev + 0.3 * elapsed_ms
-
-    def record_failure(self, provider: str, permanent: bool = False) -> None:
-        with self._lock:
+            st = self._stats[provider]
+            st.probe_inflight = False
             if permanent:
-                self._cooldown_until[provider] = float("inf")
+                st.disabled_permanently = True
+                st.success_rate = 0.0
                 return
-            fails = self._failures[provider] + 1
-            self._failures[provider] = fails
-            if fails >= 2:
-                backoff = min(90.0, 4.0 * (2 ** (fails - 1)))
-                self._cooldown_until[provider] = time.monotonic() + backoff
+            st.consecutive_failures += 1
+            st.success_rate = 0.80 * st.success_rate + 0.20 * 0.0
+            if st.consecutive_failures >= 3:
+                backoff = min(60.0, 5.0 * (2 ** min(4, st.consecutive_failures - 3)))
+                st.cooldown_until = time.monotonic() + backoff
+
+    def dynamic_weight(self, provider: str) -> float:
+        """Computes adaptive RRF weight purely from live reliability, yield, and speed."""
+        with self._lock:
+            st = self._stats[provider]
+            speed_factor = 1.0 / (1.0 + (st.ewma_ms / 4000.0))
+            return max(0.50, min(1.60, 0.55 + 0.55 * st.success_rate + 0.35 * st.yield_rate + 0.15 * speed_factor))
+
+    def sort_key(self, provider: str) -> float:
+        with self._lock:
+            st = self._stats[provider]
+            return st.ewma_ms / max(0.25, st.success_rate * (0.4 + 0.6 * st.yield_rate))
+
+    def reset(self) -> None:
+        with self._lock:
+            self._stats.clear()
 
 
 class _LRUTTLCache:
@@ -496,62 +796,15 @@ class _LRUTTLCache:
             self._store.clear()
 
 
-@dataclass
-class _FlightSlot:
-    event: threading.Event = field(default_factory=threading.Event)
-    result: Any = None
-    error: Optional[BaseException] = None
-
-
-class _SingleFlight:
-    """Thread-safe sync singleflight with proper exception propagation."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._inflight: dict[Any, _FlightSlot] = {}
-
-    def run(self, key: Any, fn: Callable[[], Any]) -> Any:
-        with self._lock:
-            slot = self._inflight.get(key)
-            if slot is not None:
-                leader = False
-            else:
-                slot = _FlightSlot()
-                self._inflight[key] = slot
-                leader = True
-
-        if not leader:
-            if not slot.event.wait(timeout=8.0):
-                raise TimeoutError("Singleflight leader timed out")
-            if slot.error is not None:
-                raise slot.error
-            return slot.result
-
-        try:
-            res = fn()
-            slot.result = res
-            return res
-        except BaseException as exc:
-            slot.error = exc
-            raise
-        finally:
-            with self._lock:
-                if self._inflight.get(key) is slot:
-                    self._inflight.pop(key, None)
-            slot.event.set()
-
-
 class _AsyncSingleFlight:
-    """Loop-safe non-blocking async singleflight using asyncio.Future."""
+    """Coalesces identical concurrent async lookups without blocking the event loop."""
 
     def __init__(self) -> None:
-        self._per_loop: weakref.WeakKeyDictionary[
-            asyncio.AbstractEventLoop, dict[Any, asyncio.Future[Any]]
-        ] = weakref.WeakKeyDictionary()
+        self._per_loop: dict[int, dict[Any, asyncio.Future[Any]]] = {}
 
     async def run(self, key: Any, factory: Callable[[], Awaitable[Any]]) -> Any:
         loop = asyncio.get_running_loop()
-        inflight = self._per_loop.setdefault(loop, {})
+        inflight = self._per_loop.setdefault(id(loop), {})
         existing = inflight.get(key)
         if existing is not None:
             return await asyncio.shield(existing)
@@ -559,10 +812,10 @@ class _AsyncSingleFlight:
         fut: asyncio.Future[Any] = loop.create_future()
         inflight[key] = fut
         try:
-            result = await factory()
+            res = await factory()
             if not fut.done():
-                fut.set_result(result)
-            return result
+                fut.set_result(res)
+            return res
         except BaseException as exc:
             if not fut.done():
                 fut.set_exception(exc)
@@ -572,23 +825,12 @@ class _AsyncSingleFlight:
                 inflight.pop(key, None)
 
 
-_NET = _Transport()
-_TELEMETRY = _ProviderTelemetry()
-_POOL = ThreadPoolExecutor(max_workers=24, thread_name_prefix="amigo-search")
-_RESULT_CACHE = _LRUTTLCache(512)
-_MEDIA_CACHE = _LRUTTLCache(256)
-_QUOTE_CACHE = _LRUTTLCache(128)
-_SINGLEFLIGHT = _SingleFlight()
-_ASYNC_SINGLEFLIGHT = _AsyncSingleFlight()
-
-
 # ──────────────────────────────────────────────────────────────────────────────
-# 4. Unicode & Information-Theoretic Primitives (Zero Hardcoded Word Lists)
+# 4. Script-Agnostic Text, URL & Statistical IR Primitives (Zero Hardcoded Lists)
 # ──────────────────────────────────────────────────────────────────────────────
 
-_RE_HTML_TAG = re.compile(r"<[^>]+>")
 _RE_WHITESPACE = re.compile(r"\s+")
-_RE_TOKEN = re.compile(r"[^\W_]+(?:[._-][^\W_]+)*", re.UNICODE)
+_RE_TOKEN = re.compile(r"[^\W_]+(?:[._/-][^\W_]+)*", re.UNICODE)
 _RE_FACT_ATOM = re.compile(
     r"(?:"
     r"\d+(?:[.,]\d+)*(?:\s*%)?"
@@ -599,11 +841,18 @@ _RE_FACT_ATOM = re.compile(
 )
 
 
+def _is_dense_script_char(ch: str) -> bool:
+    """Detects ideographic/syllabic/abugida scripts via Unicode metadata."""
+    if ord(ch) < 0x0590:
+        return False
+    return unicodedata.category(ch) == "Lo"
+
+
 def _normalize_text(raw: str) -> str:
     if not raw:
         return ""
-    unescaped = html.unescape(_RE_HTML_TAG.sub(" ", raw))
-    return _RE_WHITESPACE.sub(" ", unescaped).strip()
+    cleaned = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+    return _RE_WHITESPACE.sub(" ", cleaned).strip()
 
 
 def clean_search_query(raw_query: str) -> str:
@@ -613,7 +862,7 @@ def clean_search_query(raw_query: str) -> str:
 
 
 def detect_query_type(query: str) -> str:
-    return "epistemic_consensus"
+    return "adaptive_consensus"
 
 
 def _extract_host(url: str) -> str:
@@ -633,6 +882,46 @@ def _registered_root_domain(host: str) -> str:
     return ".".join(parts[-2:])
 
 
+def _unwrap_redirect_url(raw_url: str) -> str:
+    """Unwraps common search-engine redirect wrappers to reveal canonical target URLs."""
+    u = html.unescape((raw_url or "").strip())
+    if u.startswith("//"):
+        u = "https:" + u
+    if not u.startswith(("http://", "https://")):
+        return u
+
+    try:
+        parsed = urllib.parse.urlparse(u)
+        host = _extract_host(u)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        # DuckDuckGo redirect wrapper (?uddg=...)
+        if "uddg" in qs and qs["uddg"]:
+            cand = urllib.parse.unquote(qs["uddg"][0])
+            if cand.startswith(("http://", "https://")):
+                return cand
+
+        # Bing click-tracker wrapper (?u=a1<base64url>)
+        if host.endswith("bing.com") and "u" in qs and qs["u"]:
+            encoded = qs["u"][0]
+            if encoded.startswith("a1") and len(encoded) > 6:
+                b64 = encoded[2:]
+                b64 += "=" * (-len(b64) % 4)
+                decoded = base64.urlsafe_b64decode(b64).decode("utf-8", errors="ignore")
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+
+        # Generic ?url= / ?q= redirect wrappers on search hosts
+        for param in ("url", "q"):
+            if param in qs and qs[param] and parsed.path.startswith(("/url", "/l/", "/r/")):
+                cand = qs[param][0]
+                if cand.startswith(("http://", "https://")):
+                    return cand
+    except Exception:
+        pass
+    return u
+
+
 def _canonical_url_key(url: str) -> str:
     try:
         parsed = urllib.parse.urlparse(url.strip())
@@ -641,7 +930,7 @@ def _canonical_url_key(url: str) -> str:
         clean_params = [
             (k, v)
             for k, v in urllib.parse.parse_qsl(parsed.query)
-            if not k.lower().startswith(("utm_", "fbclid", "gclid", "msclkid", "ref", "mc_", "spm"))
+            if not k.lower().startswith(("utm_", "fbclid", "gclid", "msclkid", "ref", "mc_", "spm", "ocid"))
         ]
         qs = urllib.parse.urlencode(sorted(clean_params))
         return f"{host}{path}" + (f"?{qs}" if qs else "")
@@ -660,7 +949,7 @@ def _parse_timestamp(raw_date: str) -> tuple[str, Optional[float]]:
     ):
         try:
             dt = parser(cleaned)
-            if dt:
+            if dt is not None:
                 break
         except Exception:
             continue
@@ -682,46 +971,47 @@ def _parse_timestamp(raw_date: str) -> tuple[str, Optional[float]]:
     return "", None
 
 
-from amigo.utils.common import is_dense_script_char as _is_dense_script_char
+def _tokenize(text: str) -> list[str]:
+    return [t.lower() for t in _RE_TOKEN.findall(text)]
 
 
-def _token_information_weight(token: str) -> float:
+def _char_ngrams(text: str, n: int = 3) -> set[str]:
+    compact = _RE_WHITESPACE.sub(" ", text.lower()).strip()
+    if len(compact) < n:
+        return {compact} if compact else set()
+    return {compact[i : i + n] for i in range(len(compact) - n + 1)}
+
+
+def _token_info_weight(token: str) -> float:
+    """Information-theoretic prior weight without hardcoded stopword tables."""
     if not token:
         return 0.0
     char_len = len(token)
     has_dense = any(_is_dense_script_char(c) for c in token)
-    effective_len = char_len * 2.2 if has_dense else char_len
-    if effective_len <= 2 and not any(c.isdigit() for c in token):
-        return 0.15
+    eff_len = char_len * 2.2 if has_dense else char_len
+    if eff_len <= 2 and not any(c.isdigit() for c in token):
+        return 0.18
 
-    length_bonus = 0.55 * math.log1p(effective_len)
+    length_bonus = 0.55 * math.log1p(eff_len)
     has_digit = any(c.isdigit() for c in token)
     has_alpha = any(c.isalpha() for c in token)
-    mixed_alnum = 1.65 if (has_digit and has_alpha) else (0.95 if has_digit else 0.0)
-    casing_bonus = 0.45 if any(c.isupper() for c in token[1:]) else (0.25 if token[0].isupper() else 0.0)
-    struct_bonus = 0.5 if ("-" in token or "." in token) else 0.0
-    return 0.5 + length_bonus + mixed_alnum + casing_bonus + struct_bonus
+    alnum_bonus = 1.60 if (has_digit and has_alpha) else (1.05 if has_digit else 0.0)
+    casing_bonus = 0.45 if any(c.isupper() for c in token[1:]) else (0.20 if token[0].isupper() else 0.0)
+    struct_bonus = 0.45 if any(ch in token for ch in ("-", ".", "/")) else 0.0
+    return 0.45 + length_bonus + alnum_bonus + casing_bonus + struct_bonus
 
 
-def _formulate_search_queries(raw_query: str) -> list[str]:
+def _distill_query(raw_query: str) -> str:
+    """Statistically extracts highest-information terms for fallback queries."""
     base = clean_search_query(raw_query)
     tokens = _RE_TOKEN.findall(base)
     if len(tokens) <= 4:
-        return [base]
+        return base
+    weighted = [(tok, _token_info_weight(tok)) for tok in tokens]
+    cutoff = sorted(w for _, w in weighted)[len(weighted) // 3]
+    kept = [tok for tok, w in weighted if w >= cutoff and len(tok) > 1]
+    return " ".join(kept) if len(kept) >= 2 else base
 
-    weighted = [(tok, _token_information_weight(tok)) for tok in tokens]
-    weights_sorted = sorted(w for _, w in weighted)
-    threshold = weights_sorted[len(weights_sorted) // 3]
-    distilled = [tok for tok, w in weighted if w >= threshold and len(tok) > 1]
-    distilled_str = " ".join(distilled)
-    if distilled_str and distilled_str.lower() != base.lower() and len(distilled) >= 2:
-        return [base, distilled_str]
-    return [base]
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 5. Structural Authority Engine (Zero Hardcoded Domains)
-# ──────────────────────────────────────────────────────────────────────────────
 
 def _shannon_entropy(s: str) -> float:
     if not s:
@@ -731,89 +1021,66 @@ def _shannon_entropy(s: str) -> float:
     return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
-def _compute_structural_authority(url: str, title: str, snippet: str) -> float:
+def _structural_url_hygiene(url: str, domain: str, title: str, snippet: str) -> float:
+    """Purely structural URL & presentation quality score (zero hardcoded domains)."""
     try:
         parsed = urllib.parse.urlparse(url)
     except Exception:
+        return 0.30
+
+    score = 0.65
+    score += 0.08 if parsed.scheme == "https" else -0.15
+
+    host = domain or _extract_host(url)
+    if not host:
         return 0.25
 
-    score = 0.62
-    score += 0.06 if parsed.scheme == "https" else -0.15
-
-    host = _extract_host(url)
-    if not host:
-        return 0.2
-
-    labels = host.split(".")
-    tld = labels[-1] if labels else ""
-    second_level = labels[-2] if len(labels) >= 2 else ""
-
-    if tld in ("gov", "mil", "edu", "int") or second_level in ("gov", "ac", "edu", "mil"):
-        score += 0.26
-    elif tld == "org":
-        score += 0.08
-
+    labels = [p for p in host.split(".") if p]
     main_label = labels[0] if len(labels) == 2 else (labels[-2] if len(labels) >= 2 else host)
-    hyphen_count = main_label.count("-")
-    digit_count = sum(1 for c in main_label if c.isdigit())
-    if hyphen_count >= 2:
-        score -= 0.12 * (hyphen_count - 1)
-    if digit_count >= 3:
+
+    if main_label.count("-") >= 2:
+        score -= 0.10 * (main_label.count("-") - 1)
+    if sum(1 for c in main_label if c.isdigit()) >= 3:
         score -= 0.10
-    if len(main_label) > 12 and _shannon_entropy(main_label) > 3.75:
+    if len(main_label) > 14 and _shannon_entropy(main_label) > 3.8:
         score -= 0.10
-    if len(labels) > 3:
-        score -= 0.05 * (len(labels) - 3)
+    if len(labels) > 4:
+        score -= 0.05 * (len(labels) - 4)
+
     q_params = urllib.parse.parse_qsl(parsed.query)
-    if len(q_params) > 3:
-        score -= 0.04 * (len(q_params) - 3)
+    if len(q_params) > 4:
+        score -= 0.04 * (len(q_params) - 4)
 
-    if title:
-        upper_ratio = sum(1 for c in title if c.isupper()) / max(1, len(title))
-        if upper_ratio > 0.50 and len(title) > 12:
-            score -= 0.12
-    if len(snippet) < 35:
-        score -= 0.08
+    if title and len(title) > 14:
+        upper_ratio = sum(1 for c in title if c.isupper()) / len(title)
+        if upper_ratio > 0.55:
+            score -= 0.10
+    if len(snippet) < 30:
+        score -= 0.07
 
-    return max(0.15, min(1.0, score))
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 6. Async Search Oracles
-# ──────────────────────────────────────────────────────────────────────────────
-
-_DDGS_LOCAL = threading.local()
+    return max(0.15, min(0.95, score))
 
 
-def _get_ddgs_instance():
-    inst = getattr(_DDGS_LOCAL, "instance", None)
-    if inst is None:
-        try:
-            from ddgs import DDGS
-        except ImportError:
-            from duckduckgo_search import DDGS
-        inst = DDGS()
-        _DDGS_LOCAL.instance = inst
-    return inst
-
-
-def _build_result(
+def _make_result(
     title: str,
     url: str,
     snippet: str,
     source: str,
+    *,
     published: str = "",
+    override_domain: str = "",
+    is_redirect_wrapper: bool = False,
 ) -> Optional[SearchResult]:
     t = _normalize_text(title)
     s = _normalize_text(snippet)
-    u = (url or "").strip()
+    u = _unwrap_redirect_url(url)
     if not u.startswith(("http://", "https://")) or not t:
         return None
-    dom = _extract_host(u)
+    dom = override_domain.lower().removeprefix("www.") if override_domain else _extract_host(u)
     if not dom:
         return None
     pub_str, age_days = _parse_timestamp(published)
-    auth = _compute_structural_authority(u, t, s)
+    auth = _structural_url_hygiene(u, dom, t, s)
     return SearchResult(
         title=t,
         url=u,
@@ -823,347 +1090,869 @@ def _build_result(
         published=pub_str,
         age_days=age_days,
         authority_score=auth,
+        is_redirect_wrapper=is_redirect_wrapper,
     )
-
-
-def _sync_ddgs_text(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    variants = _formulate_search_queries(query)
-    reg = SEARCH_REGION or None
-    out: list[SearchResult] = []
-    for q_var in variants[:2]:
-        kw: dict[str, Any] = {"max_results": limit, "backend": "auto"}
-        if reg:
-            kw["region"] = reg
-        if timelimit:
-            kw["timelimit"] = timelimit
-        try:
-            rows = list(_get_ddgs_instance().text(q_var, **kw) or [])
-        except Exception:
-            _DDGS_LOCAL.instance = None
-            try:
-                rows = list(_get_ddgs_instance().text(q_var, max_results=limit) or [])
-            except Exception:
-                _DDGS_LOCAL.instance = None
-                rows = []
-        for r in rows:
-            sr = _build_result(
-                r.get("title", ""),
-                r.get("href") or r.get("url") or "",
-                r.get("body", ""),
-                "ddgs_auto",
-            )
-            if sr:
-                out.append(sr)
-        if len(out) >= limit:
-            break
-    return out[:limit]
-
-
-async def _oracle_ddgs(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    loop = asyncio.get_running_loop()
-    return await asyncio.wait_for(
-        loop.run_in_executor(_POOL, lambda: _sync_ddgs_text(query, limit, timelimit)),
-        timeout=1.9,
-    )
-
-
-async def _oracle_ddg_lite(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    q = clean_search_query(query)
-    params: dict[str, str] = {"q": q}
-    if SEARCH_REGION:
-        params["kl"] = SEARCH_REGION
-    if timelimit:
-        params["df"] = timelimit
-    resp = await _NET.get_async("https://html.duckduckgo.com/html/", params=params, timeout=1.7)
-    out: list[SearchResult] = []
-    for block in re.finditer(
-        r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>.*?'
-        r'(?:<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|<div[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>)',
-        resp.text,
-        re.S | re.I,
-    ):
-        raw_href, raw_title, snip1, snip2 = block.groups()
-        href = html.unescape(raw_href)
-        if "uddg=" in href:
-            qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-            href = qs.get("uddg", [href])[0]
-        if "duckduckgo.com" in _extract_host(href):
-            continue
-        sr = _build_result(raw_title, href, snip1 or snip2 or "", "ddg_lite")
-        if sr:
-            out.append(sr)
-        if len(out) >= limit:
-            break
-    return out
-
-
-async def _oracle_ddg_instant(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    q = clean_search_query(query)
-    resp = await _NET.get_async(
-        "https://api.duckduckgo.com/",
-        params={"q": q, "format": "json", "no_html": "1", "skip_disambig": "1"},
-        timeout=1.4,
-    )
-    data = resp.json()
-    out: list[SearchResult] = []
-    abstract = (data.get("AbstractText") or "").strip()
-    abstract_url = (data.get("AbstractURL") or "").strip()
-    heading = (data.get("Heading") or q).strip()
-    if abstract and abstract_url:
-        sr = _build_result(heading, abstract_url, abstract, "ddg_instant")
-        if sr:
-            sr.authority_score = max(sr.authority_score, 0.84)
-            out.append(sr)
-    for topic in (data.get("RelatedTopics") or [])[: max(0, limit - len(out))]:
-        if not isinstance(topic, dict):
-            continue
-        t_url = (topic.get("FirstURL") or "").strip()
-        t_text = (topic.get("Text") or "").strip()
-        if t_url and t_text:
-            title_part = t_text.split(" - ", 1)[0][:120]
-            sr = _build_result(title_part, t_url, t_text, "ddg_instant")
-            if sr:
-                out.append(sr)
-    return out[:limit]
-
-
-async def _oracle_google_news_rss(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    q = clean_search_query(query)
-    q_eff = f"{q} when:{timelimit}" if timelimit else q
-    params: dict[str, str] = {"q": q_eff}
-    if OS_LANG and PC_COUNTRY_CODE:
-        params["hl"] = f"{OS_LANG}-{PC_COUNTRY_CODE}"
-        params["gl"] = PC_COUNTRY_CODE
-        params["ceid"] = f"{PC_COUNTRY_CODE}:{OS_LANG}"
-    elif OS_LANG:
-        params["hl"] = OS_LANG
-
-    resp = await _NET.get_async("https://news.google.com/rss/search", params=params, timeout=1.7)
-    root = ET.fromstring(resp.text)
-    out: list[SearchResult] = []
-    for item in root.findall(".//item")[:limit]:
-        title = item.findtext("title") or ""
-        link = item.findtext("link") or ""
-        pub = item.findtext("pubDate") or ""
-        desc = item.findtext("description") or ""
-        source_el = item.find("source")
-        publisher = source_el.text.strip() if (source_el is not None and source_el.text) else ""
-        if publisher and f" - {publisher}" in title:
-            title = title.rsplit(f" - {publisher}", 1)[0]
-        sr = _build_result(title, link, desc or title, f"gnews:{publisher or 'rss'}", published=pub)
-        if sr:
-            out.append(sr)
-    return out
-
-
-async def _oracle_yahoo_web(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    q = clean_search_query(query)
-    resp = await _NET.get_async("https://search.yahoo.com/search", params={"p": q, "n": limit}, timeout=1.8)
-    out: list[SearchResult] = []
-    for m in re.finditer(
-        r'<div[^>]+class="[^"]*algo-sr[^"]*"[^>]*>.*?'
-        r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>.*?'
-        r'<div[^>]+class="[^"]*compText[^"]*"[^>]*>(.*?)</div>',
-        resp.text,
-        re.S | re.I,
-    ):
-        raw_url, raw_title, raw_snip = m.groups()
-        url = html.unescape(raw_url)
-        ru_match = re.search(r"/RU=([^/]+)/RK=", url)
-        if ru_match:
-            url = urllib.parse.unquote(ru_match.group(1))
-        if "yahoo.com" in _extract_host(url):
-            continue
-        clean_title = re.sub(r"<span[^>]*>.*?</span>", " ", raw_title, flags=re.S)
-        sr = _build_result(clean_title, url, raw_snip, "yahoo_web")
-        if sr:
-            out.append(sr)
-        if len(out) >= limit:
-            break
-    return out
-
-
-async def _oracle_wikipedia_knowledge(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    q = clean_search_query(query)
-    langs: list[str] = []
-    if OS_LANG and len(OS_LANG) == 2:
-        langs.append(OS_LANG)
-    if "en" not in langs:
-        langs.append("en")
-
-    out: list[SearchResult] = []
-    for lang in langs:
-        api_url = f"https://{lang}.wikipedia.org/w/api.php"
-        params = {
-            "action": "query",
-            "generator": "search",
-            "gsrsearch": q,
-            "gsrlimit": min(limit, 3),
-            "prop": "extracts|info",
-            "exintro": 1,
-            "explaintext": 1,
-            "exchars": 520,
-            "inprop": "url",
-            "format": "json",
-            "utf8": 1,
-        }
-        try:
-            resp = await _NET.get_async(api_url, params=params, timeout=1.6)
-            pages = ((resp.json().get("query") or {}).get("pages") or {}).values()
-            for page in sorted(pages, key=lambda p: p.get("index", 99)):
-                title = page.get("title", "")
-                extract = page.get("extract", "")
-                fullurl = page.get("fullurl") or f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
-                sr = _build_result(title, fullurl, extract, f"wikipedia_{lang}", published=page.get("touched", ""))
-                if sr:
-                    sr.authority_score = max(sr.authority_score, 0.88)
-                    out.append(sr)
-            if out:
-                break
-        except Exception:
-            continue
-    return out
-
-
-async def _oracle_openalex_scholarly(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    q = clean_search_query(query)
-    resp = await _NET.get_async(
-        "https://api.openalex.org/works",
-        params={
-            "search": q,
-            "per-page": min(limit, 3),
-            "select": "id,title,publication_year,doi,primary_location,abstract_inverted_index",
-        },
-        timeout=1.7,
-    )
-    out: list[SearchResult] = []
-    for work in resp.json().get("results") or []:
-        title = work.get("title") or ""
-        loc = (work.get("primary_location") or {}).get("landing_page_url") or work.get("doi") or work.get("id") or ""
-        inv = work.get("abstract_inverted_index") or {}
-        snippet = ""
-        if isinstance(inv, dict) and inv:
-            pos_words = sorted((pos, word) for word, positions in inv.items() for pos in positions[:3])
-            snippet = " ".join(w for _, w in pos_words[:65])
-        pub_year = str(work.get("publication_year") or "")
-        sr = _build_result(title, loc, snippet or title, "openalex", published=f"{pub_year}-01-01" if pub_year else "")
-        if sr:
-            sr.authority_score = max(sr.authority_score, 0.86)
-            out.append(sr)
-    return out
-
-
-async def _oracle_arxiv_preprints(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    q = clean_search_query(query)
-    resp = await _NET.get_async(
-        "https://export.arxiv.org/api/query",
-        params={"search_query": f"all:{q}", "start": 0, "max_results": min(limit, 3)},
-        timeout=1.7,
-    )
-    ns = {"atom": "http://www.w3.org/2005/Atom"}
-    root = ET.fromstring(resp.text)
-    out: list[SearchResult] = []
-    for entry in root.findall("atom:entry", ns)[: min(limit, 3)]:
-        title = entry.findtext("atom:title", "", ns)
-        summary = entry.findtext("atom:summary", "", ns)
-        link = entry.findtext("atom:id", "", ns)
-        published = entry.findtext("atom:published", "", ns)
-        sr = _build_result(title, link, summary, "arxiv", published=published)
-        if sr:
-            sr.authority_score = max(sr.authority_score, 0.87)
-            out.append(sr)
-    return out
-
-
-async def _oracle_tavily_api(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    if not TAVILY_API_KEY:
-        raise RuntimeError("No Tavily key")
-    resp = await _NET.post_async(
-        "https://api.tavily.com/search",
-        json_body={
-            "api_key": TAVILY_API_KEY,
-            "query": clean_search_query(query),
-            "max_results": limit,
-            "search_depth": "basic",
-        },
-        timeout=1.9,
-    )
-    out: list[SearchResult] = []
-    for r in resp.json().get("results", []):
-        sr = _build_result(r.get("title", ""), r.get("url", ""), r.get("content", ""), "tavily_api", r.get("published_date", ""))
-        if sr:
-            out.append(sr)
-    return out
-
-
-async def _oracle_brave_api(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    if not BRAVE_API_KEY:
-        raise RuntimeError("No Brave key")
-    params: dict[str, Any] = {"q": clean_search_query(query), "count": min(limit, 15)}
-    if PC_COUNTRY_CODE:
-        params["country"] = PC_COUNTRY_CODE.lower()
-    if timelimit:
-        params["freshness"] = {"d": "pd", "w": "pw", "m": "pm", "y": "py"}.get(timelimit, timelimit)
-    resp = await _NET.get_async(
-        "https://api.search.brave.com/res/v1/web/search",
-        params=params,
-        headers={"X-Subscription-Token": BRAVE_API_KEY, "Accept": "application/json"},
-        timeout=1.9,
-    )
-    out: list[SearchResult] = []
-    for r in (resp.json().get("web") or {}).get("results", []):
-        sr = _build_result(r.get("title", ""), r.get("url", ""), r.get("description", ""), "brave_api", r.get("page_age", ""))
-        if sr:
-            out.append(sr)
-    return out
-
-
-async def _oracle_searxng_api(query: str, limit: int, timelimit: Optional[str]) -> list[SearchResult]:
-    if not SEARXNG_URL:
-        raise RuntimeError("No SearXNG URL")
-    params: dict[str, Any] = {"q": clean_search_query(query), "format": "json"}
-    if timelimit:
-        params["time_range"] = {"d": "day", "w": "week", "m": "month", "y": "year"}.get(timelimit, "")
-    resp = await _NET.get_async(f"{SEARXNG_URL}/search", params=params, timeout=1.9)
-    out: list[SearchResult] = []
-    for r in resp.json().get("results", [])[:limit]:
-        sr = _build_result(r.get("title", ""), r.get("url", ""), r.get("content", ""), "searxng_api", r.get("publishedDate", ""))
-        if sr:
-            out.append(sr)
-    return out
-
-
-_ORACLE_REGISTRY: dict[str, tuple[Callable[..., Any], float]] = {
-    "tavily":       (_oracle_tavily_api,          1.35),
-    "brave_api":    (_oracle_brave_api,           1.30),
-    "searxng":      (_oracle_searxng_api,         1.25),
-    "ddgs":         (_oracle_ddgs,                1.22),
-    "ddg_lite":     (_oracle_ddg_lite,            1.18),
-    "ddg_instant":  (_oracle_ddg_instant,         1.15),
-    "gnews_rss":    (_oracle_google_news_rss,     1.16),
-    "yahoo":        (_oracle_yahoo_web,           1.12),
-    "encyclopedia": (_oracle_wikipedia_knowledge, 1.25),
-    "scholarly":    (_oracle_openalex_scholarly,  1.10),
-    "arxiv":        (_oracle_arxiv_preprints,     1.10),
-}
-
-
-def _select_active_oracles(requested: Optional[list[str]] = None) -> list[str]:
-    if requested:
-        return [r for r in requested if r in _ORACLE_REGISTRY]
-    candidates = ["ddgs", "ddg_lite", "ddg_instant", "gnews_rss", "yahoo", "encyclopedia", "scholarly", "arxiv"]
-    if TAVILY_API_KEY:
-        candidates.insert(0, "tavily")
-    if BRAVE_API_KEY:
-        candidates.insert(0, "brave_api")
-    if SEARXNG_URL:
-        candidates.insert(0, "searxng")
-    healthy = [c for c in candidates if _TELEMETRY.is_healthy(c)]
-    return sorted(healthy or candidates, key=lambda c: _TELEMETRY.latency_ms(c))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 7. Corpus-Aware BM25 + Cross-Source Corroboration + MMR Ranking Engine
+# 5. Structural HTML Parsers (Readability Evidence + Search Result Extraction)
+# ──────────────────────────────────────────────────────────────────────────────
+
+class _DOMReadabilityParser(HTMLParser):
+    """
+    Proper DOM-depth-aware HTML parser that skips boilerplate subtrees,
+    captures JSON-LD + meta tags + dates, and emits clean content blocks.
+    """
+
+    _SKIP_TAGS = frozenset({
+        "script", "style", "noscript", "svg", "nav", "footer",
+        "header", "aside", "form", "iframe", "template", "button",
+    })
+    _BLOCK_TAGS = frozenset({
+        "h1", "h2", "h3", "h4", "p", "li", "td", "th", "dd",
+        "blockquote", "figcaption", "pre", "dt",
+    })
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.meta_descriptions: list[str] = []
+        self.published_date: str = ""
+        self.json_ld_raw: list[str] = []
+        self.blocks: list[str] = []
+
+        self._skip_depth = 0
+        self._in_ld_json = False
+        self._ld_buf: list[str] = []
+        self._block_depth = 0
+        self._block_buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if t == "meta":
+            key = (attr_map.get("name") or attr_map.get("property") or "").lower()
+            content = _RE_WHITESPACE.sub(" ", attr_map.get("content", "")).strip()
+            if key in ("description", "og:description", "twitter:description") and len(content) > 40:
+                self.meta_descriptions.append(content[:480])
+            elif not self.published_date and key in (
+                "article:published_time", "og:updated_time", "date",
+                "pubdate", "dc.date", "publish-date", "parsely-pub-date",
+            ):
+                pub, _ = _parse_timestamp(content)
+                if pub:
+                    self.published_date = pub
+            return
+
+        if t == "time" and not self.published_date:
+            dt_attr = attr_map.get("datetime", "")
+            if dt_attr:
+                pub, _ = _parse_timestamp(dt_attr)
+                if pub:
+                    self.published_date = pub
+
+        if t == "script" and "ld+json" in attr_map.get("type", "").lower():
+            self._in_ld_json = True
+            self._ld_buf = []
+            self._skip_depth += 1
+            return
+
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+
+        if self._skip_depth == 0 and t in self._BLOCK_TAGS:
+            if self._block_depth == 0:
+                self._block_buf = []
+            self._block_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "script" and self._in_ld_json:
+            self._in_ld_json = False
+            self.json_ld_raw.append("".join(self._ld_buf))
+            self._ld_buf = []
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+
+        if t in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+
+        if self._skip_depth == 0 and t in self._BLOCK_TAGS and self._block_depth > 0:
+            self._block_depth -= 1
+            if self._block_depth == 0:
+                text = _RE_WHITESPACE.sub(" ", " ".join(self._block_buf)).strip()
+                if 35 <= len(text) <= 1400:
+                    self.blocks.append(text)
+                self._block_buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_ld_json:
+            self._ld_buf.append(data)
+        elif self._skip_depth == 0 and self._block_depth > 0:
+            if data.strip():
+                self._block_buf.append(data)
+
+
+def _extract_jsonld_facts(raw_scripts: list[str]) -> tuple[list[str], str]:
+    facts: list[str] = []
+    pub_date = ""
+    for raw in raw_scripts[:6]:
+        try:
+            payload = json.loads(raw.strip())
+        except Exception:
+            continue
+        stack = [payload]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                if not pub_date:
+                    for k in ("datePublished", "dateModified", "uploadDate"):
+                        if isinstance(node.get(k), str):
+                            p, _ = _parse_timestamp(node[k])
+                            if p:
+                                pub_date = p
+                                break
+                headline = node.get("headline") or node.get("name")
+                desc = node.get("description") or node.get("articleBody")
+                if isinstance(headline, str) and isinstance(desc, str) and len(desc) > 35:
+                    facts.append(_normalize_text(f"{headline}: {desc[:480]}"))
+                offers = node.get("offers")
+                if isinstance(headline, str) and offers:
+                    olist = offers if isinstance(offers, list) else [offers]
+                    for off in olist[:3]:
+                        if isinstance(off, dict) and (off.get("price") or off.get("lowPrice")):
+                            p_val = off.get("price") or off.get("lowPrice")
+                            cur = off.get("priceCurrency", "")
+                            facts.append(_normalize_text(f"{headline} — {cur} {p_val}"))
+                for v in node.values():
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(node, list):
+                stack.extend(node)
+    return facts[:5], pub_date
+
+
+def _extract_page_evidence(html_doc: str, query: str, max_chars: int = 1600) -> tuple[str, str]:
+    """Extracts query-aligned factual evidence using DOM readability + optional trafilatura."""
+    parser = _DOMReadabilityParser()
+    try:
+        parser.feed(html_doc)
+        parser.close()
+    except Exception:
+        pass
+
+    ld_facts, ld_pub = _extract_jsonld_facts(parser.json_ld_raw)
+    detected_pub = parser.published_date or ld_pub
+    candidates: list[str] = list(ld_facts) + list(parser.meta_descriptions[:2])
+
+    if _HAS_TRAFILATURA:
+        try:
+            extracted = trafilatura.extract(
+                html_doc,
+                include_comments=False,
+                include_tables=True,
+                no_fallback=False,
+            )
+            if extracted:
+                for para in extracted.splitlines():
+                    p_clean = _RE_WHITESPACE.sub(" ", para).strip()
+                    if 35 <= len(p_clean) <= 1200:
+                        candidates.append(p_clean)
+        except Exception:
+            pass
+
+    candidates.extend(parser.blocks)
+    if not candidates:
+        return "", detected_pub
+
+    clean_q = clean_search_query(query)
+    q_weights = {
+        tok.lower(): _token_info_weight(tok)
+        for tok in _RE_TOKEN.findall(clean_q)
+        if _token_info_weight(tok) > 0.20
+    }
+    q_grams = _char_ngrams(clean_q, 3)
+
+    scored: list[tuple[float, int, str]] = []
+    seen_sigs: set[str] = set()
+    structured_count = len(ld_facts) + min(2, len(parser.meta_descriptions))
+
+    for idx, text in enumerate(candidates):
+        sig = text[:80].lower()
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+
+        p_tokens = set(_tokenize(text))
+        if not p_tokens:
+            continue
+
+        q_hit = sum(w for tok, w in q_weights.items() if tok in p_tokens)
+        gram_overlap = 0.0
+        if q_grams:
+            p_grams = _char_ngrams(text[:300], 3)
+            gram_overlap = len(q_grams & p_grams) / max(1, len(q_grams))
+
+        fact_density = min(2.4, len(_RE_FACT_ATOM.findall(text)) * 0.18)
+        lead_bonus = 0.65 if idx < structured_count else (0.20 if idx < structured_count + 4 else 0.0)
+        total = q_hit * 1.50 + gram_overlap * 2.20 + fact_density + lead_bonus
+
+        if q_hit > 0 or gram_overlap >= 0.25 or idx < structured_count:
+            scored.append((total, idx, text))
+
+    if not scored:
+        return "", detected_pub
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    chosen: list[tuple[int, str]] = []
+    used = 0
+    for _, idx, txt in scored[:6]:
+        chosen.append((idx, txt))
+        used += len(txt) + 4
+        if used >= max_chars:
+            break
+
+    chosen.sort(key=lambda x: x[0])
+    return " … ".join(txt for _, txt in chosen)[:max_chars], detected_pub
+
+
+class _DDGLiteHTMLParser(HTMLParser):
+    """Structural parser for DuckDuckGo Lite HTML tables (no fragile regex)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[tuple[str, str, str]] = []  # (title, href, snippet)
+        self._in_link = False
+        self._in_snippet = False
+        self._cur_href = ""
+        self._cur_title: list[str] = []
+        self._cur_snippet: list[str] = []
+        self._pending_link: Optional[tuple[str, str]] = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        amap = {k.lower(): (v or "") for k, v in attrs}
+        cls = amap.get("class", "")
+
+        if t == "a" and "result-link" in cls:
+            if self._pending_link is not None:
+                self.items.append((self._pending_link[0], self._pending_link[1], ""))
+                self._pending_link = None
+            self._in_link = True
+            self._cur_href = amap.get("href", "")
+            self._cur_title = []
+        elif t == "td" and "result-snippet" in cls:
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "a" and self._in_link:
+            self._in_link = False
+            title = _RE_WHITESPACE.sub(" ", "".join(self._cur_title)).strip()
+            if title and self._cur_href:
+                self._pending_link = (title, self._cur_href)
+        elif t == "td" and self._in_snippet:
+            self._in_snippet = False
+            snippet = _RE_WHITESPACE.sub(" ", "".join(self._cur_snippet)).strip()
+            if self._pending_link is not None:
+                self.items.append((self._pending_link[0], self._pending_link[1], snippet))
+                self._pending_link = None
+
+    def handle_data(self, data: str) -> None:
+        if self._in_link:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+    def close(self) -> None:
+        super().close()
+        if self._pending_link is not None:
+            self.items.append((self._pending_link[0], self._pending_link[1], ""))
+            self._pending_link = None
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 6. Pluggable Search Providers (Zero-Key Reliable + Auto-Discovered APIs)
+# ──────────────────────────────────────────────────────────────────────────────
+
+class SearchProvider:
+    """Base protocol for pluggable async search providers."""
+    name: str = "base"
+    tier: ProviderTier = ProviderTier.PRIMARY
+
+    def is_configured(self, config: SearchConfig) -> bool:
+        return True
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        raise NotImplementedError
+
+
+class BingRSSProvider(SearchProvider):
+    """Official Bing Search XML RSS endpoint — fast, structured, zero-key primary web search."""
+    name = "bing_rss"
+    tier = ProviderTier.PRIMARY
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        params: dict[str, Any] = {
+            "q": clean_search_query(query),
+            "format": "rss",
+            "count": min(max(limit, 8), 20),
+        }
+        if config.country:
+            params["cc"] = config.country
+        if config.lang:
+            params["setlang"] = config.lang
+        if timelimit:
+            # Bing freshness filters via qft parameter
+            qft_map = {"d": "ez1", "w": "ez2", "m": "ez3"}
+            if timelimit in qft_map:
+                params["filters"] = f'ex1:"{qft_map[timelimit]}"'
+
+        resp = await transport.get(
+            "https://www.bing.com/search",
+            params=params,
+            headers={"Accept": "application/rss+xml, application/xml, text/xml;q=0.9"},
+            timeout=timeout,
+        )
+        root = ET.fromstring(resp.text)
+        out: list[SearchResult] = []
+        for item in root.findall(".//item"):
+            title = item.findtext("title") or ""
+            link = item.findtext("link") or ""
+            desc = item.findtext("description") or ""
+            pub = item.findtext("pubDate") or ""
+            sr = _make_result(title, link, desc, self.name, published=pub)
+            if sr and not sr.domain.endswith("bing.com"):
+                out.append(sr)
+            if len(out) >= limit:
+                break
+        return out
+
+
+class DDGLiteProvider(SearchProvider):
+    """DuckDuckGo Lite POST endpoint parsed via structural HTMLParser."""
+    name = "ddg_lite"
+    tier = ProviderTier.PRIMARY
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        form: dict[str, str] = {"q": clean_search_query(query)}
+        if config.region:
+            form["kl"] = config.region
+        if timelimit:
+            form["df"] = timelimit
+
+        resp = await transport.post(
+            "https://lite.duckduckgo.com/lite/",
+            data=form,
+            headers={
+                "Referer": "https://lite.duckduckgo.com/",
+                "Origin": "https://lite.duckduckgo.com",
+            },
+            timeout=timeout,
+        )
+        parser = _DDGLiteHTMLParser()
+        parser.feed(resp.text)
+        parser.close()
+
+        out: list[SearchResult] = []
+        for title, raw_href, snippet in parser.items:
+            sr = _make_result(title, raw_href, snippet, self.name)
+            if sr and "duckduckgo.com" not in sr.domain:
+                out.append(sr)
+            if len(out) >= limit:
+                break
+        return out
+
+
+class DDGSProvider(SearchProvider):
+    """Isolated ddgs / duckduckgo_search provider (auto-enabled if installed)."""
+    name = "ddgs"
+    tier = ProviderTier.PRIMARY
+
+    def __init__(self) -> None:
+        self._ddgs_cls: Any = None
+        self._checked = False
+
+    def _resolve_cls(self) -> Any:
+        if not self._checked:
+            self._checked = True
+            try:
+                from ddgs import DDGS
+                self._ddgs_cls = DDGS
+            except ImportError:
+                try:
+                    from duckduckgo_search import DDGS
+                    self._ddgs_cls = DDGS
+                except ImportError:
+                    self._ddgs_cls = None
+        return self._ddgs_cls
+
+    def is_configured(self, config: SearchConfig) -> bool:
+        return self._resolve_cls() is not None
+
+    def _run_sync(self, query: str, limit: int, timelimit: Optional[str], config: SearchConfig, timeout: float) -> list[SearchResult]:
+        cls = self._resolve_cls()
+        if cls is None:
+            raise ImportError("ddgs / duckduckgo_search not installed")
+
+        q = clean_search_query(query)
+        kw: dict[str, Any] = {"max_results": limit}
+        if config.region:
+            kw["region"] = config.region
+        if timelimit:
+            kw["timelimit"] = timelimit
+
+        try:
+            client = cls(timeout=max(2, int(timeout)))
+        except TypeError:
+            client = cls()
+
+        try:
+            rows = list(client.text(q, **kw) or [])
+        except TypeError:
+            rows = list(client.text(q, max_results=limit) or [])
+
+        out: list[SearchResult] = []
+        for r in rows:
+            sr = _make_result(
+                r.get("title", ""),
+                r.get("href") or r.get("url") or "",
+                r.get("body", ""),
+                self.name,
+            )
+            if sr:
+                out.append(sr)
+        return out[:limit]
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        loop = asyncio.get_running_loop()
+        return await asyncio.wait_for(
+            loop.run_in_executor(pool, lambda: self._run_sync(query, limit, timelimit, config, timeout)),
+            timeout=timeout,
+        )
+
+
+class GoogleNewsRSSProvider(SearchProvider):
+    """Google News RSS with real publisher domain attribution."""
+    name = "gnews_rss"
+    tier = ProviderTier.NEWS
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        q = clean_search_query(query)
+        q_eff = f"{q} when:{timelimit}" if timelimit else q
+        params: dict[str, str] = {"q": q_eff}
+        if config.lang and config.country:
+            params["hl"] = f"{config.lang}-{config.country}"
+            params["gl"] = config.country
+            params["ceid"] = f"{config.country}:{config.lang}"
+        elif config.lang:
+            params["hl"] = config.lang
+
+        resp = await transport.get("https://news.google.com/rss/search", params=params, timeout=timeout)
+        root = ET.fromstring(resp.text)
+        out: list[SearchResult] = []
+        for item in root.findall(".//item")[:limit]:
+            title = item.findtext("title") or ""
+            link = item.findtext("link") or ""
+            pub = item.findtext("pubDate") or ""
+            desc = item.findtext("description") or ""
+            src_el = item.find("source")
+            publisher_name = (src_el.text or "").strip() if src_el is not None else ""
+            publisher_url = (src_el.attrib.get("url") or "").strip() if src_el is not None else ""
+            real_domain = _extract_host(publisher_url) if publisher_url else ""
+
+            if publisher_name and f" - {publisher_name}" in title:
+                title = title.rsplit(f" - {publisher_name}", 1)[0]
+
+            sr = _make_result(
+                title,
+                link,
+                desc or title,
+                f"gnews:{publisher_name or 'rss'}",
+                published=pub,
+                override_domain=real_domain,
+                is_redirect_wrapper=("news.google.com/rss/articles" in link),
+            )
+            if sr:
+                out.append(sr)
+        return out
+
+
+class WikipediaProvider(SearchProvider):
+    """Official MediaWiki Action API (locale-aware encyclopedic enrichment)."""
+    name = "wikipedia"
+    tier = ProviderTier.KNOWLEDGE
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        q = clean_search_query(query)
+        langs: list[str] = []
+        if config.lang and len(config.lang) == 2:
+            langs.append(config.lang)
+        if "en" not in langs:
+            langs.append("en")
+
+        out: list[SearchResult] = []
+        for lang in langs:
+            params = {
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": q,
+                "gsrlimit": min(limit, 3),
+                "prop": "extracts|info",
+                "exintro": 1,
+                "explaintext": 1,
+                "exchars": 520,
+                "inprop": "url",
+                "format": "json",
+                "utf8": 1,
+            }
+            try:
+                resp = await transport.get(f"https://{lang}.wikipedia.org/w/api.php", params=params, timeout=timeout)
+                pages = ((resp.json().get("query") or {}).get("pages") or {}).values()
+                for page in sorted(pages, key=lambda p: p.get("index", 99)):
+                    title = page.get("title", "")
+                    extract = page.get("extract", "")
+                    fullurl = page.get("fullurl") or (
+                        f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+                    )
+                    sr = _make_result(title, fullurl, extract, f"wikipedia:{lang}", published=page.get("touched", ""))
+                    if sr:
+                        out.append(sr)
+                if out:
+                    break
+            except Exception:
+                continue
+        return out
+
+
+class SearXNGProvider(SearchProvider):
+    """Self-hosted or configured SearXNG metasearch instance(s) with automatic failover."""
+    name = "searxng"
+    tier = ProviderTier.PRIMARY
+
+    def is_configured(self, config: SearchConfig) -> bool:
+        return bool(config.searxng_urls)
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        params: dict[str, Any] = {"q": clean_search_query(query), "format": "json"}
+        if timelimit:
+            params["time_range"] = {"d": "day", "w": "week", "m": "month", "y": "year"}.get(timelimit, "")
+        if config.lang:
+            params["language"] = config.lang
+
+        last_exc: Optional[Exception] = None
+        for base_url in config.searxng_urls:
+            try:
+                resp = await transport.get(f"{base_url}/search", params=params, timeout=timeout)
+                out: list[SearchResult] = []
+                for r in resp.json().get("results", [])[:limit]:
+                    sr = _make_result(
+                        r.get("title", ""),
+                        r.get("url", ""),
+                        r.get("content", ""),
+                        self.name,
+                        published=r.get("publishedDate") or "",
+                    )
+                    if sr:
+                        out.append(sr)
+                if out:
+                    return out
+            except Exception as exc:
+                last_exc = exc
+        if last_exc:
+            raise last_exc
+        return []
+
+
+class TavilyProvider(SearchProvider):
+    name = "tavily"
+    tier = ProviderTier.PRIMARY
+
+    def is_configured(self, config: SearchConfig) -> bool:
+        return bool(config.tavily_api_key)
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        body: dict[str, Any] = {
+            "api_key": config.tavily_api_key,
+            "query": clean_search_query(query),
+            "max_results": limit,
+            "search_depth": "basic",
+        }
+        if timelimit:
+            body["days"] = {"d": 1, "w": 7, "m": 30, "y": 365}.get(timelimit, 30)
+        resp = await transport.post("https://api.tavily.com/search", json_body=body, timeout=timeout)
+        out: list[SearchResult] = []
+        for r in resp.json().get("results", []):
+            sr = _make_result(
+                r.get("title", ""),
+                r.get("url", ""),
+                r.get("content", ""),
+                self.name,
+                published=r.get("published_date") or "",
+            )
+            if sr:
+                out.append(sr)
+        return out
+
+
+class BraveAPIProvider(SearchProvider):
+    name = "brave_api"
+    tier = ProviderTier.PRIMARY
+
+    def is_configured(self, config: SearchConfig) -> bool:
+        return bool(config.brave_api_key)
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        params: dict[str, Any] = {"q": clean_search_query(query), "count": min(limit, 20)}
+        if config.country:
+            params["country"] = config.country.lower()
+        if timelimit:
+            params["freshness"] = {"d": "pd", "w": "pw", "m": "pm", "y": "py"}.get(timelimit, timelimit)
+        resp = await transport.get(
+            "https://api.search.brave.com/res/v1/web/search",
+            params=params,
+            headers={"X-Subscription-Token": config.brave_api_key, "Accept": "application/json"},
+            timeout=timeout,
+        )
+        out: list[SearchResult] = []
+        for r in (resp.json().get("web") or {}).get("results", []):
+            sr = _make_result(
+                r.get("title", ""),
+                r.get("url", ""),
+                r.get("description", ""),
+                self.name,
+                published=r.get("page_age") or "",
+            )
+            if sr:
+                out.append(sr)
+        return out
+
+
+class SerperProvider(SearchProvider):
+    name = "serper"
+    tier = ProviderTier.PRIMARY
+
+    def is_configured(self, config: SearchConfig) -> bool:
+        return bool(config.serper_api_key)
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        body: dict[str, Any] = {"q": clean_search_query(query), "num": min(limit, 20)}
+        if config.country:
+            body["gl"] = config.country.lower()
+        if config.lang:
+            body["hl"] = config.lang
+        if timelimit:
+            body["tbs"] = f"qdr:{timelimit}"
+        resp = await transport.post(
+            "https://google.serper.dev/search",
+            json_body=body,
+            headers={"X-API-KEY": config.serper_api_key, "Content-Type": "application/json"},
+            timeout=timeout,
+        )
+        out: list[SearchResult] = []
+        for r in resp.json().get("organic", []):
+            sr = _make_result(
+                r.get("title", ""),
+                r.get("link", ""),
+                r.get("snippet", ""),
+                self.name,
+                published=r.get("date") or "",
+            )
+            if sr:
+                out.append(sr)
+        return out
+
+
+class ExaProvider(SearchProvider):
+    name = "exa"
+    tier = ProviderTier.PRIMARY
+
+    def is_configured(self, config: SearchConfig) -> bool:
+        return bool(config.exa_api_key)
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        body: dict[str, Any] = {
+            "query": clean_search_query(query),
+            "numResults": min(limit, 15),
+            "contents": {"highlights": {"numSentences": 3}},
+        }
+        resp = await transport.post(
+            "https://api.exa.ai/search",
+            json_body=body,
+            headers={"x-api-key": config.exa_api_key, "Content-Type": "application/json"},
+            timeout=timeout,
+        )
+        out: list[SearchResult] = []
+        for r in resp.json().get("results", []):
+            highlights = r.get("highlights") or []
+            snippet = " … ".join(highlights) if highlights else (r.get("text") or "")[:500]
+            sr = _make_result(
+                r.get("title", ""),
+                r.get("url", ""),
+                snippet,
+                self.name,
+                published=r.get("publishedDate") or "",
+            )
+            if sr:
+                out.append(sr)
+        return out
+
+
+class GoogleCSEProvider(SearchProvider):
+    name = "google_cse"
+    tier = ProviderTier.PRIMARY
+
+    def is_configured(self, config: SearchConfig) -> bool:
+        return bool(config.google_cse_key and config.google_cse_cx)
+
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        timelimit: Optional[str],
+        *,
+        transport: _HttpTransport,
+        config: SearchConfig,
+        pool: ThreadPoolExecutor,
+        timeout: float,
+    ) -> list[SearchResult]:
+        params: dict[str, Any] = {
+            "key": config.google_cse_key,
+            "cx": config.google_cse_cx,
+            "q": clean_search_query(query),
+            "num": min(limit, 10),
+        }
+        if timelimit:
+            params["dateRestrict"] = f"{timelimit}1"
+        resp = await transport.get("https://www.googleapis.com/customsearch/v1", params=params, timeout=timeout)
+        out: list[SearchResult] = []
+        for item in resp.json().get("items", []):
+            sr = _make_result(
+                item.get("title", ""),
+                item.get("link", ""),
+                item.get("snippet", ""),
+                self.name,
+            )
+            if sr:
+                out.append(sr)
+        return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 7. Unbiased Hybrid IR Ranker + Epistemic Cross-Domain Corroboration + MMR
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _extract_factual_atoms(text: str, query_tokens: set[str]) -> set[str]:
@@ -1180,448 +1969,950 @@ def _extract_factual_atoms(text: str, query_tokens: set[str]) -> set[str]:
     return atoms
 
 
-def _apply_corroboration_and_ranking(
-    candidates: dict[str, SearchResult],
-    oracle_support: dict[str, set[str]],
-    query: str,
-) -> list[SearchResult]:
-    if not candidates:
+class EpistemicRanker:
+    """
+    Combines absolute IDF-weighted query coverage, Okapi BM25, phrase proximity,
+    character n-gram similarity, dynamic-weighted RRF, cross-domain corroboration,
+    and MMR diversity filtering.
+    """
+
+    def rank(
+        self,
+        candidates: dict[str, SearchResult],
+        oracle_support: dict[str, set[str]],
+        query: str,
+        *,
+        max_per_domain: int = 2,
+    ) -> list[SearchResult]:
+        if not candidates:
+            return []
+
+        clean_q = clean_search_query(query)
+        raw_q_tokens = _RE_TOKEN.findall(clean_q)
+        q_weights = {t.lower(): _token_info_weight(t) for t in raw_q_tokens if t}
+        total_q_weight = sum(q_weights.values()) or 1.0
+        q_token_set = set(q_weights.keys())
+        q_lower = clean_q.lower()
+        q_grams = _char_ngrams(clean_q, 3)
+
+        doc_tokens: dict[str, list[str]] = {}
+        doc_sets: dict[str, set[str]] = {}
+        title_sets: dict[str, set[str]] = {}
+        doc_freq: Counter[str] = Counter()
+
+        for ukey, item in candidates.items():
+            t_toks = _tokenize(item.title)
+            b_toks = _tokenize(f"{item.snippet} {item.fetched_content}")
+            all_toks = t_toks + t_toks + b_toks  # 2x title field weighting
+            doc_tokens[ukey] = all_toks
+            tset = set(all_toks)
+            doc_sets[ukey] = tset
+            title_sets[ukey] = set(t_toks)
+            for tok in tset:
+                doc_freq[tok] += 1
+
+        num_docs = len(candidates)
+        avg_dl = sum(len(t) for t in doc_tokens.values()) / max(1, num_docs)
+        k1, b = 1.5, 0.75
+
+        raw_bm25: dict[str, float] = {}
+        abs_coverage: dict[str, float] = {}
+        alignment_scores: dict[str, float] = {}
+
+        for ukey, item in candidates.items():
+            toks = doc_tokens[ukey]
+            dl = len(toks)
+            tf_counts = Counter(toks)
+            bm25_val = 0.0
+            matched_weight = 0.0
+            title_matched_weight = 0.0
+
+            for q_tok, prior_w in q_weights.items():
+                tf = tf_counts.get(q_tok, 0)
+                if tf > 0:
+                    matched_weight += prior_w
+                    if q_tok in title_sets[ukey]:
+                        title_matched_weight += prior_w
+                    df = doc_freq.get(q_tok, 0)
+                    idf = math.log(1.0 + (num_docs - df + 0.5) / (df + 0.5))
+                    tf_norm = (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl))))
+                    bm25_val += (0.45 + idf) * prior_w * tf_norm
+
+            raw_bm25[ukey] = bm25_val
+            cov = matched_weight / total_q_weight
+            title_cov = title_matched_weight / total_q_weight
+            abs_coverage[ukey] = cov
+
+            # Script-agnostic character 3-gram similarity + exact phrase signal
+            blob_low = f"{item.title} {item.snippet}".lower()
+            gram_sim = 0.0
+            if q_grams:
+                d_grams = _char_ngrams(blob_low[:400], 3)
+                gram_sim = len(q_grams & d_grams) / max(1, len(q_grams))
+            phrase_boost = 0.14 if (len(q_lower) >= 5 and q_lower in blob_low) else 0.0
+
+            # Smooth saturating BM25 normalization (avoids dividing by tiny max_bm25)
+            bm25_sat = bm25_val / (bm25_val + 4.0) if bm25_val > 0 else 0.0
+            alignment_scores[ukey] = min(
+                1.0,
+                0.42 * cov + 0.24 * bm25_sat + 0.16 * title_cov + 0.18 * gram_sim + phrase_boost,
+            )
+
+        # Cross-domain factual atom corroboration (gated on absolute alignment)
+        atom_to_roots: dict[str, set[str]] = defaultdict(set)
+        cand_atoms: dict[str, set[str]] = {}
+
+        for ukey, item in candidates.items():
+            if alignment_scores[ukey] >= 0.30:
+                root_dom = _registered_root_domain(item.domain)
+                blob = f"{item.title} {item.snippet} {item.fetched_content}"
+                atoms = _extract_factual_atoms(blob, q_token_set)
+                cand_atoms[ukey] = atoms
+                for atom in atoms:
+                    atom_to_roots[atom].add(root_dom)
+            else:
+                cand_atoms[ukey] = set()
+
+        max_rrf = max((it.rrf_score for it in candidates.values()), default=0.0) or 1.0
+
+        for ukey, item in candidates.items():
+            root_dom = _registered_root_domain(item.domain)
+            atoms = cand_atoms.get(ukey, set())
+            corroborators: set[str] = set()
+            shared_weight = 0.0
+
+            for atom in atoms:
+                supporters = atom_to_roots.get(atom, set()) - {root_dom}
+                if supporters:
+                    corroborators.update(supporters)
+                    atom_mult = 1.40 if any(c.isdigit() for c in atom) else 1.0
+                    shared_weight += atom_mult * math.log1p(len(supporters))
+
+            n_corr = len(corroborators)
+            n_oracles = len(oracle_support.get(ukey, ()))
+            consensus_norm = min(
+                1.0,
+                (shared_weight / 5.5) + (0.18 * n_corr) + (0.14 * max(0, n_oracles - 1)),
+            )
+
+            item.consensus_score = round(consensus_norm, 3)
+            item.corroborated_by = sorted(corroborators)[:5]
+
+            if n_corr >= 2 or (n_corr >= 1 and n_oracles >= 2):
+                item.trust_tier = "VERIFIED_CONSENSUS"
+            elif n_corr == 1 or n_oracles >= 2:
+                item.trust_tier = "CORROBORATED"
+            else:
+                item.trust_tier = "SINGLE_SOURCE"
+
+            align = alignment_scores[ukey]
+            rrf_norm = item.rrf_score / max_rrf
+            recency_boost = 0.07 * math.exp(-item.age_days / 45.0) if item.age_days is not None else 0.0
+            evidence_bonus = 0.05 if item.fetched_content else 0.0
+
+            item.score = (
+                (align ** 1.1) * 0.44
+                + item.consensus_score * 0.22
+                + rrf_norm * 0.16
+                + item.authority_score * 0.11
+                + recency_boost
+                + evidence_bonus
+            )
+
+        # MMR-inspired diversity selection: domain cap + syndicated near-duplicate suppression
+        ordered_keys = sorted(candidates.keys(), key=lambda k: candidates[k].score, reverse=True)
+        selected: list[SearchResult] = []
+        selected_sets: list[set[str]] = []
+        domain_counts: Counter[str] = Counter()
+
+        for ukey in ordered_keys:
+            res = candidates[ukey]
+            root = _registered_root_domain(res.domain)
+            if domain_counts[root] >= max_per_domain:
+                continue
+            tset = doc_sets.get(ukey, set())
+            if tset and any(
+                (len(tset & prev) / max(1, len(tset | prev))) > 0.80
+                for prev in selected_sets
+            ):
+                continue
+            domain_counts[root] += 1
+            selected_sets.append(tset)
+            selected.append(res)
+
+        return selected
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 8. Core Search Engine (Tier-Aware Quorum Racing, Failover & Deep Verification)
+# ──────────────────────────────────────────────────────────────────────────────
+
+class SearchEngine:
+    """Orchestrates providers, caching, singleflight, ranking, and deep evidence verification."""
+
+    def __init__(self, config: Optional[SearchConfig] = None) -> None:
+        self.config = config or SearchConfig.from_env()
+        self.pool = ThreadPoolExecutor(max_workers=self.config.max_workers, thread_name_prefix="amigo-search")
+        self.transport = _HttpTransport(self.config, self.pool)
+        self.telemetry = _AdaptiveTelemetry()
+        self.ranker = EpistemicRanker()
+        self.result_cache = _LRUTTLCache(self.config.cache_capacity)
+        self.media_cache = _LRUTTLCache(max(128, self.config.cache_capacity // 2))
+        self.quote_cache = _LRUTTLCache(128)
+        self.singleflight = _AsyncSingleFlight()
+        self._bg_loop = _BackgroundLoop()
+        self._providers: dict[str, SearchProvider] = {}
+        self._register_builtin_providers()
+
+    def _register_builtin_providers(self) -> None:
+        builtins: list[SearchProvider] = [
+            SearXNGProvider(),
+            TavilyProvider(),
+            BraveAPIProvider(),
+            SerperProvider(),
+            ExaProvider(),
+            GoogleCSEProvider(),
+            BingRSSProvider(),
+            DDGSProvider(),
+            DDGLiteProvider(),
+            GoogleNewsRSSProvider(),
+            WikipediaProvider(),
+        ]
+        for prov in builtins:
+            self._providers[prov.name] = prov
+
+    def register_provider(self, provider: SearchProvider) -> None:
+        self._providers[provider.name] = provider
+
+    def unregister_provider(self, name: str) -> None:
+        self._providers.pop(name, None)
+
+    def _select_providers(self, requested: Optional[list[str]] = None) -> list[SearchProvider]:
+        if requested:
+            return [self._providers[n] for n in requested if n in self._providers]
+        configured = [p for p in self._providers.values() if p.is_configured(self.config)]
+        healthy = [p for p in configured if self.telemetry.can_query(p.name)]
+        # Never starve primary search: if all primary providers are in cooldown, force-probe them
+        if not any(p.tier == ProviderTier.PRIMARY for p in healthy):
+            primaries = [p for p in configured if p.tier == ProviderTier.PRIMARY]
+            healthy = list({p.name: p for p in (healthy + primaries)}.values())
+        return sorted(healthy or configured, key=lambda p: self.telemetry.sort_key(p.name))
+
+    async def _race_providers(
+        self,
+        query: str,
+        providers: list[SearchProvider],
+        per_provider_limit: int,
+        timelimit: Optional[str],
+        fast_mode: bool,
+    ) -> dict[str, list[SearchResult]]:
+        race_budget = self.config.fast_race_budget_s if fast_mode else self.config.race_budget_s
+        grace_window = self.config.fast_grace_window_s if fast_mode else self.config.grace_window_s
+        per_timeout = self.config.fast_provider_timeout_s if fast_mode else self.config.provider_timeout_s
+
+        primary_count = sum(1 for p in providers if p.tier == ProviderTier.PRIMARY)
+        primary_quorum = min(self.config.min_primary_quorum, max(1, primary_count))
+
+        task_meta: dict[asyncio.Task[list[SearchResult]], tuple[SearchProvider, float]] = {}
+        for prov in providers:
+            coro = prov.search(
+                query,
+                per_provider_limit,
+                timelimit,
+                transport=self.transport,
+                config=self.config,
+                pool=self.pool,
+                timeout=per_timeout,
+            )
+            task = asyncio.create_task(coro)
+            task_meta[task] = (prov, time.monotonic())
+
+        pending = set(task_meta.keys())
+        harvested: dict[str, list[SearchResult]] = {}
+        primary_hits = 0
+        grace_deadline: Optional[float] = None
+        hard_deadline = time.monotonic() + race_budget
+
+        try:
+            while pending:
+                now = time.monotonic()
+                cutoff = hard_deadline if grace_deadline is None else min(hard_deadline, grace_deadline)
+                rem = cutoff - now
+                if rem <= 0:
+                    break
+                done, pending = await asyncio.wait(pending, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
+                for fut in done:
+                    prov, t0 = task_meta[fut]
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    try:
+                        rows = fut.result() or []
+                        self.telemetry.record_success(prov.name, elapsed_ms, len(rows))
+                        if rows:
+                            harvested[prov.name] = rows
+                            if prov.tier == ProviderTier.PRIMARY:
+                                primary_hits += 1
+                                # Only activate early-exit grace once PRIMARY web quorum is met
+                                if grace_deadline is None and primary_hits >= primary_quorum:
+                                    grace_deadline = time.monotonic() + grace_window
+                    except Exception as exc:
+                        self.telemetry.record_failure(prov.name, permanent=isinstance(exc, ImportError))
+                        logger.debug("[SearchEngine] Provider %s failed: %s", prov.name, exc)
+        finally:
+            for fut in pending:
+                fut.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        return harvested
+
+    def _merge_candidates(
+        self,
+        harvested: dict[str, list[SearchResult]],
+    ) -> tuple[dict[str, SearchResult], dict[str, set[str]]]:
+        candidates: dict[str, SearchResult] = {}
+        oracle_support: dict[str, set[str]] = defaultdict(set)
+
+        for prov_name, rows in harvested.items():
+            prov_weight = self.telemetry.dynamic_weight(prov_name)
+            for rank_idx, item in enumerate(rows):
+                ukey = _canonical_url_key(item.url)
+                rrf_contrib = prov_weight / (60.0 + rank_idx + 1.0)
+                oracle_support[ukey].add(prov_name)
+                if ukey not in candidates:
+                    item.rrf_score = rrf_contrib
+                    candidates[ukey] = item
+                else:
+                    existing = candidates[ukey]
+                    existing.rrf_score += rrf_contrib
+                    if len(item.snippet) > len(existing.snippet):
+                        existing.snippet = item.snippet
+                    if item.published and not existing.published:
+                        existing.published = item.published
+                        existing.age_days = item.age_days
+                    if item.authority_score > existing.authority_score:
+                        existing.authority_score = item.authority_score
+                    if existing.is_redirect_wrapper and not item.is_redirect_wrapper:
+                        existing.url = item.url
+                        existing.is_redirect_wrapper = False
+
+        return candidates, oracle_support
+
+    async def _deep_verify(self, results: list[SearchResult], query: str, deadline_s: float) -> None:
+        targets = [
+            r for r in results
+            if not r.is_redirect_wrapper
+            and not r.url.startswith("https://www.youtube.com/watch")
+        ][: self.config.max_deep_fetch_pages]
+        if not targets:
+            return
+
+        per_page_timeout = min(self.config.per_page_fetch_timeout_s, max(0.8, deadline_s * 0.90))
+
+        async def _fetch_one(res: SearchResult) -> None:
+            try:
+                resp = await self.transport.get(
+                    res.url,
+                    timeout=per_page_timeout,
+                    max_bytes=self.config.max_fetch_bytes,
+                    skip_binary=True,
+                )
+                if not resp.text:
+                    return
+                excerpt, detected_pub = _extract_page_evidence(resp.text, query)
+                if excerpt:
+                    res.fetched_content = excerpt
+                if detected_pub and not res.published:
+                    pub_str, age_days = _parse_timestamp(detected_pub)
+                    if pub_str:
+                        res.published = pub_str
+                        res.age_days = age_days
+            except Exception:
+                pass
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(_fetch_one(r) for r in targets), return_exceptions=True),
+                timeout=deadline_s,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
+
+    async def _execute_pipeline(
+        self,
+        raw_q: str,
+        max_results: int,
+        engines: Optional[list[str]],
+        fetch_content: Optional[bool],
+        fast_mode: bool,
+        freshness: Optional[str],
+    ) -> SearchResponse:
+        t_start = time.monotonic()
+        providers = self._select_providers(engines)
+        timelimit = _normalize_timelimit(freshness)
+        per_limit = max(6, max_results + 2)
+
+        harvested = await self._race_providers(raw_q, providers, per_limit, timelimit, fast_mode)
+
+        # Automatic distilled-query retry if zero primary/total hits returned
+        if not harvested:
+            distilled = _distill_query(raw_q)
+            if distilled.lower() != clean_search_query(raw_q).lower():
+                harvested = await self._race_providers(distilled, providers, per_limit, None, fast_mode=True)
+
+        candidates, oracle_support = self._merge_candidates(harvested)
+        ranked = self.ranker.rank(candidates, oracle_support, raw_q, max_per_domain=self.config.max_per_domain)
+        top_results = ranked[:max_results]
+
+        should_fetch = fetch_content if fetch_content is not None else (not fast_mode and bool(top_results))
+        if should_fetch and top_results:
+            fetch_budget = self.config.fast_fetch_budget_s if fast_mode else self.config.fetch_budget_s
+            await self._deep_verify(top_results, raw_q, deadline_s=fetch_budget)
+            if any(r.fetched_content for r in top_results):
+                # Idempotent re-rank preserving original RRF & oracle support
+                top_results = self.ranker.rank(
+                    candidates, oracle_support, raw_q, max_per_domain=self.config.max_per_domain
+                )[:max_results]
+
+        total_ms = int((time.monotonic() - t_start) * 1000)
+        logger.info(
+            "[SearchEngine] %r -> %d results in %dms (providers=%s)",
+            raw_q[:64],
+            len(top_results),
+            total_ms,
+            ",".join(harvested.keys()) or "none",
+        )
+        return SearchResponse(
+            query=raw_q,
+            results=top_results,
+            query_type="adaptive_consensus",
+            search_time_ms=total_ms,
+            engines_used=list(harvested.keys()),
+        )
+
+    async def async_search(
+        self,
+        query: str,
+        max_results: int = 6,
+        engines: Optional[list[str]] = None,
+        fetch_content: Optional[bool] = None,
+        use_cache: bool = True,
+        fast_mode: bool = False,
+        freshness: Optional[str] = None,
+        include_images: bool = False,
+    ) -> SearchResponse:
+        raw_q = (query or "").strip()
+        if not raw_q:
+            return SearchResponse(query="", results=[], query_type="empty")
+
+        cache_key = (
+            raw_q.lower(),
+            max_results,
+            fetch_content,
+            bool(fast_mode),
+            _normalize_timelimit(freshness),
+            tuple(sorted(engines or ())),
+        )
+        if use_cache:
+            cached = self.result_cache.get(cache_key)
+            if cached is not None:
+                resp = cached.clone(cache_hit=True, search_time_ms=0)
+                if include_images and resp.results and not resp.structured_data.get("images"):
+                    imgs = await self.async_search_images(raw_q, max_results=2)
+                    if imgs:
+                        resp.structured_data["images"] = imgs
+                return resp
+
+        resp = await self.singleflight.run(
+            cache_key,
+            lambda: self._execute_pipeline(raw_q, max_results, engines, fetch_content, fast_mode, freshness),
+        )
+
+        if use_cache and resp and resp.results:
+            self.result_cache.put(cache_key, resp.clone(), ttl_s=self.config.result_cache_ttl_s)
+
+        out = resp.clone()
+        if include_images and out.results and not out.structured_data.get("images"):
+            try:
+                imgs = await self.async_search_images(raw_q, max_results=2)
+                if imgs:
+                    out.structured_data["images"] = imgs
+            except Exception:
+                pass
+        return out
+
+    def search(self, *args: Any, **kwargs: Any) -> SearchResponse:
+        return self._bg_loop.run(self.async_search(*args, **kwargs))
+
+    # ── Image Search ─────────────────────────────────────────────────────────
+
+    async def _search_images_wikimedia(self, query: str, max_results: int) -> list[dict[str, str]]:
+        langs = [self.config.lang] if (self.config.lang and len(self.config.lang) == 2) else []
+        if "en" not in langs:
+            langs.append("en")
+
+        for lang in langs:
+            params = {
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": query.strip(),
+                "gsrlimit": max_results * 2,
+                "prop": "pageimages",
+                "piprop": "thumbnail",
+                "pithumbsize": 640,
+                "format": "json",
+                "origin": "*",
+            }
+            try:
+                resp = await self.transport.get(
+                    f"https://{lang}.wikipedia.org/w/api.php",
+                    params=params,
+                    timeout=3.0,
+                )
+                pages = ((resp.json().get("query") or {}).get("pages") or {}).values()
+                results: list[dict[str, str]] = []
+                for p in pages:
+                    thumb = (p.get("thumbnail") or {}).get("source")
+                    if not thumb:
+                        continue
+                    title = str(p.get("title") or query)
+                    pageid = p.get("pageid")
+                    source_url = (
+                        f"https://{lang}.wikipedia.org/?curid={pageid}"
+                        if pageid
+                        else f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+                    )
+                    results.append({
+                        "title": title,
+                        "image_url": thumb,
+                        "thumbnail_url": thumb,
+                        "source_url": source_url,
+                        "domain": f"{lang}.wikipedia.org",
+                    })
+                    if len(results) >= max_results:
+                        break
+                if results:
+                    return results
+            except Exception:
+                continue
         return []
 
-    clean_q = clean_search_query(query)
-    raw_q_tokens = _RE_TOKEN.findall(clean_q)
-    q_weights = {
-        t.lower(): _token_information_weight(t)
-        for t in raw_q_tokens
-        if _token_information_weight(t) > 0.2
-    }
-    if not q_weights:
-        q_weights = {t.lower(): 1.0 for t in raw_q_tokens if t}
-    q_token_set = set(q_weights.keys())
+    async def async_search_images(self, query: str, max_results: int = 4) -> list[dict[str, str]]:
+        raw_q = (query or "").strip()
+        if not raw_q:
+            return []
 
-    # Corpus-wide tokenization for language-agnostic Okapi BM25 + IDF
-    doc_token_lists: dict[str, list[str]] = {}
-    doc_token_sets: dict[str, set[str]] = {}
-    doc_freq: Counter[str] = Counter()
+        cache_key = ("img", raw_q.lower(), max_results)
+        cached = self.media_cache.get(cache_key)
+        if cached is not None:
+            return [dict(h) for h in cached]
 
-    for ukey, item in candidates.items():
-        # Give title tokens double presence for field weighting
-        blob = f"{item.title} {item.title} {item.snippet} {item.fetched_content}"
-        toks = [t.lower() for t in _RE_TOKEN.findall(blob)]
-        doc_token_lists[ukey] = toks
-        tset = set(toks)
-        doc_token_sets[ukey] = tset
-        for tok in tset:
-            doc_freq[tok] += 1
+        async def _fetch() -> list[dict[str, str]]:
+            results: list[dict[str, str]] = []
+            ddgs_prov = self._providers.get("ddgs")
+            if isinstance(ddgs_prov, DDGSProvider) and ddgs_prov.is_configured(self.config):
+                def _run_ddgs_imgs() -> list[dict[str, str]]:
+                    cls = ddgs_prov._resolve_cls()
+                    client = cls()
+                    hits = list(client.images(raw_q, safesearch="moderate", max_results=max_results) or [])
+                    out: list[dict[str, str]] = []
+                    for item in hits:
+                        img_url = (item.get("image") or "").strip()
+                        if not img_url.startswith(("http://", "https://")):
+                            continue
+                        src_url = (item.get("url") or img_url).strip()
+                        out.append({
+                            "title": (item.get("title") or raw_q).strip(),
+                            "image_url": img_url,
+                            "thumbnail_url": (item.get("thumbnail") or img_url).strip(),
+                            "source_url": src_url,
+                            "domain": _extract_host(src_url) or _extract_host(img_url) or "web",
+                        })
+                        if len(out) >= max_results:
+                            break
+                    return out
 
-    num_docs = len(candidates)
-    avg_dl = sum(len(t) for t in doc_token_lists.values()) / max(1, num_docs)
-    k1 = 1.5
-    b = 0.75
+                try:
+                    loop = asyncio.get_running_loop()
+                    results = await asyncio.wait_for(loop.run_in_executor(self.pool, _run_ddgs_imgs), timeout=3.5)
+                except Exception:
+                    results = []
 
-    # Compute BM25 scores and normalize to [0, 1]
-    raw_bm25: dict[str, float] = {}
-    max_bm25 = 0.0
-    for ukey, toks in doc_token_lists.items():
-        dl = len(toks)
-        tf_counts = Counter(toks)
-        bm25_val = 0.0
-        for q_tok, prior_w in q_weights.items():
-            tf = tf_counts.get(q_tok, 0)
-            if tf <= 0:
-                continue
-            df = doc_freq.get(q_tok, 0)
-            idf = math.log(1.0 + (num_docs - df + 0.5) / (df + 0.5))
-            tf_norm = (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl))))
-            bm25_val += (0.4 + idf) * prior_w * tf_norm
-        raw_bm25[ukey] = bm25_val
-        if bm25_val > max_bm25:
-            max_bm25 = bm25_val
+            if not results:
+                results = await self._search_images_wikimedia(raw_q, max_results)
+            return results
 
-    atom_to_root_domains: dict[str, set[str]] = defaultdict(set)
-    candidate_atoms: dict[str, set[str]] = {}
-    candidate_alignment: dict[str, float] = {}
+        results = await self.singleflight.run(cache_key, _fetch)
+        if results:
+            self.media_cache.put(cache_key, [dict(h) for h in results], ttl_s=self.config.media_cache_ttl_s)
+        return results
 
-    for ukey, item in candidates.items():
-        norm_bm25 = (raw_bm25[ukey] / max_bm25) if max_bm25 > 0 else 0.0
-        candidate_alignment[ukey] = norm_bm25
+    def search_images(self, query: str, max_results: int = 4) -> list[dict[str, str]]:
+        return self._bg_loop.run(self.async_search_images(query, max_results=max_results))
 
-        if norm_bm25 >= 0.20:
-            root_dom = _registered_root_domain(item.domain)
-            blob = f"{item.title} {item.snippet} {item.fetched_content}"
-            atoms = _extract_factual_atoms(blob, q_token_set)
-            candidate_atoms[ukey] = atoms
-            for atom in atoms:
-                atom_to_root_domains[atom].add(root_dom)
-        else:
-            candidate_atoms[ukey] = set()
+    # ── YouTube Subsystem (InnerTube + ytInitialData HTML Fallback) ──────────
 
-    max_rrf = max((item.rrf_score for item in candidates.values()), default=0.0) or 1.0
+    @staticmethod
+    def _yt_text(node: Any) -> str:
+        if not isinstance(node, dict):
+            return ""
+        if "simpleText" in node:
+            return str(node["simpleText"])
+        return "".join(r.get("text", "") for r in node.get("runs", []) if isinstance(r, dict))
 
-    for ukey, item in candidates.items():
-        root_dom = _registered_root_domain(item.domain)
-        atoms = candidate_atoms.get(ukey, set())
-        corroborating_domains: set[str] = set()
-        shared_fact_weight = 0.0
+    @staticmethod
+    def _yt_duration_seconds(raw: str) -> Optional[int]:
+        parts = (raw or "").strip().split(":")
+        if not parts or not all(p.isdigit() for p in parts):
+            return None
+        total = 0
+        for p in parts:
+            total = total * 60 + int(p)
+        return total
 
-        for atom in atoms:
-            supporters = atom_to_root_domains.get(atom, set()) - {root_dom}
-            if supporters:
-                corroborating_domains.update(supporters)
-                atom_bonus = 1.40 if any(c.isdigit() for c in atom) else 1.0
-                shared_fact_weight += atom_bonus * math.log1p(len(supporters))
-
-        num_corroborators = len(corroborating_domains)
-        num_oracles = len(oracle_support.get(ukey, ()))
-        consensus_norm = min(
-            1.0,
-            (shared_fact_weight / 5.5) + (0.18 * num_corroborators) + (0.12 * max(0, num_oracles - 1)),
-        )
-
-        item.consensus_score = round(consensus_norm, 3)
-        item.corroborated_by = sorted(corroborating_domains)[:5]
-
-        if num_corroborators >= 2 or (num_corroborators >= 1 and item.authority_score >= 0.80):
-            item.trust_tier = "VERIFIED_CONSENSUS"
-        elif num_corroborators == 1 or num_oracles >= 2 or item.authority_score >= 0.85:
-            item.trust_tier = "CORROBORATED"
-        else:
-            item.trust_tier = "SINGLE_SOURCE"
-
-        alignment = candidate_alignment.get(ukey, 0.0)
-        rrf_norm = item.rrf_score / max_rrf
-        recency_boost = 0.08 * math.exp(-item.age_days / 45.0) if item.age_days is not None else 0.0
-
-        item.score = (
-            (alignment ** 1.15) * 0.38
-            + item.consensus_score * 0.25
-            + item.authority_score * 0.16
-            + rrf_norm * 0.13
-            + recency_boost
-        )
-
-    # MMR-inspired diversity selection: cap per root domain & suppress syndicated near-duplicates
-    ranked_keys = sorted(candidates.keys(), key=lambda k: candidates[k].score, reverse=True)
-    final_list: list[SearchResult] = []
-    selected_sets: list[set[str]] = []
-    domain_counts: Counter[str] = Counter()
-
-    for ukey in ranked_keys:
-        r = candidates[ukey]
-        root = _registered_root_domain(r.domain)
-        if domain_counts[root] >= 2:
-            continue
-        tset = doc_token_sets.get(ukey, set())
-        if tset and any(
-            (len(tset & prev) / max(1, len(tset | prev))) > 0.82
-            for prev in selected_sets
-        ):
-            continue
-        domain_counts[root] += 1
-        selected_sets.append(tset)
-        final_list.append(r)
-
-    return final_list
-
-
-def _merge_harvested(
-    harvested: dict[str, list[SearchResult]],
-    query: str,
-) -> tuple[list[SearchResult], dict[str, SearchResult], dict[str, set[str]]]:
-    candidates: dict[str, SearchResult] = {}
-    oracle_support: dict[str, set[str]] = defaultdict(set)
-
-    for oracle_name, results in harvested.items():
-        oracle_weight = _ORACLE_REGISTRY.get(oracle_name, (None, 1.0))[1]
-        for rank_idx, item in enumerate(results):
-            ukey = _canonical_url_key(item.url)
-            rrf_contrib = oracle_weight / (60.0 + rank_idx + 1.0)
-            oracle_support[ukey].add(oracle_name)
-            if ukey not in candidates:
-                item.rrf_score = rrf_contrib
-                candidates[ukey] = item
-            else:
-                existing = candidates[ukey]
-                existing.rrf_score += rrf_contrib
-                if len(item.snippet) > len(existing.snippet):
-                    existing.snippet = item.snippet
-                if item.published and not existing.published:
-                    existing.published = item.published
-                    existing.age_days = item.age_days
-                if item.authority_score > existing.authority_score:
-                    existing.authority_score = item.authority_score
-
-    ranked = _apply_corroboration_and_ranking(candidates, oracle_support, query)
-    return ranked, candidates, oracle_support
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 8. Deep Verbatim Evidence, Meta & JSON-LD Extractor
-# ──────────────────────────────────────────────────────────────────────────────
-
-_RE_NOISE_BLOCKS = re.compile(
-    r"<(script|style|nav|footer|header|aside|noscript|svg|form|iframe|button)[^>]*>.*?</\1>",
-    re.S | re.I,
-)
-_RE_LD_JSON = re.compile(
-    r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
-    re.S | re.I,
-)
-_MAX_FETCH_CHARS = 512_000
-
-
-def _extract_meta_and_jsonld(html_doc: str) -> tuple[list[str], str]:
-    facts: list[str] = []
-    pub_date = ""
-
-    head_end = html_doc.lower().find("</head>")
-    head_slice = html_doc[: head_end + 7] if head_end != -1 else html_doc[:65_536]
-
-    for m in re.finditer(r"<meta\s+([^>]+)>", head_slice, re.I):
-        attrs = m.group(1)
-        name_m = re.search(r'(?:name|property)=["\']([^"\']+)["\']', attrs, re.I)
-        cont_m = re.search(r'content=["\']([^"\']+)["\']', attrs, re.I)
-        if not (name_m and cont_m):
-            continue
-        key = name_m.group(1).lower()
-        val = _normalize_text(cont_m.group(1))
-        if key in ("description", "og:description", "twitter:description") and len(val) > 45:
-            facts.append(val[:450])
-        elif not pub_date and key in ("article:published_time", "og:updated_time", "date", "pubdate", "dc.date"):
-            pub_date, _ = _parse_timestamp(val)
-
-    for m in _RE_LD_JSON.finditer(html_doc):
-        try:
-            payload = json.loads(m.group(1).strip())
-        except Exception:
-            continue
-        stack = [payload]
+    @staticmethod
+    def _iter_yt_renderers(tree: Any) -> Iterable[dict[str, Any]]:
+        stack = [tree]
         while stack:
             node = stack.pop()
             if isinstance(node, dict):
-                if not pub_date and isinstance(node.get("datePublished"), str):
-                    pub_date, _ = _parse_timestamp(node["datePublished"])
-                headline = node.get("headline") or node.get("name")
-                desc = node.get("description") or node.get("articleBody")
-                if isinstance(headline, str) and isinstance(desc, str) and len(desc) > 40:
-                    facts.append(_normalize_text(f"{headline}: {desc[:450]}"))
-                offers = node.get("offers")
-                if isinstance(headline, str) and offers:
-                    olist = offers if isinstance(offers, list) else [offers]
-                    for off in olist:
-                        if isinstance(off, dict) and (off.get("price") or off.get("lowPrice")):
-                            p = off.get("price") or off.get("lowPrice")
-                            cur = off.get("priceCurrency", "")
-                            facts.append(_normalize_text(f"{headline} — {cur} {p}"))
-                for v in node.values():
-                    if isinstance(v, (dict, list)):
-                        stack.append(v)
+                vr = node.get("videoRenderer")
+                if isinstance(vr, dict) and vr.get("videoId"):
+                    yield vr
+                stack.extend(node.values())
             elif isinstance(node, list):
                 stack.extend(node)
 
-    return facts[:5], pub_date
+    def _parse_yt_tree(self, tree: Any, source: str) -> list[YTVideo]:
+        videos: list[YTVideo] = []
+        seen: set[str] = set()
+        for vr in self._iter_yt_renderers(tree):
+            vid = vr["videoId"]
+            if vid in seen:
+                continue
+            seen.add(vid)
+            badges = [b.get("metadataBadgeRenderer", {}) for b in vr.get("badges", []) if isinstance(b, dict)]
+            overlays = [
+                o.get("thumbnailOverlayTimeStatusRenderer", {})
+                for o in vr.get("thumbnailOverlays", [])
+                if isinstance(o, dict)
+            ]
+            is_live = (
+                any(b.get("style") == "BADGE_STYLE_TYPE_LIVE_NOW" for b in badges)
+                or any(o.get("style") == "LIVE" for o in overlays)
+            )
+            videos.append(
+                YTVideo(
+                    video_id=vid,
+                    title=self._yt_text(vr.get("title")),
+                    channel=self._yt_text(vr.get("ownerText")) or self._yt_text(vr.get("longBylineText")) or "YouTube",
+                    is_live=is_live,
+                    duration_s=self._yt_duration_seconds(self._yt_text(vr.get("lengthText"))),
+                    source=source,
+                )
+            )
+        return videos
 
+    async def _query_youtube(self, query: str, sp_params: Optional[str] = None, timeout: float = 4.0) -> list[YTVideo]:
+        cookies = {"CONSENT": "YES+1", "SOCS": "CAI"}
+        client_ver = os.getenv("AMIGO_YT_CLIENT_VERSION", "").strip() or (
+            f"2.{datetime.now(timezone.utc).strftime('%Y%m%d')}.01.00"
+        )
+        client_ctx: dict[str, Any] = {"clientName": "WEB", "clientVersion": client_ver}
+        if self.config.lang:
+            client_ctx["hl"] = self.config.lang
+        if self.config.yt_region:
+            client_ctx["gl"] = self.config.yt_region
+        payload: dict[str, Any] = {"context": {"client": client_ctx}, "query": query}
+        if sp_params:
+            payload["params"] = sp_params
 
-def _extract_high_density_evidence(html_doc: str, query: str, max_chars: int = 1600) -> tuple[str, str]:
-    bounded_doc = html_doc[:_MAX_FETCH_CHARS]
-    structured_facts, detected_pub = _extract_meta_and_jsonld(bounded_doc)
-    cleaned_html = _RE_NOISE_BLOCKS.sub(" ", bounded_doc)
-
-    paragraphs: list[str] = []
-    for pm in re.finditer(
-        r"<(?:h1|h2|h3|p|li|td|dd|blockquote|article|section|div)[^>]*>(.*?)</(?:h1|h2|h3|p|li|td|dd|blockquote|article|section|div)>",
-        cleaned_html,
-        re.S | re.I,
-    ):
-        raw_inner = pm.group(1)
-        if raw_inner.count("<") > 6:
-            continue
-        txt = _normalize_text(raw_inner)
-        if 40 <= len(txt) <= 1000:
-            paragraphs.append(txt)
-
-    if not paragraphs:
-        fallback_txt = _normalize_text(cleaned_html)
-        paragraphs = [
-            fallback_txt[i : i + 500]
-            for i in range(0, min(len(fallback_txt), 8000), 450)
-            if len(fallback_txt[i : i + 500]) > 60
-        ]
-
-    clean_q = clean_search_query(query)
-    q_weights = {
-        t.lower(): _token_information_weight(t)
-        for t in _RE_TOKEN.findall(clean_q)
-        if _token_information_weight(t) > 0.2
-    }
-
-    scored_passages: list[tuple[float, int, str]] = []
-    seen_sigs: set[str] = set()
-
-    for idx, para in enumerate(structured_facts + paragraphs):
-        sig = para[:75].lower()
-        if sig in seen_sigs:
-            continue
-        seen_sigs.add(sig)
-
-        p_tokens = {t.lower() for t in _RE_TOKEN.findall(para)}
-        if not p_tokens:
-            continue
-
-        q_hit_score = sum(w for tok, w in q_weights.items() if tok in p_tokens)
-        fact_atoms = len(_RE_FACT_ATOM.findall(para))
-        density_bonus = min(2.6, fact_atoms * 0.22)
-        lead_bonus = 0.65 if idx < len(structured_facts) else (0.25 if idx < 5 else 0.0)
-
-        total_sc = q_hit_score * 1.55 + density_bonus + lead_bonus
-        if q_hit_score > 0 or idx < len(structured_facts):
-            scored_passages.append((total_sc, idx, para))
-
-    if not scored_passages:
-        return "", detected_pub
-
-    scored_passages.sort(key=lambda x: x[0], reverse=True)
-    chosen: list[tuple[int, str]] = []
-    char_budget = 0
-    for _, idx, text in scored_passages[:5]:
-        chosen.append((idx, text))
-        char_budget += len(text) + 4
-        if char_budget >= max_chars:
-            break
-
-    chosen.sort(key=lambda x: x[0])
-    return " … ".join(txt for _, txt in chosen)[:max_chars], detected_pub
-
-
-async def _async_deep_verify_top_results(results: list[SearchResult], query: str, deadline_s: float) -> None:
-    targets = [
-        r for r in results
-        if not r.url.startswith("https://www.youtube.com/watch")
-        and "news.google.com/rss/articles" not in r.url
-    ][:4]
-    if not targets:
-        return
-
-    async def _fetch_one(res: SearchResult) -> None:
         try:
-            resp = await _NET.get_async(res.url, timeout=min(1.5, max(0.6, deadline_s * 0.85)))
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if any(b in ctype for b in ("pdf", "image", "audio", "video", "octet-stream")):
-                return
-            excerpt, detected_pub = _extract_high_density_evidence(resp.text, query)
-            if excerpt:
-                res.fetched_content = excerpt
-            if detected_pub and not res.published:
-                pub_str, age_days = _parse_timestamp(detected_pub)
-                if pub_str:
-                    res.published = pub_str
-                    res.age_days = age_days
+            resp = await self.transport.post(
+                "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+                json_body=payload,
+                cookies=cookies,
+                timeout=timeout,
+                headers={
+                    "X-YouTube-Client-Name": "1",
+                    "X-YouTube-Client-Version": client_ver,
+                    "Origin": "https://www.youtube.com",
+                    "Content-Type": "application/json",
+                },
+            )
+            vids = self._parse_yt_tree(resp.json(), "innertube")
+            if vids:
+                return vids
+        except Exception as exc:
+            logger.debug("[YouTube:InnerTube] Falling back to HTML initial data: %s", exc)
+
+        # Resilient fallback: extract ytInitialData JSON from YouTube search page
+        params: dict[str, str] = {"search_query": query}
+        if sp_params:
+            params["sp"] = urllib.parse.unquote(sp_params)
+        resp = await self.transport.get(
+            "https://www.youtube.com/results",
+            params=params,
+            cookies=cookies,
+            timeout=timeout,
+            max_bytes=1_048_576,
+        )
+        m = re.search(r"var\s+ytInitialData\s*=\s*(\{.*?\});\s*</script>", resp.text, re.S)
+        if not m:
+            return []
+        try:
+            return self._parse_yt_tree(json.loads(m.group(1)), "yt_initial_data")
+        except Exception:
+            return []
+
+    async def async_resolve_youtube_video(
+        self,
+        query: str,
+        kind: str = "auto",
+        live: Optional[bool] = None,
+        latest: Optional[bool] = None,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        clean_q = clean_search_query(query)
+        is_live = bool(live) if live is not None else (kind == "live")
+        is_latest = bool(latest)
+
+        fallback = {
+            "url": "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(clean_q),
+            "title": clean_q,
+            "channel": "YouTube",
+            "video_id": "",
+            "query": clean_q,
+            "is_live": False,
+            "not_live_fallback": False,
+            "resolved": False,
+            "source": "search_page",
+        }
+
+        cache_key = ("yt", clean_q.lower(), kind, is_live, is_latest)
+        if not is_live and not is_latest:
+            cached = self.media_cache.get(cache_key)
+            if cached:
+                return dict(cached)
+
+        sp = "EgJAAQ%3D%3D" if is_live else ("CAISAhAB" if is_latest else "EgIQAQ%3D%3D")
+        try:
+            candidates = await self._query_youtube(clean_q, sp_params=sp, timeout=timeout)
+            if not candidates and (is_live or is_latest):
+                candidates = await self._query_youtube(clean_q, timeout=timeout)
+        except Exception:
+            candidates = []
+
+        chosen: Optional[YTVideo] = None
+        if is_live:
+            chosen = next((v for v in candidates if v.is_live), candidates[0] if candidates else None)
+        elif kind == "song":
+            chosen = next(
+                (v for v in candidates if v.duration_s is None or 55 <= v.duration_s <= 720),
+                candidates[0] if candidates else None,
+            )
+        elif candidates:
+            chosen = candidates[0]
+
+        if chosen:
+            fallback.update(
+                video_id=chosen.video_id,
+                title=chosen.title or fallback["title"],
+                channel=chosen.channel or "YouTube",
+                url=f"https://www.youtube.com/watch?v={chosen.video_id}&autoplay=1",
+                is_live=bool(chosen.is_live),
+                not_live_fallback=bool(is_live and not chosen.is_live),
+                resolved=True,
+                source=chosen.source,
+            )
+            if not is_live and not is_latest:
+                self.media_cache.put(cache_key, dict(fallback), ttl_s=21600.0)
+
+        return fallback
+
+    def resolve_youtube_video(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._bg_loop.run(self.async_resolve_youtube_video(*args, **kwargs))
+
+    async def async_search_videos(self, query: str, max_results: int = 4) -> list[dict[str, Any]]:
+        raw_q = clean_search_query(query or "")
+        if not raw_q:
+            return []
+
+        cache_key = ("yt_list", raw_q.lower(), max_results)
+        cached = self.media_cache.get(cache_key)
+        if cached is not None:
+            return [dict(v) for v in cached]
+
+        candidates = await self._query_youtube(raw_q, sp_params="EgIQAQ%3D%3D")
+        videos: list[dict[str, Any]] = []
+        for v in candidates:
+            if not v.video_id:
+                continue
+            videos.append({
+                "video_id": v.video_id,
+                "title": v.title or raw_q,
+                "channel": v.channel or "YouTube",
+                "url": f"https://www.youtube.com/watch?v={v.video_id}",
+                "embed_url": f"https://www.youtube.com/embed/{v.video_id}",
+                "thumbnail_url": f"https://i.ytimg.com/vi/{v.video_id}/hqdefault.jpg",
+                "duration_s": v.duration_s,
+                "is_live": bool(v.is_live),
+            })
+            if len(videos) >= max_results:
+                break
+
+        if videos:
+            self.media_cache.put(cache_key, [dict(v) for v in videos], ttl_s=3600.0)
+        return videos
+
+    def search_videos(self, query: str, max_results: int = 4) -> list[dict[str, Any]]:
+        return self._bg_loop.run(self.async_search_videos(query, max_results=max_results))
+
+    # ── Financial Quote Engine ───────────────────────────────────────────────
+
+    _VALID_ASSET_CLASSES = frozenset({
+        "EQUITY", "ETF", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "MUTUALFUND", "FUTURE"
+    })
+
+    @staticmethod
+    def _parse_quote_payload(symbol: str, name: str, c_resp: dict[str, Any]) -> Optional[Quote]:
+        chart_res = ((c_resp.get("chart") or {}).get("result") or [None])[0] or {}
+        meta = chart_res.get("meta") or {}
+        price = meta.get("regularMarketPrice")
+        if price is None:
+            return None
+
+        q_ind = ((chart_res.get("indicators") or {}).get("quote") or [{}])[0]
+        closes = [round(float(c), 2) for c in (q_ind.get("close") or []) if c is not None]
+        stamps = [int(ts) for ts in (chart_res.get("timestamp") or []) if ts is not None]
+
+        as_of_dt: Optional[datetime] = None
+        if meta.get("regularMarketTime"):
+            try:
+                from zoneinfo import ZoneInfo
+                tz = ZoneInfo(meta.get("exchangeTimezoneName") or "UTC")
+                as_of_dt = datetime.fromtimestamp(meta["regularMarketTime"], tz)
+            except Exception:
+                as_of_dt = datetime.fromtimestamp(meta["regularMarketTime"], timezone.utc)
+
+        return Quote(
+            symbol=symbol,
+            name=name,
+            price=float(price),
+            currency=meta.get("currency") or "",
+            previous_close=meta.get("previousClose") or meta.get("chartPreviousClose"),
+            exchange=meta.get("fullExchangeName") or meta.get("exchangeName") or "",
+            as_of=as_of_dt,
+            day_high=meta.get("regularMarketDayHigh"),
+            day_low=meta.get("regularMarketDayLow"),
+            volume=meta.get("regularMarketVolume"),
+            fifty_two_week_high=meta.get("fiftyTwoWeekHigh"),
+            fifty_two_week_low=meta.get("fiftyTwoWeekLow"),
+            history=closes,
+            timestamps=stamps,
+        )
+
+    async def async_get_stock_quote(self, query: str, range_val: str = "1d") -> Optional[Quote]:
+        q = (query or "").strip()
+        if not q:
+            return None
+        ckey = ("quote", q.lower(), range_val)
+        cached = self.quote_cache.get(ckey)
+        if cached is not None:
+            return cached
+
+        async def _fetch() -> Optional[Quote]:
+            try:
+                s_resp = (
+                    await self.transport.get(
+                        "https://query2.finance.yahoo.com/v1/finance/search",
+                        params={"q": q, "quotesCount": 6, "newsCount": 0},
+                        headers={"Accept": "application/json"},
+                        timeout=3.5,
+                    )
+                ).json()
+                match = next(
+                    (
+                        item for item in (s_resp.get("quotes") or [])
+                        if item.get("symbol") and item.get("quoteType") in self._VALID_ASSET_CLASSES
+                    ),
+                    None,
+                )
+                if not match:
+                    return None
+
+                symbol = match["symbol"]
+                name = match.get("shortname") or match.get("longname") or symbol
+                interval = {"1d": "5m", "5d": "15m", "1mo": "1d", "3mo": "1d", "1y": "1wk"}.get(range_val, "5m")
+
+                c_resp = (
+                    await self.transport.get(
+                        "https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(symbol, safe=""),
+                        params={"range": range_val, "interval": interval},
+                        headers={"Accept": "application/json"},
+                        timeout=3.5,
+                    )
+                ).json()
+                return self._parse_quote_payload(symbol, name, c_resp)
+            except Exception as exc:
+                logger.debug("[QuoteEngine] Failed for %r: %s", q, exc)
+                return None
+
+        quote_obj = await self.singleflight.run(ckey, _fetch)
+        if quote_obj is not None:
+            self.quote_cache.put(ckey, quote_obj, ttl_s=self.config.quote_cache_ttl_s)
+        return quote_obj
+
+    def get_stock_quote(self, query: str, range_val: str = "1d") -> Optional[Quote]:
+        return self._bg_loop.run(self.async_get_stock_quote(query, range_val=range_val))
+
+    # ── Lifecycle ────────────────────────────────────────────────────────────
+
+    def warmup(self) -> None:
+        """Explicitly pre-warms the background event loop and HTTP transport."""
+        async def _init() -> None:
+            await self.transport._get_client()
+        try:
+            self._bg_loop.run(_init(), timeout=3.0)
         except Exception:
             pass
 
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(*(_fetch_one(r) for r in targets), return_exceptions=True),
-            timeout=deadline_s,
-        )
-    except (asyncio.TimeoutError, TimeoutError):
-        pass
+    async def async_shutdown(self) -> None:
+        await self.transport.close_for_current_loop()
+        self.shutdown()
+
+    def shutdown(self) -> None:
+        self._bg_loop.stop(cleanup_coro_factory=self.transport.close_for_current_loop)
+        self.transport.close_all_sync()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.result_cache.clear()
+        self.media_cache.clear()
+        self.quote_cache.clear()
+        self.telemetry.reset()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 9. Public Search API (True Non-Blocking Async + Sync-Compatible)
+# 9. Module-Level Drop-In API Facade & LLM Formatting
 # ──────────────────────────────────────────────────────────────────────────────
 
-async def _async_search_pipeline(
-    raw_q: str,
-    max_results: int,
-    engines: Optional[list[str]],
-    fetch_content: Optional[bool],
-    fast_mode: bool,
-    freshness: Optional[str],
-) -> SearchResponse:
-    t_start = time.monotonic()
-    oracles = _select_active_oracles(engines)
-    timelimit = _normalize_timelimit(freshness)
-
-    race_budget = 1.45 if fast_mode else 2.25
-    grace_window = 0.25 if fast_mode else 0.40
-    per_oracle_limit = 6 if fast_mode else 8
-
-    task_to_name: dict[asyncio.Task[list[SearchResult]], tuple[str, float]] = {}
-    for name in oracles:
-        task = asyncio.create_task(_ORACLE_REGISTRY[name][0](raw_q, per_oracle_limit, timelimit))
-        task_to_name[task] = (name, time.monotonic())
-
-    pending = set(task_to_name.keys())
-    harvested: dict[str, list[SearchResult]] = {}
-    grace_deadline: Optional[float] = None
-    hard_deadline = time.monotonic() + race_budget
-
-    try:
-        while pending:
-            now = time.monotonic()
-            cutoff = hard_deadline if grace_deadline is None else min(hard_deadline, grace_deadline)
-            rem = cutoff - now
-            if rem <= 0:
-                break
-            done, pending = await asyncio.wait(pending, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
-            for fut in done:
-                name, t0 = task_to_name[fut]
-                elapsed_ms = (time.monotonic() - t0) * 1000.0
-                try:
-                    rows = fut.result()
-                    _TELEMETRY.record_success(name, elapsed_ms)
-                    if rows:
-                        harvested[name] = rows
-                        if grace_deadline is None and len(harvested) >= 3:
-                            grace_deadline = time.monotonic() + grace_window
-                except Exception as exc:
-                    _TELEMETRY.record_failure(name, permanent=isinstance(exc, ImportError))
-                    logger.debug("[EpistemicSearch] Oracle %s failed: %s", name, exc)
-    finally:
-        for fut in pending:
-            fut.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-
-    ranked_all, candidates_map, oracle_support = _merge_harvested(harvested, raw_q)
-    verified_results = ranked_all[:max_results]
-
-    should_fetch = fetch_content if fetch_content is not None else (not fast_mode and len(verified_results) > 0)
-    if should_fetch and verified_results:
-        fetch_budget = 0.95 if fast_mode else 1.45
-        await _async_deep_verify_top_results(verified_results, raw_q, deadline_s=fetch_budget)
-        if any(r.fetched_content for r in verified_results):
-            # Idempotent re-rank preserving original multi-oracle RRF & oracle_support
-            verified_results = _apply_corroboration_and_ranking(
-                candidates_map, oracle_support, raw_q
-            )[:max_results]
-
-    total_ms = int((time.monotonic() - t_start) * 1000)
-    logger.info(
-        "[EpistemicSearch] %r -> %d verified results in %dms (oracles=%s)",
-        raw_q[:60],
-        len(verified_results),
-        total_ms,
-        ",".join(harvested.keys()) or "none",
-    )
-    return SearchResponse(
-        query=raw_q,
-        results=verified_results,
-        query_type="epistemic_consensus",
-        search_time_ms=total_ms,
-        engines_used=list(harvested.keys()),
-    )
+_DEFAULT_LOCK = threading.Lock()
+_DEFAULT_ENGINE: Optional[SearchEngine] = None
 
 
-def _run_coro_sync(coro):
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    fut = _POOL.submit(asyncio.run, coro)
-    return fut.result(timeout=8.0)
+def get_default_engine() -> SearchEngine:
+    global _DEFAULT_ENGINE
+    if _DEFAULT_ENGINE is None:
+        with _DEFAULT_LOCK:
+            if _DEFAULT_ENGINE is None:
+                _DEFAULT_ENGINE = SearchEngine()
+    return _DEFAULT_ENGINE
+
+
+def register_provider(provider: SearchProvider) -> None:
+    get_default_engine().register_provider(provider)
+
+
+def unregister_provider(name: str) -> None:
+    get_default_engine().unregister_provider(name)
 
 
 async def async_search_web(
@@ -1634,49 +2925,16 @@ async def async_search_web(
     freshness: Optional[str] = None,
     include_images: bool = False,
 ) -> SearchResponse:
-    raw_q = (query or "").strip()
-    if not raw_q:
-        return SearchResponse(query="", results=[], query_type="empty")
-
-    cache_key = (
-        raw_q.lower(),
-        max_results,
-        fetch_content,
-        bool(fast_mode),
-        _normalize_timelimit(freshness),
-        tuple(sorted(engines or ())),
+    return await get_default_engine().async_search(
+        query=query,
+        max_results=max_results,
+        engines=engines,
+        fetch_content=fetch_content,
+        use_cache=use_cache,
+        fast_mode=fast_mode,
+        freshness=freshness,
+        include_images=include_images,
     )
-    if use_cache:
-        cached = _RESULT_CACHE.get(cache_key)
-        if cached is not None:
-            response = cached.clone(cache_hit=True, search_time_ms=0)
-            if include_images and response.results and not response.structured_data.get("images"):
-                try:
-                    top_imgs = await async_search_images(raw_q, max_results=2)
-                    if top_imgs:
-                        response.structured_data["images"] = top_imgs
-                except Exception as exc:
-                    logger.debug("[Web Search] Image attachment note: %s", exc)
-            return response
-
-    response = await _ASYNC_SINGLEFLIGHT.run(
-        cache_key,
-        lambda: _async_search_pipeline(raw_q, max_results, engines, fetch_content, fast_mode, freshness),
-    )
-
-    if use_cache and response and response.results:
-        _RESULT_CACHE.put(cache_key, response.clone(), ttl_s=300.0)
-
-    out = response.clone()
-    if include_images and out.results and not out.structured_data.get("images"):
-        try:
-            top_imgs = await async_search_images(raw_q, max_results=2)
-            if top_imgs:
-                out.structured_data["images"] = top_imgs
-        except Exception as exc:
-            logger.debug("[Web Search] Image attachment note: %s", exc)
-
-    return out
 
 
 def search_web(
@@ -1689,51 +2947,16 @@ def search_web(
     freshness: Optional[str] = None,
     include_images: bool = False,
 ) -> SearchResponse:
-    raw_q = (query or "").strip()
-    if not raw_q:
-        return SearchResponse(query="", results=[], query_type="empty")
-
-    cache_key = (
-        raw_q.lower(),
-        max_results,
-        fetch_content,
-        bool(fast_mode),
-        _normalize_timelimit(freshness),
-        tuple(sorted(engines or ())),
+    return get_default_engine().search(
+        query=query,
+        max_results=max_results,
+        engines=engines,
+        fetch_content=fetch_content,
+        use_cache=use_cache,
+        fast_mode=fast_mode,
+        freshness=freshness,
+        include_images=include_images,
     )
-    if use_cache:
-        cached = _RESULT_CACHE.get(cache_key)
-        if cached is not None:
-            response = cached.clone(cache_hit=True, search_time_ms=0)
-            if include_images and response.results and not response.structured_data.get("images"):
-                try:
-                    top_imgs = search_images(raw_q, max_results=2)
-                    if top_imgs:
-                        response.structured_data["images"] = top_imgs
-                except Exception as exc:
-                    logger.debug("[Web Search] Image attachment note: %s", exc)
-            return response
-
-    response = _SINGLEFLIGHT.run(
-        cache_key,
-        lambda: _run_coro_sync(
-            _async_search_pipeline(raw_q, max_results, engines, fetch_content, fast_mode, freshness)
-        ),
-    )
-
-    if use_cache and response and response.results:
-        _RESULT_CACHE.put(cache_key, response.clone(), ttl_s=300.0)
-
-    out = response.clone()
-    if include_images and out.results and not out.structured_data.get("images"):
-        try:
-            top_imgs = search_images(raw_q, max_results=2)
-            if top_imgs:
-                out.structured_data["images"] = top_imgs
-        except Exception as exc:
-            logger.debug("[Web Search] Image attachment note: %s", exc)
-
-    return out
 
 
 def format_for_llm(response: SearchResponse, max_chars: int = 5200) -> str:
@@ -1742,30 +2965,35 @@ def format_for_llm(response: SearchResponse, max_chars: int = 5200) -> str:
 
     now_iso = datetime.now().strftime("%Y-%m-%d")
     loc_tag = f" | Locale: {PC_COUNTRY_CODE}" if PC_COUNTRY_CODE else ""
-    header = [
-        f"=== EPISTEMIC CONSENSUS WEB RESULTS FOR: {response.query!r} (Date: {now_iso}{loc_tag}) ===",
+    header = (
+        f"=== WEB SEARCH RESULTS FOR: {response.query!r} (Date: {now_iso}{loc_tag}) ===\n"
         "INSTRUCTION: Prioritize [VERIFIED_CONSENSUS] and [CORROBORATED] sources. "
-        "Treat [SINGLE_SOURCE] claims with caution if they conflict with corroborated sources.",
-    ]
+        "Cross-check dates and treat [SINGLE_SOURCE] claims cautiously if sources conflict."
+    )
 
-    blocks: list[str] = []
+    out_parts = [header]
+    used = len(header)
+
     for idx, r in enumerate(response.results, 1):
         pub_tag = f" | Published: {r.published}" if r.published else ""
-        corr_tag = (
-            f" | Corroborated by: {', '.join(r.corroborated_by[:3])}"
-            if r.corroborated_by
-            else ""
-        )
-        entry = [
+        corr_tag = f" | Corroborated by: {', '.join(r.corroborated_by[:3])}" if r.corroborated_by else ""
+        lines = [
             f"{idx}. [{r.trust_tier}] {r.title} (Source: {r.domain} | Credibility: {r.credibility:.2f}{pub_tag}{corr_tag})",
             f"   URL: {r.url}",
             f"   Summary: {r.snippet}",
         ]
         if r.fetched_content:
-            entry.append(f"   Verified Page Evidence: {r.fetched_content[:2400]}")
-        blocks.append("\n".join(entry))
+            lines.append(f"   Page Evidence: {r.fetched_content[:1800]}")
+        block = "\n".join(lines)
+        if used + len(block) + 2 > max_chars:
+            remaining = max_chars - used - 2
+            if remaining > 140:
+                out_parts.append(block[:remaining].rstrip() + "…")
+            break
+        out_parts.append(block)
+        used += len(block) + 2
 
-    return ("\n".join(header) + "\n\n" + "\n\n".join(blocks))[:max_chars]
+    return "\n\n".join(out_parts)[:max_chars]
 
 
 def scrape_web_info(query: str, max_results: int = 5) -> str:
@@ -1785,210 +3013,12 @@ def searchGoogle(query: str) -> None:
         webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote_plus(q))
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 10. Image Search (Async + Sync with Pooled Wikimedia Fallback)
-# ──────────────────────────────────────────────────────────────────────────────
-
-async def _async_search_images_wikimedia(query: str, max_results: int = 4) -> list[dict[str, str]]:
-    langs = [OS_LANG] if (OS_LANG and len(OS_LANG) == 2) else []
-    if "en" not in langs:
-        langs.append("en")
-
-    for lang in langs:
-        params = {
-            "action": "query",
-            "generator": "search",
-            "gsrsearch": query.strip(),
-            "gsrlimit": max_results * 2,
-            "prop": "pageimages",
-            "piprop": "thumbnail",
-            "pithumbsize": 640,
-            "format": "json",
-            "origin": "*",
-        }
-        try:
-            resp = await _NET.get_async(f"https://{lang}.wikipedia.org/w/api.php", params=params, timeout=2.0)
-            pages = ((resp.json().get("query") or {}).get("pages") or {}).values()
-            results: list[dict[str, str]] = []
-            for p in pages:
-                thumb = (p.get("thumbnail") or {}).get("source")
-                if not thumb:
-                    continue
-                title = str(p.get("title") or query)
-                pageid = p.get("pageid")
-                source_url = (
-                    f"https://{lang}.wikipedia.org/?curid={pageid}"
-                    if pageid
-                    else f"https://{lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
-                )
-                results.append({
-                    "title": title,
-                    "image_url": thumb,
-                    "thumbnail_url": thumb,
-                    "source_url": source_url,
-                    "domain": f"{lang}.wikipedia.org",
-                })
-                if len(results) >= max_results:
-                    break
-            if results:
-                return results
-        except Exception as exc:
-            logger.debug("[search_images:Wikimedia:%s] Failed for %r: %s", lang, query, exc)
-    return []
-
-
-def _sync_ddgs_images(query: str, max_results: int) -> list[dict[str, str]]:
-    inst = _get_ddgs_instance()
-    raw_hits = list(inst.images(query, safesearch="moderate", max_results=max_results))
-    out: list[dict[str, str]] = []
-    for item in raw_hits:
-        img_url = (item.get("image") or "").strip()
-        if not img_url or not img_url.startswith(("http://", "https://")):
-            continue
-        thumb_url = (item.get("thumbnail") or img_url).strip()
-        src_url = (item.get("url") or img_url).strip()
-        dom = _extract_host(src_url) or _extract_host(img_url) or "web"
-        title = (item.get("title") or query).strip()
-        out.append({
-            "title": title,
-            "image_url": img_url,
-            "thumbnail_url": thumb_url,
-            "source_url": src_url,
-            "domain": dom,
-        })
-        if len(out) >= max_results:
-            break
-    return out
-
-
 async def async_search_images(query: str, max_results: int = 4) -> list[dict[str, str]]:
-    raw_q = (query or "").strip()
-    if not raw_q:
-        return []
-
-    cache_key = ("img", raw_q.lower(), max_results)
-    cached = _MEDIA_CACHE.get(cache_key)
-    if cached is not None:
-        return [dict(h) for h in cached]
-
-    results: list[dict[str, str]] = []
-    loop = asyncio.get_running_loop()
-    try:
-        results = await asyncio.wait_for(
-            loop.run_in_executor(_POOL, lambda: _sync_ddgs_images(raw_q, max_results)),
-            timeout=1.9,
-        )
-    except Exception as exc:
-        logger.debug("[search_images] Primary lookup note for %r: %s", raw_q, exc)
-
-    if not results:
-        results = await _async_search_images_wikimedia(raw_q, max_results=max_results)
-
-    if results:
-        _MEDIA_CACHE.put(cache_key, [dict(h) for h in results], ttl_s=300.0)
-    return results
+    return await get_default_engine().async_search_images(query, max_results=max_results)
 
 
 def search_images(query: str, max_results: int = 4) -> list[dict[str, str]]:
-    return _run_coro_sync(async_search_images(query, max_results=max_results))
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 11. YouTube Resolution Subsystem
-# ──────────────────────────────────────────────────────────────────────────────
-
-_YT_ENDPOINT = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
-_YT_CONSENT_COOKIES = {"CONSENT": "YES+1", "SOCS": "CAI"}
-
-
-def _get_yt_client_version() -> str:
-    override = os.getenv("AMIGO_YT_CLIENT_VERSION", "").strip()
-    if override:
-        return override
-    return f"2.{datetime.now(timezone.utc).strftime('%Y%m%d')}.01.00"
-
-
-def _yt_text(node: Any) -> str:
-    if not isinstance(node, dict):
-        return ""
-    if "simpleText" in node:
-        return str(node["simpleText"])
-    return "".join(r.get("text", "") for r in node.get("runs", []) if isinstance(r, dict))
-
-
-def _yt_duration_seconds(raw: str) -> Optional[int]:
-    parts = (raw or "").strip().split(":")
-    if not parts or not all(p.isdigit() for p in parts):
-        return None
-    total = 0
-    for p in parts:
-        total = total * 60 + int(p)
-    return total
-
-
-def _iter_yt_renderers(tree: Any) -> Iterable[dict]:
-    stack = [tree]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            vr = node.get("videoRenderer")
-            if isinstance(vr, dict) and vr.get("videoId"):
-                yield vr
-            stack.extend(node.values())
-        elif isinstance(node, list):
-            stack.extend(node)
-
-
-async def _async_query_yt_innertube(query: str, sp_params: Optional[str] = None) -> list[YTVideo]:
-    client_ver = _get_yt_client_version()
-    client_ctx: dict[str, Any] = {
-        "clientName": "WEB",
-        "clientVersion": client_ver,
-    }
-    if OS_LANG:
-        client_ctx["hl"] = OS_LANG
-    if YT_REGION:
-        client_ctx["gl"] = YT_REGION
-    payload: dict[str, Any] = {"context": {"client": client_ctx}, "query": query}
-    if sp_params:
-        payload["params"] = sp_params
-
-    resp = await _NET.post_async(
-        _YT_ENDPOINT,
-        json_body=payload,
-        cookies=_YT_CONSENT_COOKIES,
-        timeout=2.0,
-        headers={
-            "X-YouTube-Client-Name": "1",
-            "X-YouTube-Client-Version": client_ver,
-            "Origin": "https://www.youtube.com",
-            "Content-Type": "application/json",
-        },
-    )
-    videos: list[YTVideo] = []
-    seen: set[str] = set()
-    for vr in _iter_yt_renderers(resp.json()):
-        vid = vr["videoId"]
-        if vid in seen:
-            continue
-        seen.add(vid)
-        badges = [b.get("metadataBadgeRenderer", {}) for b in vr.get("badges", []) if isinstance(b, dict)]
-        overlays = [o.get("thumbnailOverlayTimeStatusRenderer", {}) for o in vr.get("thumbnailOverlays", []) if isinstance(o, dict)]
-        is_live = (
-            any(b.get("style") == "BADGE_STYLE_TYPE_LIVE_NOW" for b in badges)
-            or any(o.get("style") == "LIVE" for o in overlays)
-        )
-        videos.append(
-            YTVideo(
-                video_id=vid,
-                title=_yt_text(vr.get("title")),
-                channel=_yt_text(vr.get("ownerText")) or _yt_text(vr.get("longBylineText")) or "YouTube",
-                is_live=is_live,
-                duration_s=_yt_duration_seconds(_yt_text(vr.get("lengthText"))),
-                source="innertube",
-            )
-        )
-    return videos
+    return get_default_engine().search_images(query, max_results=max_results)
 
 
 def resolve_youtube_video(
@@ -1998,243 +3028,31 @@ def resolve_youtube_video(
     latest: Optional[bool] = None,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
-    clean_q = clean_search_query(query)
-    is_live = bool(live) if live is not None else (kind == "live")
-    is_latest = bool(latest)
-
-    fallback = {
-        "url": "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(clean_q),
-        "title": clean_q,
-        "channel": "YouTube",
-        "video_id": "",
-        "query": clean_q,
-        "is_live": False,
-        "not_live_fallback": False,
-        "resolved": False,
-        "source": "search_page",
-    }
-
-    cache_key = ("yt", clean_q.lower(), kind, is_live, is_latest)
-    if not is_live and not is_latest:
-        cached = _MEDIA_CACHE.get(cache_key)
-        if cached:
-            return dict(cached)
-
-    sp = "EgJAAQ%3D%3D" if is_live else ("CAISAhAB" if is_latest else "EgIQAQ%3D%3D")
-    try:
-        async def _fetch():
-            cands = await _async_query_yt_innertube(clean_q, sp_params=sp)
-            if not cands and (is_live or is_latest):
-                cands = await _async_query_yt_innertube(clean_q)
-            return cands
-
-        candidates = _run_coro_sync(asyncio.wait_for(_fetch(), timeout=timeout))
-    except Exception:
-        candidates = []
-
-    chosen: Optional[YTVideo] = None
-    if is_live:
-        chosen = next((v for v in candidates if v.is_live), candidates[0] if candidates else None)
-    elif kind == "song":
-        chosen = next((v for v in candidates if v.duration_s is None or 55 <= v.duration_s <= 720), candidates[0] if candidates else None)
-    elif candidates:
-        chosen = candidates[0]
-
-    if chosen:
-        fallback.update(
-            video_id=chosen.video_id,
-            title=chosen.title or fallback["title"],
-            channel=chosen.channel or "YouTube",
-            url=f"https://www.youtube.com/watch?v={chosen.video_id}&autoplay=1",
-            is_live=bool(chosen.is_live),
-            not_live_fallback=bool(is_live and not chosen.is_live),
-            resolved=True,
-            source=chosen.source,
-        )
-        if not is_live and not is_latest:
-            _MEDIA_CACHE.put(cache_key, dict(fallback), ttl_s=21600.0)
-
-    return fallback
+    return get_default_engine().resolve_youtube_video(
+        query, kind=kind, live=live, latest=latest, timeout=timeout
+    )
 
 
-def searchYoutube(query: str, **kwargs) -> str:
+def searchYoutube(query: str, **kwargs: Any) -> str:
     res = resolve_youtube_video(query, **kwargs)
     webbrowser.open(res["url"])
     return res["url"]
 
 
 async def async_search_videos(query: str, max_results: int = 4) -> list[dict[str, Any]]:
-    raw_q = clean_search_query(query or "")
-    if not raw_q:
-        return []
-
-    cache_key = ("yt_list", raw_q.lower(), max_results)
-    cached = _MEDIA_CACHE.get(cache_key)
-    if cached is not None:
-        return [dict(v) for v in cached]
-
-    candidates = await _async_query_yt_innertube(raw_q, sp_params="EgIQAQ%3D%3D")
-    videos: list[dict[str, Any]] = []
-    for v in candidates:
-        if not v.video_id:
-            continue
-        videos.append({
-            "video_id": v.video_id,
-            "title": v.title or raw_q,
-            "channel": v.channel or "YouTube",
-            "url": f"https://www.youtube.com/watch?v={v.video_id}",
-            "embed_url": f"https://www.youtube.com/embed/{v.video_id}",
-            "thumbnail_url": f"https://i.ytimg.com/vi/{v.video_id}/hqdefault.jpg",
-            "duration_s": v.duration_s,
-            "is_live": bool(v.is_live),
-        })
-        if len(videos) >= max_results:
-            break
-
-    if videos:
-        _MEDIA_CACHE.put(cache_key, [dict(v) for v in videos], ttl_s=3600.0)
-    return videos
+    return await get_default_engine().async_search_videos(query, max_results=max_results)
 
 
 def search_videos(query: str, max_results: int = 4) -> list[dict[str, Any]]:
-    return _run_coro_sync(async_search_videos(query, max_results=max_results))
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# 12. Live Financial Quote Engine (Async + Sync)
-# ──────────────────────────────────────────────────────────────────────────────
-
-_YF_SEARCH_API = "https://query2.finance.yahoo.com/v1/finance/search"
-_YF_CHART_API = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-_VALID_ASSET_CLASSES = frozenset({"EQUITY", "ETF", "INDEX", "CRYPTOCURRENCY", "CURRENCY", "MUTUALFUND", "FUTURE"})
-
-
-def _parse_quote_payload(symbol: str, name: str, c_resp: dict[str, Any]) -> Optional[Quote]:
-    chart_res = ((c_resp.get("chart") or {}).get("result") or [None])[0] or {}
-    meta = chart_res.get("meta") or {}
-    price = meta.get("regularMarketPrice")
-    if price is None:
-        return None
-
-    q_ind = ((chart_res.get("indicators") or {}).get("quote") or [{}])[0]
-    closes = [round(float(c), 2) for c in (q_ind.get("close") or []) if c is not None]
-    stamps = [int(ts) for ts in (chart_res.get("timestamp") or []) if ts is not None]
-
-    as_of_dt: Optional[datetime] = None
-    if meta.get("regularMarketTime"):
-        try:
-            from zoneinfo import ZoneInfo
-            tz = ZoneInfo(meta.get("exchangeTimezoneName") or "UTC")
-            as_of_dt = datetime.fromtimestamp(meta["regularMarketTime"], tz)
-        except Exception:
-            as_of_dt = datetime.fromtimestamp(meta["regularMarketTime"], timezone.utc)
-
-    return Quote(
-        symbol=symbol,
-        name=name,
-        price=float(price),
-        currency=meta.get("currency") or "",
-        previous_close=meta.get("previousClose") or meta.get("chartPreviousClose"),
-        exchange=meta.get("fullExchangeName") or meta.get("exchangeName") or "",
-        as_of=as_of_dt,
-        day_high=meta.get("regularMarketDayHigh"),
-        day_low=meta.get("regularMarketDayLow"),
-        volume=meta.get("regularMarketVolume"),
-        fifty_two_week_high=meta.get("fiftyTwoWeekHigh"),
-        fifty_two_week_low=meta.get("fiftyTwoWeekLow"),
-        history=closes,
-        timestamps=stamps,
-    )
+    return get_default_engine().search_videos(query, max_results=max_results)
 
 
 async def async_get_stock_quote(query: str, range_val: str = "1d") -> Optional[Quote]:
-    q = (query or "").strip()
-    if not q:
-        return None
-    ckey = f"{q.lower()}:{range_val}"
-    cached = _QUOTE_CACHE.get(ckey)
-    if cached:
-        return cached
-
-    try:
-        s_resp = (
-            await _NET.get_async(
-                _YF_SEARCH_API,
-                params={"q": q, "quotesCount": 5, "newsCount": 0},
-                headers={"Accept": "application/json"},
-                timeout=2.0,
-            )
-        ).json()
-        match = next(
-            (item for item in (s_resp.get("quotes") or []) if item.get("symbol") and item.get("quoteType") in _VALID_ASSET_CLASSES),
-            None,
-        )
-        if not match:
-            return None
-
-        symbol = match["symbol"]
-        name = match.get("shortname") or match.get("longname") or symbol
-        interval = {"1d": "5m", "5d": "15m", "1mo": "1d", "3mo": "1d", "1y": "1wk"}.get(range_val, "5m")
-
-        c_resp = (
-            await _NET.get_async(
-                _YF_CHART_API.format(symbol=urllib.parse.quote(symbol, safe="")),
-                params={"range": range_val, "interval": interval},
-                headers={"Accept": "application/json"},
-                timeout=2.0,
-            )
-        ).json()
-
-        quote_obj = _parse_quote_payload(symbol, name, c_resp)
-        if quote_obj:
-            _QUOTE_CACHE.put(ckey, quote_obj, ttl_s=30.0)
-        return quote_obj
-    except Exception as exc:
-        logger.debug("[QuoteEngine] Async failed for %r: %s", q, exc)
-        return None
+    return await get_default_engine().async_get_stock_quote(query, range_val=range_val)
 
 
 def get_stock_quote(query: str, range_val: str = "1d") -> Optional[Quote]:
-    q = (query or "").strip()
-    if not q:
-        return None
-    ckey = f"{q.lower()}:{range_val}"
-    cached = _QUOTE_CACHE.get(ckey)
-    if cached:
-        return cached
-
-    try:
-        s_resp = _NET.get_sync(
-            _YF_SEARCH_API,
-            params={"q": q, "quotesCount": 5, "newsCount": 0},
-            headers={"Accept": "application/json"},
-            timeout=2.0,
-        ).json()
-        match = next(
-            (item for item in (s_resp.get("quotes") or []) if item.get("symbol") and item.get("quoteType") in _VALID_ASSET_CLASSES),
-            None,
-        )
-        if not match:
-            return None
-
-        symbol = match["symbol"]
-        name = match.get("shortname") or match.get("longname") or symbol
-        interval = {"1d": "5m", "5d": "15m", "1mo": "1d", "3mo": "1d", "1y": "1wk"}.get(range_val, "5m")
-
-        c_resp = _NET.get_sync(
-            _YF_CHART_API.format(symbol=urllib.parse.quote(symbol, safe="")),
-            params={"range": range_val, "interval": interval},
-            headers={"Accept": "application/json"},
-            timeout=2.0,
-        ).json()
-
-        quote_obj = _parse_quote_payload(symbol, name, c_resp)
-        if quote_obj:
-            _QUOTE_CACHE.put(ckey, quote_obj, ttl_s=30.0)
-        return quote_obj
-    except Exception as exc:
-        logger.debug("[QuoteEngine] Failed for %r: %s", q, exc)
-        return None
+    return get_default_engine().get_stock_quote(query, range_val=range_val)
 
 
 def format_quote(q: Quote) -> str:
@@ -2248,31 +3066,24 @@ def format_quote(q: Quote) -> str:
     return out + "."
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# 13. Lifecycle Management
-# ──────────────────────────────────────────────────────────────────────────────
-
 def warmup() -> None:
-    def _init() -> None:
-        try:
-            _get_ddgs_instance()
-        except Exception:
-            pass
-    _POOL.submit(_init)
+    get_default_engine().warmup()
 
 
 async def async_shutdown() -> None:
-    await _NET.close_async()
-    shutdown()
+    global _DEFAULT_ENGINE
+    if _DEFAULT_ENGINE is not None:
+        eng = _DEFAULT_ENGINE
+        _DEFAULT_ENGINE = None
+        await eng.async_shutdown()
 
 
 def shutdown() -> None:
-    _POOL.shutdown(wait=False, cancel_futures=True)
-    _NET.close_sync()
-    _DDGS_LOCAL.instance = None
-    _RESULT_CACHE.clear()
-    _MEDIA_CACHE.clear()
-    _QUOTE_CACHE.clear()
+    global _DEFAULT_ENGINE
+    if _DEFAULT_ENGINE is not None:
+        eng = _DEFAULT_ENGINE
+        _DEFAULT_ENGINE = None
+        eng.shutdown()
 
 
-warmup()
+atexit.register(shutdown)

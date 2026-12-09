@@ -19,6 +19,7 @@ pywin32>=306                   # Windows shell integrations
 
 # ── Local LLM Engine (PrismML llama-server + Ternary Bonsai 2 9B) ──
 requests>=2.31.0               # HTTP client for local PrismML llama-server & live weather
+pydantic>=2.0.0                # Structured agent schemas & response validation
 nvidia-cuda-runtime-cu12>=12.0.0; sys_platform == 'win32'  # CUDA 12 runtime DLLs for NVIDIA GPU acceleration
 nvidia-cublas-cu12>=12.0.0; sys_platform == 'win32'        # cuBLAS high-performance GPU tensor kernels
 huggingface-hub>=0.23.0        # Automatic model downloading from HuggingFace
