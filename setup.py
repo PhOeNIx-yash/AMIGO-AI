@@ -1,140 +1,162 @@
 import os
-import sys
-import subprocess
 import shutil
-import json
+import subprocess
+import sys
 
-def run_step(desc: str, cmd: list, cwd: str = None, check: bool = True):
+
+def _load_requirements(req_path: str) -> list[str]:
+    if not os.path.isfile(req_path):
+        return []
+    reqs: list[str] = []
+    with open(req_path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.split("#", 1)[0].strip()
+            if line:
+                reqs.append(line)
+    return reqs
+
+
+def _run_step(desc: str, cmd: list[str], cwd: str | None = None, required: bool = True) -> bool:
     print(f"\n[+] {desc}...")
     try:
-        subprocess.run(cmd, cwd=cwd, check=check)
+        subprocess.run(cmd, cwd=cwd, check=True)
+        return True
+    except subprocess.CalledProcessError as e:
+        msg = f"    Error: {desc} failed (exit code {e.returncode})."
+        print(msg)
+        if required:
+            return False
     except Exception as e:
         print(f"    Warning: {desc} encountered an issue: {e}")
+        if required:
+            return False
+    return True
 
-def main():
+
+def main() -> int:
     base_dir = os.path.dirname(os.path.abspath(__file__))
     os.chdir(base_dir)
 
-    print("=" * 60)
-    print("   AMIGO VOICE ASSISTANT v1.3 — ONE-CLICK EASY SETUP")
-    print("   Agentic Voice Assistant powered by LFM 3 Omni 2B")
-    print("=" * 60)
+    if sys.version_info < (3, 10):
+        print(f"[!] Python 3.10+ is required (detected {sys.version.split()[0]}).")
+        return 1
 
-    # 1. Check Python & Git Environment
+    print("=" * 60)
+    print("   AMIGO VOICE ASSISTANT — SETUP")
+    print("=" * 60)
     print(f"[+] Python runtime: {sys.version.split()[0]} ({sys.executable})")
-    git_bin = shutil.which("git")
-    if git_bin:
-        print(f"    Git version control is ready: {git_bin}")
-    else:
-        print("    Notice: Git is not detected in PATH. To install Git via Winget, run:")
-        print("    winget install --id Git.Git -e --source winget")
 
-    # 2. Install Python dependencies
-    run_step("Installing Python requirements", [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"])
+    # 1. Install only the required Python dependencies
+    req_path = os.path.join(base_dir, "requirements.txt")
+    if not os.path.isfile(req_path):
+        print(f"[!] Missing requirements.txt at {req_path}")
+        return 1
 
-    # 3. Build Frontend UI (if Node/npm is available)
+    if not _run_step(
+        "Installing Python dependencies",
+        [sys.executable, "-m", "pip", "install", "-r", req_path],
+        required=True,
+    ):
+        return 1
+
+    # 2. Build Frontend UI only if pre-built dist is missing
     ui_dir = os.path.join(base_dir, "ui_app")
     dist_dir = os.path.join(ui_dir, "dist")
-    if os.path.exists(ui_dir):
-        if not os.path.exists(dist_dir) or not os.listdir(dist_dir):
-            if shutil.which("npm"):
-                run_step("Installing UI dependencies", ["npm", "install"], cwd=ui_dir, check=False)
-                run_step("Building Web UI distribution bundle", ["npm", "run", "build"], cwd=ui_dir, check=False)
+    if os.path.isdir(ui_dir):
+        has_dist = os.path.isdir(dist_dir) and bool(os.listdir(dist_dir))
+        if has_dist:
+            print("\n[+] Web UI: Pre-built distribution is ready.")
+        else:
+            npm_bin = shutil.which("npm")
+            if npm_bin:
+                _run_step("Installing UI dependencies", [npm_bin, "install"], cwd=ui_dir, required=False)
+                _run_step("Building Web UI bundle", [npm_bin, "run", "build"], cwd=ui_dir, required=False)
             else:
-                print("\n[!] Node.js/npm not found. Pre-built UI or dev server can be used.")
-        else:
-            print(" -> Pre-built Web UI distribution is present and ready.")
+                print("\n[!] Web UI dist is missing and npm was not found; skipping UI build.")
 
-    # 4. Create RAG Data Directories & Default Profile
-    rag_dir = os.path.join(base_dir, "rag_data")
-    os.makedirs(rag_dir, exist_ok=True)
+    # 3. Ensure runtime data & model directories exist
+    os.makedirs(os.path.join(base_dir, "rag_data"), exist_ok=True)
+    os.makedirs(os.path.join(base_dir, "models"), exist_ok=True)
 
-    profile_path = os.path.join(base_dir, "amigo_profile.json")
-    if not os.path.exists(profile_path):
-        default_profile = {
-            "user_identity": {"name": "User", "preferred_title": ""},
-            "system": {"installed_at": None, "last_active": None},
-            "ui_settings": {
-                "thinkingEnabled": False,
-                "textAnimationStyle": "silk_blur",
-                "colorTheme": "violet",
-                "visualizerMode": "ribbon"
-            },
-            "active_state": {}
-        }
-        with open(profile_path, "w", encoding="utf-8") as f:
-            json.dump(default_profile, f, indent=2)
-        print(" -> Initialized default amigo_profile.json.")
+    # 4. Verify local llama-server binary
+    llama_exe = os.path.join(base_dir, "amigo", "lib", "llama", "llama-server.exe" if sys.platform == "win32" else "llama-server")
+    if os.path.isfile(llama_exe) or shutil.which("llama-server.exe" if sys.platform == "win32" else "llama-server"):
+        print("[+] Local LLM server binary: Ready.")
+    else:
+        print(f"[!] Warning: llama-server binary not found at {llama_exe} or in PATH.")
 
-    # 5. Download AI Models
-    print("\n[+] Downloading AI Models...")
+    # 5. Verify / download required AI models
+    print("\n[+] Checking AI models...")
+
+    model_name_display = "Ternary Bonsai 2 9B"
     try:
-        from huggingface_hub import hf_hub_download
-    except ImportError:
-        print("    huggingface_hub is required. Installing...")
-        subprocess.run([sys.executable, "-m", "pip", "install", "huggingface-hub"])
-        from huggingface_hub import hf_hub_download
+        from amigo.core.llm_agent import ensure_model_downloaded, get_active_model_info, get_model_path
 
-    # Vosk Offline STT Model Check
-    try:
-        from amigo.utils.tts import get_stt_recognizer, is_stt_available
-        print(" -> Checking Vosk Offline STT engine...")
-        rec = get_stt_recognizer()
-        if is_stt_available():
-            print("    Vosk Offline STT engine is ready.")
-        else:
-            print("    Vosk model will be automatically fetched on first voice input.")
-    except Exception as e:
-        print(f"    Vosk model check note: {e}")
-
-
-    # Local LLM GGUF Model Check
-    model_name_display = "LFM 3 Omni 2B"
-    try:
-        from amigo.core.llm_agent import get_active_model_info, get_model_path, ensure_model_downloaded
         model_info = get_active_model_info()
-        model_name_display = model_info.get("name", "LFM 3 Omni 2B")
-        print(f" -> Checking Agent LLM (System 2): {model_name_display} (~{model_info.get('size_gb', 1.10)}GB)...")
+        model_name_display = model_info.get("name", model_name_display)
         model_path = get_model_path()
-        if os.path.exists(model_path) and os.path.getsize(model_path) > 500_000_000:
-            print(f"    {model_name_display} is ready at {model_path}.")
+        if model_info.get("downloaded") or (os.path.isfile(model_path) and os.path.getsize(model_path) > 500_000_000):
+            print(f" -> LLM ({model_name_display}): Ready at {model_path}")
         else:
-            print(f" -> Downloading {model_name_display} GGUF model...")
+            print(f" -> Downloading LLM ({model_name_display}, ~{model_info.get('size_gb', '?')}GB)...")
             ensure_model_downloaded()
-        # Vision Configuration Check
-        print(" -> Screen Vision: Configured with native Windows Media OCR engine (winocr).")
     except Exception as e:
         print(f"    LLM model check note: {e}")
+
+    try:
+        from amigo.utils.tts import get_stt_recognizer, is_stt_available
+
+        print(" -> Checking Faster-Whisper Offline STT...")
+        get_stt_recognizer()
+        if is_stt_available():
+            print("    Faster-Whisper STT: Ready.")
+        else:
+            print("    Faster-Whisper model will be fetched on first voice input.")
+    except Exception as e:
+        print(f"    STT check note: {e}")
+
+    try:
+        from amigo.utils.tts import _SUPERTONIC_MODEL_DIR, _get_engine, get_tts_engine_name
+
+        print(" -> Checking Supertonic 3 Offline TTS...")
+        if os.path.isfile(os.path.join(_SUPERTONIC_MODEL_DIR, "onnx", "tts.json")) or _get_engine() is not None:
+            print(f"    {get_tts_engine_name()}: Ready.")
+        else:
+            print(f"    Supertonic 3 assets not found in {_SUPERTONIC_MODEL_DIR}.")
+    except Exception as e:
+        print(f"    TTS check note: {e}")
 
     print("\n" + "=" * 60)
     print("           AMIGO SETUP COMPLETED SUCCESSFULLY!")
     print("=" * 60)
     print("\nActive Engine Stack:")
-    print(f"  Agent Engine  — {model_name_display} : high-accuracy formal logic & agentic execution")
-    print("  Speech Engine — Pocket TTS (Kyutai 24kHz) : 24kHz offline neural speech synthesis (alba / marius / cosette / george)")
-    print("  Voice Input   — Vosk          : offline high-accuracy speech recognition")
+    print(f"  LLM   : {model_name_display}")
+    print("  TTS   : Supertonic 3 (44.1kHz offline ONNX)")
+    print("  STT   : Faster-Whisper (offline)")
+    print("  Vision: Windows Media OCR (winocr)")
     print("\nHow to launch Amigo:")
     print("  1. Web Dashboard (Recommended):")
-    print(f'     {sys.executable} ui_server.py')
+    print(f"     {sys.executable} -m amigo.ui.server")
     print("     (Then open http://localhost:5000 in your browser)")
     print("\n  2. Terminal Voice & Type Mode:")
-    print(f'     {sys.executable} "amigo main.py"')
-    print("\n  3. Windows Batch Launcher:")
-    print("     Double-click 'start_amigo.bat' in the project directory.")
+    print(f'     {sys.executable} "{os.path.join("scripts", "amigo_main.py")}"')
     print("=" * 60 + "\n")
+    return 0
+
 
 if __name__ == "__main__":
-    # If invoked via pip install -e ., run standard setuptools setup
     if len(sys.argv) > 1 and sys.argv[1] in ("egg_info", "dist_info", "bdist_wheel", "sdist", "develop"):
-        try:
-            from setuptools import setup, find_packages
-            setup(
-                name="amigo-assistant",
-                version="1.3.0",
-                description="Local Offline Agentic AI Voice Assistant for Windows",
-                packages=find_packages(),
-            )
-        except Exception:
-            main()
+        from setuptools import find_packages, setup
+
+        setup(
+            name="amigo-assistant",
+            version="2.0.0",
+            description="Local Offline Agentic AI Voice Assistant for Windows",
+            python_requires=">=3.10",
+            packages=find_packages(include=["amigo", "amigo.*"]),
+            install_requires=_load_requirements(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt")
+            ),
+        )
     else:
-        main()
+        raise SystemExit(main())
