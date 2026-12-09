@@ -132,6 +132,51 @@ def _is_file_readable(filepath: str) -> bool:
         return False
 
 
+def _is_tts_speaking() -> bool:
+    try:
+        from amigo.utils.tts import is_speaking
+        return bool(is_speaking())
+    except Exception:
+        return False
+
+
+def _thread_priority_kernel32():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentThread.argtypes = []
+    kernel32.GetCurrentThread.restype = wintypes.HANDLE
+    kernel32.GetThreadPriority.argtypes = [wintypes.HANDLE]
+    kernel32.GetThreadPriority.restype = ctypes.c_int
+    kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    kernel32.SetThreadPriority.restype = wintypes.BOOL
+    return kernel32
+
+
+def _set_low_thread_priority() -> int | None:
+    if os.name != "nt":
+        return None
+    try:
+        kernel32 = _thread_priority_kernel32()
+        handle = kernel32.GetCurrentThread()
+        prev = kernel32.GetThreadPriority(handle)
+        kernel32.SetThreadPriority(handle, -1)  # THREAD_PRIORITY_BELOW_NORMAL
+        return prev if prev != 0x7FFFFFFF else None
+    except Exception:
+        return None
+
+
+def _restore_thread_priority(prev: int | None) -> None:
+    if os.name != "nt" or prev is None:
+        return
+    try:
+        kernel32 = _thread_priority_kernel32()
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), int(prev))
+    except Exception:
+        pass
+
+
 def _configure_win32_kernel32():
     """Return kernel32 with explicit 64-bit-safe argtypes and restypes."""
     import ctypes
@@ -327,6 +372,14 @@ class RAGIndexer:
 
         return pruned
 
+    def _yield_while_tts_speaking(self, max_wait_seconds: float = 30.0) -> None:
+        if not _is_tts_speaking():
+            return
+        deadline = time.monotonic() + max_wait_seconds
+        while not self._stop_event.is_set() and _is_tts_speaking() and time.monotonic() < deadline:
+            if self._stop_event.wait(timeout=0.2):
+                break
+
     def _discover_files(self, directories: list[str]) -> list[str]:
         files: list[str] = []
         seen_files: set[str] = set()
@@ -337,9 +390,11 @@ class RAGIndexer:
             if not os.path.isdir(scan_dir):
                 continue
             try:
-                for root, dirs, filenames in os.walk(scan_dir, topdown=True):
+                for dir_idx, (root, dirs, filenames) in enumerate(os.walk(scan_dir, topdown=True)):
                     if self._stop_event.is_set():
                         return files
+                    if dir_idx % 50 == 0:
+                        self._yield_while_tts_speaking()
                     root_canon = _canonical_path(root)
                     root_key = _path_key(root_canon)
                     if root_key in seen_roots or _is_excluded_project_path(root_canon):
@@ -404,6 +459,7 @@ class RAGIndexer:
         errors = 0
         total = 0
         hashes_dirty = 0
+        prev_priority = _set_low_thread_priority()
 
         try:
             if not os.path.exists(self._get_hashes_path()):
@@ -460,6 +516,7 @@ class RAGIndexer:
             for i, filepath in enumerate(files):
                 if self._stop_event.is_set():
                     break
+                self._yield_while_tts_speaking()
 
                 fname = os.path.basename(filepath)
                 processed_so_far = i + 1
@@ -535,6 +592,7 @@ class RAGIndexer:
                     pass
 
         finally:
+            _restore_thread_priority(prev_priority)
             duration = round(time.time() - start_time, 1)
             stopped_early = self._stop_event.is_set()
             total_processed = indexed + skipped + errors
@@ -667,8 +725,8 @@ class RAGIndexer:
             self._rescan_due = max(self._rescan_due, time.monotonic() + delay_seconds)
 
     def _process_watch_queue_once(self) -> int:
-        # Defer real-time mutations while full_index() is actively running
-        if self._is_indexing:
+        # Defer real-time mutations while full_index() or TTS playback is actively running
+        if self._is_indexing or _is_tts_speaking():
             return 0
 
         now = time.monotonic()

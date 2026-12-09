@@ -750,6 +750,7 @@ def _get_llm_config() -> dict[str, Any]:
         gpu_active = has_gpu and n_gpu_layers != 0
         _LLM_CONFIG = {
             "n_ctx": _env_int("AMIGO_LLM_N_CTX", 8192),
+            "n_parallel": max(1, _env_int("AMIGO_LLM_PARALLEL", 1)),
             "n_threads": _env_int("AMIGO_LLM_N_THREADS", default_threads),
             "n_threads_batch": _env_int("AMIGO_LLM_N_THREADS_BATCH", cores),
             "n_batch": _env_int("AMIGO_LLM_N_BATCH", 512),
@@ -1014,6 +1015,7 @@ class _PrismLlamaServerClient:
         use_mmap: bool,
         type_k: int,
         mmproj_path: str = "",
+        n_parallel: int = 1,
     ):
         server_exe = _find_llama_server_exe()
         host = SETTINGS.llama_server_host
@@ -1034,6 +1036,7 @@ class _PrismLlamaServerClient:
                 "--host", host,
                 "--port", str(self.port),
                 "-c", str(n_ctx),
+                "-np", str(max(1, int(n_parallel))),
                 "-t", str(n_threads),
                 "-tb", str(n_threads_batch),
                 "-b", str(n_batch),
@@ -1261,6 +1264,7 @@ def init_local_llm(force_reload: bool = False):
                 "use_mmap": config["use_mmap"],
                 "type_k": config.get("type_k", 2 if config["offload_kqv"] else 0),
                 "mmproj_path": getattr(active_spec, "mmproj_path", ""),
+                "n_parallel": config["n_parallel"],
             }
             try:
                 instance = _PrismLlamaServerClient(**server_kwargs)

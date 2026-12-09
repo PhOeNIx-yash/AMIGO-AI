@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import collections
 import importlib.util
 import inspect
 import io
@@ -285,6 +286,11 @@ def get_active_voice() -> str:
         return ACTIVE_VOICE
 
 
+def is_speaking() -> bool:
+    with _state_lock:
+        return _is_speaking
+
+
 def sync_voice_from_profile() -> str:
     global ACTIVE_VOICE
     default_voice = "f1" if _USE_SUPERTONIC else "none"
@@ -550,9 +556,128 @@ def _is_current(gen: int, stop_evt: threading.Event | None = None) -> bool:
         return gen == _generation
 
 
-def _play_audio_blocking(samples: np.ndarray, sr: int, gen: int, stop_evt: threading.Event) -> bool:
-    if _sd is None or len(samples) == 0 or not _is_current(gen, stop_evt):
-        return False
+def _set_current_thread_priority(priority: int) -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentThread.argtypes = []
+        kernel32.GetCurrentThread.restype = wintypes.HANDLE
+        kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        kernel32.SetThreadPriority.restype = wintypes.BOOL
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), int(priority))
+    except Exception:
+        pass
+
+
+class _ContinuousAudioPlayer:
+    """Single-stream callback-based player that eliminates inter-chunk gaps and GIL underruns."""
+
+    def __init__(self, out_sr: int, gen: int, stop_evt: threading.Event):
+        self.out_sr = int(out_sr)
+        self.gen = gen
+        self.stop_evt = stop_evt
+        self._chunks: collections.deque[np.ndarray] = collections.deque()
+        self._offset = 0
+        self._buf_lock = threading.Lock()
+        self._finished_input = False
+        self._playback_done = threading.Event()
+        self._stream = None
+
+    def _callback(self, outdata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+        if not _is_current(self.gen, self.stop_evt):
+            outdata.fill(0)
+            raise _sd.CallbackStop()
+
+        written = 0
+        with self._buf_lock:
+            while written < frames and self._chunks:
+                head = self._chunks[0]
+                avail = len(head) - self._offset
+                take = min(frames - written, avail)
+                outdata[written:written + take, 0] = head[self._offset:self._offset + take]
+                written += take
+                self._offset += take
+                if self._offset >= len(head):
+                    self._chunks.popleft()
+                    self._offset = 0
+            done = self._finished_input and not self._chunks
+
+        if written < frames:
+            outdata[written:, 0] = 0.0
+            if done:
+                raise _sd.CallbackStop()
+
+    def _on_finished(self) -> None:
+        self._playback_done.set()
+
+    def start(self) -> None:
+        kwargs: dict[str, Any] = {
+            "samplerate": self.out_sr,
+            "channels": 1,
+            "dtype": "float32",
+            "blocksize": 2048,
+            "latency": "high",
+            "callback": self._callback,
+            "finished_callback": self._on_finished,
+        }
+        try:
+            self._stream = _sd.OutputStream(**kwargs)
+        except TypeError:
+            # Fallback for minimal/mocked OutputStream signatures
+            kwargs.pop("blocksize", None)
+            kwargs.pop("latency", None)
+            self._stream = _sd.OutputStream(**kwargs)
+        self._stream.start()
+
+    def enqueue(self, samples: np.ndarray, src_sr: int) -> None:
+        buf = _resample_audio(samples, src_sr, self.out_sr) if src_sr != self.out_sr else samples
+        buf = np.ascontiguousarray(buf, dtype=np.float32)
+        if buf.size == 0:
+            return
+        with self._buf_lock:
+            self._chunks.append(buf)
+
+    def finish(self) -> None:
+        with self._buf_lock:
+            self._finished_input = True
+
+    def wait(self) -> bool:
+        while not self._playback_done.is_set():
+            if not _is_current(self.gen, self.stop_evt):
+                self.abort()
+                return False
+            if self._stream is not None and not getattr(self._stream, "active", True):
+                break
+            self._playback_done.wait(timeout=0.025)
+        return _is_current(self.gen, self.stop_evt)
+
+    def abort(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.abort()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+            except Exception:
+                pass
+            try:
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+
+
+def _open_audio_player(sr: int, gen: int, stop_evt: threading.Event) -> _ContinuousAudioPlayer | None:
+    if _sd is None or not _is_current(gen, stop_evt):
+        return None
 
     candidates = [int(sr)]
     try:
@@ -562,25 +687,15 @@ def _play_audio_blocking(samples: np.ndarray, sr: int, gen: int, stop_evt: threa
     except Exception:
         pass
 
-    with _audio_lock:
-        for out_sr in candidates:
-            try:
-                play_buf = _resample_audio(samples, sr, out_sr) if sr != out_sr else samples
-                play_buf = np.ascontiguousarray(play_buf, dtype=np.float32)
-                step = max(512, int(out_sr * 0.04))
-                with _sd.OutputStream(samplerate=out_sr, channels=1, dtype="float32") as stream:
-                    for off in range(0, len(play_buf), step):
-                        if not _is_current(gen, stop_evt):
-                            try:
-                                stream.abort()
-                            except Exception:
-                                pass
-                            return False
-                        stream.write(play_buf[off:off + step])
-                return True
-            except Exception as e:
-                logger.debug("[TTS] Playback attempt at %dHz failed: %s", out_sr, e)
-    return False
+    for out_sr in candidates:
+        player = _ContinuousAudioPlayer(out_sr, gen, stop_evt)
+        try:
+            player.start()
+            return player
+        except Exception as e:
+            player.close()
+            logger.debug("[TTS] Stream open attempt at %dHz failed: %s", out_sr, e)
+    return None
 
 
 def play_sound_file(sound_path: str, wait: bool = False) -> None:
@@ -607,6 +722,7 @@ def play_sound_file(sound_path: str, wait: bool = False) -> None:
 
 
 def _tts_worker() -> None:
+    _set_current_thread_priority(1)  # THREAD_PRIORITY_ABOVE_NORMAL on Windows
     while True:
         item = _speech_queue.get()
         text, gen, request_id, broadcast_chat, voice_override, done_evt = item
@@ -643,20 +759,35 @@ def _tts_worker() -> None:
 
             _update_state("speaking")
             played_any = False
-            for idx, chunk in enumerate(chunks):
-                if not _is_current(gen, stop_evt):
-                    break
+            player: _ContinuousAudioPlayer | None = None
+            with _audio_lock:
                 try:
-                    audio, sr = _synthesize_chunk(chunk, voice_id, lang)
-                    if (audio is None or audio.size == 0) and voice_id != "F1":
-                        audio, sr = _synthesize_chunk(chunk, "F1", lang)
-                    if audio is None or audio.size == 0 or not _is_current(gen, stop_evt):
-                        continue
-                    processed = _normalize_and_fade(audio, sr, is_final=(idx == total - 1))
-                    if _play_audio_blocking(processed, sr, gen, stop_evt):
-                        played_any = True
-                except Exception as chunk_err:
-                    logger.error("[TTS] Chunk error: %s", chunk_err)
+                    for idx, chunk in enumerate(chunks):
+                        if not _is_current(gen, stop_evt):
+                            break
+                        try:
+                            audio, sr = _synthesize_chunk(chunk, voice_id, lang)
+                            if (audio is None or audio.size == 0) and voice_id != "F1":
+                                audio, sr = _synthesize_chunk(chunk, "F1", lang)
+                            if audio is None or audio.size == 0 or not _is_current(gen, stop_evt):
+                                continue
+                            processed = _normalize_and_fade(audio, sr, is_final=(idx == total - 1))
+                            if player is None:
+                                player = _open_audio_player(sr, gen, stop_evt)
+                                if player is None:
+                                    break
+                            player.enqueue(processed, sr)
+                            played_any = True
+                        except Exception as chunk_err:
+                            logger.error("[TTS] Chunk error: %s", chunk_err)
+
+                    if player is not None:
+                        player.finish()
+                        if not player.wait():
+                            played_any = False
+                finally:
+                    if player is not None:
+                        player.close()
 
             completed_cleanly = played_any and _is_current(gen, stop_evt)
         except Exception as e:
