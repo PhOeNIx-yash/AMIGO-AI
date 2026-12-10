@@ -2,7 +2,7 @@
 LLM-Based Agent for Amigo Voice Assistant.
 - Local GGUF inference via llama-server subprocess on GPU (with CPU fallback & crash auto-recovery)
 - Fast KV-cache reuse with static system prompt prefix and formatter state caching
-- Multi-turn conversation context (single & multi-step) and RAG profile integration
+- Multi-turn conversation context (single & multi-step) and native infinite memory integration
 - Real-time, non-destructive streaming sentence synthesis for TTS
 """
 
@@ -216,6 +216,9 @@ class AgentSettings(BaseModel):
     internet_cache_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_INTERNET_CACHE_TTL", 30.0))
     profile_cache_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_PROFILE_CACHE_TTL", 60.0))
     turn_context_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_TURN_CONTEXT_TTL", 4.0))
+    native_memory_max_facts: int = Field(default_factory=lambda: _env_int("AMIGO_NATIVE_MEMORY_MAX_FACTS", 20))
+    native_memory_max_recalled: int = Field(default_factory=lambda: _env_int("AMIGO_NATIVE_MEMORY_MAX_RECALLED", 4))
+    native_memory_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_NATIVE_MEMORY_MAX_CHARS", 2400))
     screen_text_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_SCREEN_TEXT_TTL", 60.0))
     screen_text_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_SCREEN_TEXT_MAX_CHARS", 1500))
     clipboard_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_CLIPBOARD_MAX_CHARS", 1000))
@@ -274,7 +277,9 @@ _STATIC_VOICE_SYSTEM_PROMPT = (
     "- In [Mode: Voice], keep responses conversational and concise (1-3 spoken sentences) unless the user specifically asks for detailed explanations, lists, or steps.\n"
     "- In [Mode: Text] and [Mode: Document Analysis], give thorough, well-structured, complete answers with clear explanations, relevant details, and formatted steps. Use standard markdown with proper newlines between bullet points (- item) and numbered steps. Never collapse multiple points or steps onto a single line.\n"
     "- For multiple-choice questions or numerical problems, clearly state the final answer and option letter in bold on its own line, followed by distinct bullet points or numbered calculation steps.\n"
-    "- Answer ONLY the user's current question. Never bring up past topics, previous commands, active links, or background media unless the user specifically asks about them.\n"
+    "- Your memory is built in natively via <native_memory> and the conversation history. Use remembered user details and past conversations naturally when directly relevant without mentioning internal memory tags, databases, or tools. When the user shares personal details, preferences, corrections, or asks you to remember or forget something, acknowledge naturally—memory updates automatically.\n"
+    "- If the user asks about past conversations, what you were discussing, or what they are working on and no relevant conversation history or saved fact is present in <native_memory> or the conversation history, say honestly that you do not have any saved conversation history on that topic. Never guess or present local document passages as past conversations.\n"
+    "- Answer ONLY the user's current question. Never bring up unrelated past topics, memories, previous commands, active links, or background media unless the user specifically asks about them or they are directly relevant.\n"
     "- Speak naturally and confidently. Always reply in the same language as the user's message with natural, idiomatic grammar. Never use robotic filler phrases like 'Certainly!', 'Sure thing!', 'As an AI', or 'According to my knowledge'.\n"
     "- Never mention internal tool names, function names, commands with underscores, or system schemas in your responses; speak naturally.\n"
     "- Never deflect with multi-choice question menus. Answer directly with what you know.\n"
@@ -398,6 +403,19 @@ _profile_prompt_cache: tuple[float, int, str] | None = None
 _profile_prompt_lock = threading.Lock()
 
 
+def invalidate_runtime_caches() -> None:
+    """Clear in-process runtime context, profile prompt, and transient screen caches."""
+    global _turn_context_cache, _profile_prompt_cache, _last_screen_text, _last_screen_time
+    with _turn_context_lock:
+        _turn_context_cache = None
+    with _profile_prompt_lock:
+        _profile_prompt_cache = None
+    with _screen_state_lock:
+        _last_screen_text = ""
+        _last_screen_time = 0.0
+    _thread_local.last_thought = ""
+
+
 def _current_profile_version() -> int:
     fn = getattr(rag_engine, "get_profile_version", None)
     if callable(fn):
@@ -406,6 +424,24 @@ def _current_profile_version() -> int:
         except Exception:
             return 0
     return 0
+
+
+def _current_state_version() -> int:
+    fn = getattr(rag_engine, "get_state_version", None)
+    if callable(fn):
+        try:
+            return int(fn())
+        except Exception:
+            return 0
+    return _current_profile_version()
+
+
+def _history_signature(conversation_history: list | None) -> tuple[int, str]:
+    if not conversation_history:
+        return (0, "")
+    last = conversation_history[-1] if isinstance(conversation_history[-1], dict) else {}
+    last_id = str(last.get("id") or last.get("user") or last.get("user_query") or "")[:80]
+    return (len(conversation_history), last_id)
 
 
 def _get_cached_user_profile() -> str:
@@ -434,6 +470,7 @@ def build_turn_runtime_context(
     doc_context: str = "",
     pending_confirmation: str = "",
     use_memory: bool = True,
+    conversation_history: list | None = None,
 ) -> str:
     global _turn_context_cache
     now_ts = time.time()
@@ -447,6 +484,8 @@ def build_turn_runtime_context(
         pending_confirmation.strip(),
         bool(use_memory),
         _current_profile_version(),
+        _current_state_version(),
+        _history_signature(conversation_history),
         screen_ts,
     )
     with _turn_context_lock:
@@ -460,36 +499,22 @@ def build_turn_runtime_context(
     if pending_confirmation:
         ctx_blocks.append(pending_confirmation)
 
-    user_prof = ""
     if use_memory:
-        user_prof = _get_cached_user_profile()
-        if user_prof:
-            ctx_blocks.append(f"[User Profile & Memory]:\n{user_prof}")
-
-        if q_clean:
-            try:
-                recalled = rag_engine.search(
-                    q_clean,
-                    target_collections=[rag_engine.USER_FACTS, rag_engine.CONVERSATIONS],
-                    top_k=4,
-                    query_type="conversation_recall",
-                )
-                prof_low = user_prof.lower()
-                seen_hits: set[str] = set()
-                mem_lines: list[str] = []
-                for hit in recalled or []:
-                    txt = str(hit.get("text") or "").strip()
-                    if not txt:
-                        continue
-                    norm_txt = txt.lower()
-                    if norm_txt in seen_hits or (prof_low and norm_txt in prof_low):
-                        continue
-                    seen_hits.add(norm_txt)
-                    mem_lines.append(f"- {txt[:350]}")
-                if mem_lines:
-                    ctx_blocks.append("[Recalled Memory & Past Conversations]:\n" + "\n".join(mem_lines))
-            except Exception as exc:
-                logger.debug("[Runtime Context] Memory recall skipped: %s", exc)
+        try:
+            native_mem = rag_engine.build_native_memory_context(
+                q_clean,
+                conversation_history=conversation_history,
+                max_facts=SETTINGS.native_memory_max_facts,
+                max_recalled=SETTINGS.native_memory_max_recalled,
+                max_chars=SETTINGS.native_memory_max_chars,
+            )
+            if native_mem:
+                ctx_blocks.append(native_mem)
+        except Exception as exc:
+            logger.debug("[Runtime Context] Native memory build skipped: %s", exc)
+            user_prof = _get_cached_user_profile()
+            if user_prof:
+                ctx_blocks.append(user_prof)
 
     active_ctx = ""
     try:
@@ -501,7 +526,7 @@ def build_turn_runtime_context(
 
     state: dict[str, Any] = {}
     try:
-        state = rag_engine.get_active_state(clean_expired=False) or {}
+        state = rag_engine.get_active_state(clean_expired=True) or {}
     except Exception as exc:
         logger.debug("[Runtime Context] Active state unavailable: %s", exc)
 
@@ -545,30 +570,23 @@ def build_unified_history_messages(
 ) -> list[dict[str, Any]]:
     history = conversation_history if conversation_history is not None else rag_engine.get_recent_conversations(count=max_turns)
     formatted: list[dict[str, Any]] = []
+    reply_limit = 260 if for_router else 400
     for turn in history[-max_turns:]:
+        if not isinstance(turn, dict):
+            continue
         u = str(turn.get("user") or turn.get("user_query") or turn.get("query") or "").strip()
         a = str(turn.get("assistant") or turn.get("assistant_reply") or turn.get("response") or "").strip()
         tool = str(turn.get("tool") or "").strip()
-        params = turn.get("params")
-        actions = turn.get("actions")
         if u:
             clean_a, _ = _strip_reasoning(a) if a else ("", "")
-            spoken = (clean_a.strip() or a)[:400]
+            spoken = (clean_a.strip() or a)[:reply_limit]
             formatted.append({"role": "user", "content": u[:300]})
-            if for_router:
-                if isinstance(actions, list) and actions:
-                    clean_actions = [
-                        {"tool": act.get("tool"), "params": act.get("params", {})}
-                        for act in actions
-                        if isinstance(act, dict) and act.get("tool")
-                    ]
-                    if clean_actions:
-                        formatted.append({"role": "assistant", "content": json.dumps({"actions": clean_actions})})
-                        continue
-                if tool and tool != "chat" and isinstance(params, dict):
-                    formatted.append({"role": "assistant", "content": json.dumps({"actions": [{"tool": tool, "params": params}]})})
-                    continue
-            formatted.append({"role": "assistant", "content": spoken or "Done."})
+            if spoken:
+                formatted.append({"role": "assistant", "content": spoken})
+            elif tool and tool != "chat":
+                formatted.append({"role": "assistant", "content": f"Completed {tool.replace('_', ' ')}."})
+            else:
+                formatted.append({"role": "assistant", "content": "Done."})
     return formatted
 
 
@@ -584,15 +602,24 @@ def _build_ai_messages(
     messages: list[dict[str, Any]] = [{"role": "system", "content": get_static_system_prompt()}]
     if is_attached_doc:
         use_memory = False
+
+    history_slice: list[dict[str, Any]] = []
     if use_memory:
         history_count = SETTINGS.voice_history_turns if is_voice else SETTINGS.text_history_turns
-        messages.extend(build_unified_history_messages(conversation_history=conversation_history, max_turns=history_count))
+        raw_history = (
+            conversation_history
+            if conversation_history is not None
+            else rag_engine.get_recent_conversations(count=history_count)
+        )
+        history_slice = list(raw_history[-history_count:]) if raw_history else []
+        messages.extend(build_unified_history_messages(conversation_history=history_slice, max_turns=history_count))
 
     runtime_ctx = build_turn_runtime_context(
         query,
         web_context=web_context,
         doc_context=doc_context,
         use_memory=use_memory,
+        conversation_history=history_slice,
     )
     if doc_context:
         mode_tag = (
@@ -1321,9 +1348,9 @@ def init_local_llm(force_reload: bool = False):
                 server_kwargs["type_k"] = 0
                 instance = _PrismLlamaServerClient(**server_kwargs)
 
-            _applied_thinking_state = None
-            _setup_chat_formatter(instance)
             with _inference_lock:
+                _applied_thinking_state = None
+                _setup_chat_formatter(instance)
                 _local_llm_instance = instance
             _model_load_failed = False
             _model_load_error = None
@@ -1525,6 +1552,30 @@ def _safe_reset_llm(llm) -> None:
         logger.debug("[LLM Reset] Ignored reset exception: %s", exc)
 
 
+def _format_openai_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        fn_name = str(fn.get("name") or "").strip()
+        if not fn_name:
+            continue
+        raw_args = fn.get("arguments", "{}")
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+        except Exception:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        param_xml = "".join(
+            f"\n<parameter={k}>\n{json.dumps(v) if isinstance(v, (dict, list)) else v}\n</parameter>"
+            for k, v in args.items()
+        )
+        parts.append(f"<tool_call>\n<function={fn_name}>{param_xml}\n</function>\n</tool_call>")
+    return "\n".join(parts)
+
+
 # ── Core Inference APIs ─────────────────────────────────────────
 
 def query_local_llm(
@@ -1543,11 +1594,16 @@ def query_local_llm(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
 ) -> str:
-    llm = init_local_llm()
-    if not llm:
-        if raise_on_error:
-            raise RuntimeError(_model_load_error or "language model unavailable")
-        return "I'm having trouble initializing the AI engine."
+    if non_blocking:
+        cur = _local_llm_instance
+        if cur is None or not cur.is_alive():
+            return ""
+    else:
+        llm = init_local_llm()
+        if not llm:
+            if raise_on_error:
+                raise RuntimeError(_model_load_error or "language model unavailable")
+            return "I'm having trouble initializing the AI engine."
 
     try:
         sampling = get_sampling_params()
@@ -1577,6 +1633,8 @@ def query_local_llm(
         try:
             active_llm = _local_llm_instance
             if active_llm is None or not active_llm.is_alive():
+                if non_blocking:
+                    return ""
                 _inference_lock.release()
                 lock_held = False
                 active_llm = init_local_llm(force_reload=True)
@@ -1611,19 +1669,11 @@ def query_local_llm(
             return ""
         msg = choices[0].get("message") or {}
         output = (msg.get("content") or "").strip()
-        if not output and isinstance(msg.get("tool_calls"), list):
-            parts = []
-            for tc in msg["tool_calls"]:
-                fn = tc.get("function") or {}
-                fn_name = fn.get("name", "")
-                raw_args = fn.get("arguments", "{}")
-                try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                except Exception:
-                    args = {}
-                param_xml = "".join(f"\n<parameter={k}>\n{v}\n</parameter>" for k, v in args.items())
-                parts.append(f"<tool_call>\n<function={fn_name}>{param_xml}\n</function>\n</tool_call>")
-            output = "\n".join(parts)
+        raw_tcs = msg.get("tool_calls")
+        if isinstance(raw_tcs, list) and raw_tcs:
+            tc_block = _format_openai_tool_calls(raw_tcs)
+            if tc_block:
+                output = f"{output}\n{tc_block}".strip() if output else tc_block
         clean = output.strip()
         return (sanitize_for_tts(clean) or clean) if sanitize else clean
     except Exception as e:
@@ -1631,7 +1681,7 @@ def query_local_llm(
         _safe_reset_llm(_local_llm_instance)
         if raise_on_error:
             raise
-        return "I'm having trouble processing that request."
+        return "" if non_blocking else "I'm having trouble processing that request."
 
 
 def _iter_stream_chunks(
@@ -1913,6 +1963,11 @@ def get_ai_response_stream(
             yield clean
 
 
+# Register native memory LLM hook for background turn consolidation
+if hasattr(rag_engine, "register_memory_llm"):
+    rag_engine.register_memory_llm(query_local_llm)
+
+
 # ── Memory & Profile Delegations ───────────────────────────────
 load_memory = rag_engine.load_memory
 save_memory = rag_engine.save_memory
@@ -1924,8 +1979,10 @@ get_active_context_prompt = rag_engine.get_active_context_prompt
 
 
 def clear_conversations_memory(clear_profile: bool = False) -> None:
+    invalidate_runtime_caches()
     rag_engine.clear_conversations()
     if clear_profile:
+        rag_engine.clear_user_facts()
         rag_engine.save_profile(rag_engine._default_profile())
 
 
@@ -1938,6 +1995,7 @@ def add_to_memory(
     remember: str = "",
     state_update: dict | None = None,
     url: str | None = None,
+    auto_consolidate: bool = True,
 ) -> None:
     rag_engine.add_conversation(
         user_msg=user_query,
@@ -1948,6 +2006,7 @@ def add_to_memory(
         remember=remember,
         state_update=state_update,
         url=url,
+        auto_consolidate=auto_consolidate,
     )
 
 

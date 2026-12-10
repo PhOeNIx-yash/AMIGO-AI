@@ -1,9 +1,10 @@
 """
 UI Web Dashboard Server & Background Voice Engine.
-- Separates attachment document context from router query so routing & vector search stay fast and accurate.
-- Records `/api/action/execute` turns into conversation memory so follow-up questions work after clicking UI cards.
-- Delegates action chaining to `tool_registry.execute_actions`.
-- Thread-safe shared state, non-blocking system stats, and graceful LLM subprocess shutdown.
+- Native infinite memory integration (synchronous RAM turn recording + async archival/consolidation).
+- Synchronized clearing across both llm_agent and rag_engine with in-flight turn race protection.
+- Clean attachment handling without polluting router queries or misrouting attached images/files.
+- Preserves full LLM replies without double-naturalizing prose or speaking on silent statuses.
+- Thread-safe shared state, non-blocking system stats, and safe memory/Memvid/LLM shutdown.
 """
 
 from __future__ import annotations
@@ -140,6 +141,7 @@ from amigo.utils.tool_registry import (
     get_agent_action,
     set_media_update_callback,
     set_ui_broadcast_callback,
+    start_pending_confirmation_timer,
 )
 from amigo.utils.tts import (
     _extract_text_from_json,
@@ -179,7 +181,7 @@ DEFAULT_CHAT_TOOL = os.getenv(
 )
 MEDIA_PLAY_TOOL = os.getenv(
     "AMIGO_MEDIA_PLAY_TOOL",
-    getattr(tool_registry, "MEDIA_PLAY_TOOL", ""),
+    getattr(tool_registry, "MEDIA_PLAY_TOOL", "play_youtube"),
 )
 
 BG_MAX_WORKERS = _env_int("AMIGO_BG_WORKERS", 4)
@@ -205,6 +207,8 @@ DETAIL_MAX_CHARS = _env_int("AMIGO_DETAIL_MAX_CHARS", 40)
 UPLOAD_DIR = os.getenv("AMIGO_UPLOAD_DIR", os.path.join(_PROJECT_ROOT, "rag_data", "uploads"))
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+_SILENT_STATUSES = frozenset({"stopped", "blocked"})
+
 
 def _get_tool_capability_set(attr_name: str, env_name: str) -> frozenset[str]:
     """Dynamically resolve tool capability sets from tool_registry and optional env overrides."""
@@ -214,28 +218,36 @@ def _get_tool_capability_set(attr_name: str, env_name: str) -> frozenset[str]:
 
 
 def _is_silent_tool(tool_name: str, metadata: dict[str, Any] | None = None) -> bool:
-    if isinstance(metadata, dict) and metadata.get("silent") is not None:
-        return bool(metadata["silent"])
+    if isinstance(metadata, dict):
+        if metadata.get("silent") is not None:
+            return bool(metadata["silent"])
+        if str(metadata.get("status") or "").strip().lower() in _SILENT_STATUSES:
+            return True
     return (tool_name or "").strip().lower() in _get_tool_capability_set("SILENT_TOOLS", "AMIGO_SILENT_TOOLS")
 
 
-def _should_skip_naturalize(tool_name: str, metadata: dict[str, Any] | None = None) -> bool:
+def _should_skip_naturalize(
+    tool_name: str,
+    metadata: dict[str, Any] | None = None,
+    has_reply_text: bool = False,
+) -> bool:
+    """
+    Only naturalize structured tool metadata when a tool returned no spoken/written prose.
+    Never re-summarize or truncate an already-generated natural reply.
+    """
+    if has_reply_text:
+        return True
+    tool_low = (tool_name or "").strip().lower()
+    if tool_low == DEFAULT_CHAT_TOOL.lower():
+        return True
     if isinstance(metadata, dict):
         if metadata.get("skip_naturalize") is not None:
             return bool(metadata["skip_naturalize"])
         if metadata.get("requires_confirmation") or metadata.get("requires_clarification"):
             return True
-    tool_low = (tool_name or "").strip().lower()
     if _is_silent_tool(tool_low, metadata):
         return True
     return tool_low in _get_tool_capability_set("SKIP_NATURALIZE_TOOLS", "AMIGO_SKIP_NATURALIZE_TOOLS")
-
-
-def _accepts_doc_context(tool_name: str) -> bool:
-    allowed = _get_tool_capability_set("DOC_CONTEXT_TOOLS", "AMIGO_DOC_CONTEXT_TOOLS")
-    if not allowed:
-        return True
-    return (tool_name or "").strip().lower() in allowed
 
 
 def _is_allowed_attachment_path(path: str) -> bool:
@@ -279,6 +291,21 @@ _html_cache: dict[str, tuple[float, str]] = {}
 _reindex_lock = threading.Lock()
 _reindex_active = False
 
+_memory_clear_lock = threading.Lock()
+_memory_clear_epoch = 0
+
+
+def _get_memory_clear_epoch() -> int:
+    with _memory_clear_lock:
+        return _memory_clear_epoch
+
+
+def _bump_memory_clear_epoch() -> int:
+    global _memory_clear_epoch
+    with _memory_clear_lock:
+        _memory_clear_epoch += 1
+        return _memory_clear_epoch
+
 
 def _read_cached_html(path: str) -> str:
     mtime = os.path.getmtime(path)
@@ -300,7 +327,9 @@ def _json_body() -> dict[str, Any]:
 
 
 def _safe_float(value: Any) -> Optional[float]:
-    if value is None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
         return None
     try:
         return float(value)
@@ -591,33 +620,34 @@ def _process_query(
 ) -> tuple[dict[str, Any], bool]:
     """
     Core query processor:
-    1. Routes using the clean user query + multi-turn conversation history.
-    2. Injects attached file/image context into compatible tool actions without polluting router JSON.
-    3. Delegates execution and chaining to `tool_registry.execute_actions`.
+    1. Handles attached file/image context directly without misrouting to desktop tools.
+    2. Routes clean user queries with multi-turn history and native memory.
+    3. Executes tool actions, naturalizes only structured empty-reply tool outputs, and
+       records the turn synchronously into RAM memory (with async archival + consolidation).
     Returns `(result_dict, speech_dispatched)`.
     """
     stop_speaking()
     set_assistant_state("processing")
+    clear_epoch = _get_memory_clear_epoch()
     clean_user_query = (display_prompt or query).strip()
     history_limit = VOICE_HISTORY_LIMIT if is_voice else TEXT_HISTORY_LIMIT
     history = rag_engine.get_recent_conversations(history_limit)
 
     t0 = time.perf_counter()
-    raw_actions = get_agent_action(clean_user_query, conversation_history=history)
-    if isinstance(raw_actions, dict):
-        actions = [raw_actions]
-    elif isinstance(raw_actions, list):
-        actions = [a for a in raw_actions if isinstance(a, dict)]
+    if attached_context:
+        actions: list[dict[str, Any]] = [{
+            "tool": DEFAULT_CHAT_TOOL,
+            "params": {"doc_context": attached_context, "is_attached_doc": True},
+            "speak": "",
+        }]
     else:
-        actions = []
-
-    if attached_context and actions:
-        for act in actions:
-            if _accepts_doc_context(str(act.get("tool") or "")):
-                p = act.setdefault("params", {})
-                if isinstance(p, dict) and not p.get("doc_context") and not p.get("context"):
-                    p["doc_context"] = attached_context
-                    p["is_attached_doc"] = True
+        raw_actions = get_agent_action(clean_user_query, conversation_history=history)
+        if isinstance(raw_actions, dict):
+            actions = [raw_actions]
+        elif isinstance(raw_actions, list):
+            actions = [a for a in raw_actions if isinstance(a, dict)]
+        else:
+            actions = []
 
     logger.debug(
         "[Timing] request_id=%s stage=route duration_ms=%.1f",
@@ -681,13 +711,17 @@ def _process_query(
     if last_thought:
         response_metadata["thought"] = last_thought
 
-    if not _should_skip_naturalize(primary_tool, response_metadata):
-        raw_context = final_reply or json.dumps(response_metadata, default=str)
-        naturalized = naturalize_tool_reply(clean_user_query, primary_tool, raw_context, is_voice=is_voice)
-        final_reply, nat_thought = _clean_assistant_reply(naturalized)
-        if nat_thought and not last_thought:
-            last_thought = nat_thought
-            response_metadata["thought"] = last_thought
+    if not _should_skip_naturalize(primary_tool, response_metadata, has_reply_text=bool(final_reply)):
+        raw_context = json.dumps(response_metadata, default=str)
+        if raw_context and raw_context != "{}":
+            naturalized = naturalize_tool_reply(clean_user_query, primary_tool, raw_context, is_voice=is_voice)
+            final_reply, nat_thought = _clean_assistant_reply(naturalized)
+            if nat_thought and not last_thought:
+                last_thought = nat_thought
+                response_metadata["thought"] = last_thought
+
+    if response_metadata.get("requires_confirmation"):
+        start_pending_confirmation_timer()
 
     clipboard_used = bool(response_metadata.get("clipboard_used", False))
 
@@ -703,7 +737,8 @@ def _process_query(
         },
     )
 
-    def _async_persist() -> None:
+    # Skip persisting if history was explicitly cleared while this request was in flight.
+    if _get_memory_clear_epoch() == clear_epoch:
         try:
             add_to_memory(
                 clean_user_query,
@@ -713,11 +748,10 @@ def _process_query(
                 clipboard_used=clipboard_used,
                 remember=last_remember,
                 url=last_url,
+                auto_consolidate=not bool(attached_context),
             )
         except Exception as e:
-            logger.debug("[Memory] Async save failed: %s", e)
-
-    _bg_tasks.submit(_async_persist)
+            logger.debug("[Memory] Save failed: %s", e)
 
     speech_dispatched = bool(final_reply and not _is_silent_tool(primary_tool, response_metadata))
     if speech_dispatched:
@@ -893,7 +927,7 @@ def _infer_card_type(tool_low: str, meta: dict[str, Any]) -> str:
         return "timer"
     if "reminders" in meta:
         return "reminder"
-    if any(k in meta for k in ("temperature", "temp", "condition", "forecast", "humidity")):
+    if any(k in meta for k in ("temperature", "temp", "condition", "forecast", "humidity", "city")):
         return "weather"
     if any(k in meta for k in ("video_id", "artist", "track", "playback_status")):
         return "media"
@@ -1250,11 +1284,12 @@ def api_action_execute():
         return jsonify({"success": False, "error": f"Unsupported action tool: {tool or 'none'}"}), 400
 
     speech_dispatched = False
+    clear_epoch = _get_memory_clear_epoch()
     try:
         stop_speaking()
         set_assistant_state("processing")
         history = rag_engine.get_recent_conversations(VOICE_HISTORY_LIMIT)
-        query_text = str(data.get("title") or payload.get("query") or payload.get("path") or tool)
+        query_text = str(data.get("title") or payload.get("original_prompt") or payload.get("query") or payload.get("path") or tool)
         raw_spoken, url, metadata = execute_tool(
             tool,
             payload,
@@ -1264,17 +1299,28 @@ def api_action_execute():
         safe_meta = metadata if isinstance(metadata, dict) else {}
         cleaned_spoken, _ = _clean_assistant_reply(str(raw_spoken or ""))
 
-        orig_prompt = payload.get("original_prompt") or payload.get("query")
-        if orig_prompt:
-            rag_engine.add_user_fact(
-                f"Clarification: '{orig_prompt}' -> tool '{tool}'",
-                category="user_correction",
-                source="correction",
-                confidence=1.0,
-            )
+        if not _should_skip_naturalize(tool, safe_meta, has_reply_text=bool(cleaned_spoken)):
+            raw_context = json.dumps(safe_meta, default=str)
+            if raw_context and raw_context != "{}":
+                naturalized = naturalize_tool_reply(query_text, tool, raw_context, is_voice=True)
+                cleaned_spoken, _ = _clean_assistant_reply(naturalized)
+
+        if safe_meta.get("requires_confirmation"):
+            start_pending_confirmation_timer()
 
         memory_reply = cleaned_spoken or _format_label(tool)
-        _bg_tasks.submit(add_to_memory, query_text, memory_reply, tool=tool, params=payload, url=url)
+        if _get_memory_clear_epoch() == clear_epoch:
+            try:
+                add_to_memory(
+                    query_text,
+                    memory_reply,
+                    tool=tool,
+                    params=payload,
+                    url=url,
+                    auto_consolidate=False,
+                )
+            except Exception as mem_err:
+                logger.debug("[Action Execute] Memory save note: %s", mem_err)
 
         if cleaned_spoken:
             if not _is_silent_tool(tool, safe_meta):
@@ -1317,7 +1363,7 @@ def api_action_execute():
 
 @app.route("/api/feedback", methods=["POST"])
 def api_feedback():
-    """Record user feedback (positive verification or correction) into memory."""
+    """Record explicit user corrections into native memory without polluting facts with thumbs-up logs."""
     data = _json_body()
     fb_type = str(data.get("type") or "").strip().lower()
     query = str(data.get("query") or "").strip()
@@ -1325,17 +1371,15 @@ def api_feedback():
     correction = str(data.get("correction") or "").strip()
 
     if fb_type == "good":
-        fact = f"Verified accurate for '{query}'" if query else "Verified response accurate"
-        rag_engine.add_user_fact(fact, category="user_preference", source="inferred", confidence=0.8)
-        logger.info("[Feedback] Recorded positive reinforcement: %s", fact)
+        logger.info("[Feedback] Positive feedback received for query: %s", query[:120])
         return jsonify({"status": "ok", "message": "Feedback recorded"})
 
     if fb_type == "wrong":
         if not correction:
             return jsonify({"status": "error", "message": "Correction text is required"}), 400
-        fact = f"Correction for '{query}': '{correction}' (replaced '{resp[:120]}')"
+        fact = f"Correction for '{query}': {correction}" if query else correction
         rag_engine.add_user_fact(fact, category="user_correction", source="correction", confidence=1.0)
-        logger.info("[Feedback] Recorded correction: %s", fact)
+        logger.info("[Feedback] Recorded correction (replaced '%s'): %s", resp[:80], fact[:160])
         return jsonify({"status": "ok", "message": "Correction recorded"})
 
     return jsonify({"status": "error", "message": "Unknown feedback type"}), 400
@@ -1448,6 +1492,13 @@ def get_history():
     return jsonify(out)
 
 
+@app.route("/api/history/<path:turn_id>", methods=["DELETE"])
+def delete_history_item(turn_id: str):
+    if not rag_engine.delete_conversation_turn(turn_id):
+        return jsonify({"success": False, "error": "Conversation turn not found"}), 404
+    return jsonify({"success": True, "id": turn_id, "stats": rag_engine.get_index_stats()})
+
+
 @app.route("/api/query", methods=["POST"])
 def handle_query():
     data = request.get_json(silent=True)
@@ -1474,13 +1525,59 @@ def handle_quick_action():
 @app.route("/api/memory/clear", methods=["POST"])
 def clear_memory():
     data = _json_body()
+    raw_scope = str(data.get("scope") or "").strip().lower()
     clear_profile = bool(data.get("clear_profile", False))
     clear_facts = bool(data.get("clear_facts", False))
-    clear_conversations_memory(clear_profile=clear_profile)
-    if clear_facts and not clear_profile:
-        rag_engine.clear_user_facts()
-    broadcaster.broadcast("history_cleared", {})
-    return jsonify({"success": True, "message": "Memory cleared"})
+
+    if raw_scope:
+        effective_scope = raw_scope
+    elif clear_profile:
+        effective_scope = "all"
+    else:
+        effective_scope = "conversations"
+
+    if effective_scope in ("conversations", "all"):
+        _bump_memory_clear_epoch()
+
+    res: dict[str, Any]
+    try:
+        if effective_scope in ("conversations", "all"):
+            try:
+                clear_conversations_memory(clear_profile=(effective_scope == "all"))
+            except Exception as exc:
+                logger.warning("[ClearMemory] llm_agent clear note: %s", exc)
+            res = rag_engine.clear_memory(scope=effective_scope)
+            if clear_facts and effective_scope != "all":
+                rag_engine.clear_memory(scope="facts")
+        else:
+            res = rag_engine.clear_memory(scope=effective_scope)
+            if clear_facts and effective_scope != "facts":
+                rag_engine.clear_memory(scope="facts")
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+
+    stats = rag_engine.get_index_stats()
+    broadcaster.broadcast("history_cleared", {"scope": effective_scope, "stats": stats})
+    return jsonify({
+        "success": True,
+        "message": f"Cleared {effective_scope} memory",
+        "stats": stats,
+        **res,
+    })
+
+
+@app.route("/api/memory/settings", methods=["GET", "POST"])
+def api_memory_settings():
+    if request.method == "POST":
+        data = _json_body()
+        updated = rag_engine.set_memory_settings(
+            infinite_memory=data.get("infinite_memory"),
+            persist_conversations=data.get("persist_conversations"),
+            persist_facts=data.get("persist_facts"),
+            clear_on_exit=data.get("clear_on_exit"),
+        )
+        return jsonify({"success": True, "settings": updated})
+    return jsonify({"success": True, "settings": rag_engine.get_memory_settings()})
 
 
 @app.route("/api/memories", methods=["GET", "POST"])
@@ -1496,7 +1593,14 @@ def api_memories_collection():
     category = str(data.get("category") or DEFAULT_MEMORY_CATEGORY).strip() or DEFAULT_MEMORY_CATEGORY
     source = str(data.get("source") or DEFAULT_MEMORY_SOURCE).strip() or DEFAULT_MEMORY_SOURCE
     confidence = _safe_float(data.get("confidence"))
-    fid = rag_engine.add_user_fact(text, category=category, confidence=confidence, source=source)
+    importance = _safe_float(data.get("importance"))
+    fid = rag_engine.add_user_fact(
+        text,
+        category=category,
+        importance=importance if importance is not None else 1.0,
+        confidence=confidence,
+        source=source,
+    )
     return jsonify({"success": True, "id": fid, "memories": rag_engine.list_user_memories()})
 
 
@@ -1515,7 +1619,7 @@ def api_memory_item(memory_id: str):
         category=data.get("category"),
         confidence=_safe_float(data.get("confidence")),
         source=data.get("source"),
-        importance=data.get("importance"),
+        importance=_safe_float(data.get("importance")),
     )
     if not updated:
         return jsonify({"success": False, "error": "Memory not found"}), 404
@@ -1540,7 +1644,7 @@ def get_current_user_name() -> str:
         return (os.getenv("USERNAME") or os.getenv("USER") or "").strip().capitalize()
 
 
-_RESERVED_SETTINGS_KEYS = frozenset({"user_profile", "ui_settings"})
+_RESERVED_SETTINGS_KEYS = frozenset({"user_profile", "ui_settings", "memory_settings"})
 
 
 @app.route("/api/settings", methods=["GET", "POST"])
@@ -1567,7 +1671,23 @@ def handle_settings():
             ui_settings["thinkingEnabled"] = bool(thinking_val)
 
         if isinstance(data.get("user_profile"), dict):
-            memory["user_profile"] = data["user_profile"]
+            incoming_prof = data["user_profile"]
+            cur_prof = memory.setdefault("user_profile", {})
+            if isinstance(incoming_prof.get("identity"), dict):
+                cur_prof.setdefault("identity", {}).update(incoming_prof["identity"])
+            if isinstance(incoming_prof.get("preferences"), dict):
+                cur_prof.setdefault("preferences", {}).update(incoming_prof["preferences"])
+            if isinstance(incoming_prof.get("custom_facts"), list):
+                cur_prof["custom_facts"] = incoming_prof["custom_facts"]
+
+        if isinstance(data.get("memory_settings"), dict):
+            ms = data["memory_settings"]
+            rag_engine.set_memory_settings(
+                infinite_memory=ms.get("infinite_memory"),
+                persist_conversations=ms.get("persist_conversations"),
+                persist_facts=ms.get("persist_facts"),
+                clear_on_exit=ms.get("clear_on_exit"),
+            )
 
         target_voice = (
             data.get("voice")
@@ -1585,7 +1705,12 @@ def handle_settings():
 
         save_memory(memory)
         broadcaster.broadcast("settings_updated", data)
-        return jsonify({"success": True, "ui_settings": ui_settings, "active_voice": get_active_voice()})
+        return jsonify({
+            "success": True,
+            "ui_settings": ui_settings,
+            "memory_settings": rag_engine.get_memory_settings(),
+            "active_voice": get_active_voice(),
+        })
 
     info = get_active_model_info()
     curr_voice = get_active_voice()
@@ -1597,6 +1722,7 @@ def handle_settings():
     u_prof["preferences"] = u_prefs
     return jsonify({
         "ui_settings": ui_settings_resp,
+        "memory_settings": rag_engine.get_memory_settings(),
         "user_profile": u_prof,
         "user_name": get_current_user_name(),
         "voice": curr_voice,
@@ -2051,8 +2177,10 @@ def _cleanup_all() -> None:
         _cleaned_up = True
 
     for fn in (
+        stop_speaking,
         shutdown_proactive_intelligence,
         lambda: _bg_tasks.shutdown(wait=False, cancel_futures=True),
+        rag_engine.flush_write_queues,
         _cleanup_llm_model,
     ):
         try:
@@ -2090,7 +2218,7 @@ def initialize_amigo_async() -> None:
 
     rag_engine.init_rag(background=True)
     threading.Thread(
-        target=lambda: rag_engine.get_user_profile_prompt("", semantic_search=True),
+        target=lambda: rag_engine.build_native_memory_context(""),
         daemon=True,
         name="RAGWarmup",
     ).start()

@@ -1,6 +1,7 @@
 """
 Tool Registry & Action Dispatcher for Amigo Voice Assistant.
 - Schema-driven single-step and multi-step LLM intent routing (zero hardcoded phrase/keyword rules).
+- Native memory integration (memory is built in via <native_memory>, never exposed as a tool).
 - Static system prompt prefix for KV-cache reuse in llama.cpp.
 - JSON Schema validation, inter-step output chaining ($prev / {{prev}}), and confirmation resumption.
 - Clean utility and action-execution helpers.
@@ -222,6 +223,8 @@ def _normalize_http_url(raw_url: str) -> str | None:
 
 _RE_URLS = re.compile(r'https?://[^\s<>"{}|\\^`\[\]]*[^\s<>"{}|\\^`\[\].,;:!?]')
 _RE_PREV_PLACEHOLDER = re.compile(r"(?:\$prev|\{\{\s*prev\s*\}\})", re.IGNORECASE)
+_RE_TOOL_CALL_CLOSED = re.compile(r"<tool_call(?:[^>]*)>([\s\S]*?)</tool_call>", flags=re.I)
+_RE_TOOL_CALL_UNCLOSED = re.compile(r"<tool_call(?:[^>]*)>[\s\S]*$", flags=re.I)
 
 _state_lock = threading.RLock()
 _media_update_cb = None
@@ -303,7 +306,7 @@ def _offline_reply(what: str) -> str:
 # ═══════════════════════════════════════════════════════════════
 
 def resolve_document_path(query_or_target: str, target_index: int | None = None) -> str | None:
-    state = get_active_state(clean_expired=False)
+    state = get_active_state(clean_expired=True)
     active_f = state.get("active_file")
     active_path = active_f.get("path") if isinstance(active_f, dict) else None
     active_ok = bool(active_path and os.path.exists(active_path))
@@ -891,7 +894,7 @@ def _tool_ask_document(params, query, spoken, conversation_history=None):
     else:
         resolved_q = rag_engine.resolve_contextual_query(question, conv_history)
         if resolved_q != question:
-            act_f = get_active_state(clean_expired=False).get("active_file")
+            act_f = get_active_state(clean_expired=True).get("active_file")
             if isinstance(act_f, dict) and act_f.get("path") and os.path.exists(act_f["path"]):
                 target_path = act_f["path"]
 
@@ -964,7 +967,7 @@ def _tool_summarize_document(params, query, spoken):
     t_idx = params.get("target_index")
     target_path = resolve_document_path(filepath, target_index=t_idx) if (filepath or t_idx is not None) else None
     if not target_path:
-        act_f = get_active_state(clean_expired=False).get("active_file")
+        act_f = get_active_state(clean_expired=True).get("active_file")
         if isinstance(act_f, dict) and act_f.get("path") and os.path.exists(act_f["path"]):
             target_path = act_f["path"]
 
@@ -983,14 +986,6 @@ def _tool_summarize_document(params, query, spoken):
             return summary, None, {"status": "completed", "file": target_path}
 
     return "Which document would you like me to summarize?", None, {"status": "missing_document"}
-
-
-def _tool_search_knowledge(params, query, spoken):
-    conv_history = _get_conv_history()
-    q = _as_str((params or {}).get("query") or query)
-    ctx = rag_engine.build_rag_context(q, top_k=_FILE_RESULT_LIMIT, conversation_history=conv_history, for_voice=False)
-    reply = get_ai_response(q, doc_context=ctx, conversation_history=conv_history, is_voice=False, max_tokens=_ANSWER_MAX_TOKENS)
-    return reply, None, {"status": "success"}
 
 
 def _tool_chat(params, query, spoken, conversation_history=None):
@@ -1276,14 +1271,14 @@ def _tool_play_media(params, query, spoken):
     except Exception as exc:
         logger.debug("[Play Media] play_pause_media failed: %s", exc)
     _notify_media_update({"status": "playing"})
-    media = get_active_state(clean_expired=False).get("current_media")
+    media = get_active_state(clean_expired=True).get("current_media")
     if isinstance(media, dict):
         update_active_state("current_media", {**media, "status": "playing"})
     return "", None, {"status": "playing"}
 
 
 def _mark_media_stale():
-    media = get_active_state(clean_expired=False).get("current_media")
+    media = get_active_state(clean_expired=True).get("current_media")
     if isinstance(media, dict) and media:
         update_active_state("current_media", {**media, "stale": True, "status": "playing"})
 
@@ -1951,7 +1946,12 @@ def _tool_search_emails(params, query, spoken):
                 return f"Found {len(results)} email(s) matching '{q}':\n" + "\n".join(lines), None, {"status": "success", "count": len(results)}
     except Exception as exc:
         logger.debug("[Search Emails] Outlook search failed: %s", exc)
-    rag_ctx = rag_engine.build_rag_context(query or q, top_k=_FILE_RESULT_LIMIT, conversation_history=conv_history)
+    rag_ctx = rag_engine.build_rag_context(
+        query or q,
+        top_k=_FILE_RESULT_LIMIT,
+        conversation_history=conv_history,
+        target_collections=[rag_engine.EMAILS],
+    )
     if rag_ctx:
         return get_ai_response(query or q, doc_context=rag_ctx, conversation_history=conv_history), None, {"status": "rag_fallback"}
     return f"No emails found matching '{q}'.", None, {"status": "no_results"}
@@ -2257,7 +2257,6 @@ UI_TOOL_HANDLERS = {
     "ask_document":           _tool_ask_document,
     "document_qa":            _tool_ask_document,
     "summarize_document":     _tool_summarize_document,
-    "search_knowledge":       _tool_search_knowledge,
     "read_emails":            _tool_read_emails,
     "search_emails":          _tool_search_emails,
     "unread_emails":          _tool_unread_emails,
@@ -2355,9 +2354,9 @@ def _tool(
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool(
         "document_qa",
-        "Search, read, extract facts, or answer questions from indexed local documents, PDFs, DOCX, notes, or reports.",
+        "Search, read, extract facts, or answer questions strictly from indexed local files on disk (PDFs, DOCX, spreadsheets, reports). Do not use for conversational memory or personal facts already in <native_memory>.",
         {
-            "query": _p("string", "Specific question or search terms for indexed documents"),
+            "query": _p("string", "Specific question or search terms for indexed local files"),
             "filepath": _p("string", "Optional document filename or topic hint"),
             "target_index": _p("integer", "Optional ordinal index from recent results: 0=first, 1=second, -1=last"),
         },
@@ -2399,6 +2398,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         any_required=("path", "target_index"),
         prior_tool_fallback_attr="produces_files",
         opens_window=True,
+        tool_aliases={
+            "reveal_file": {"action": "reveal"},
+            "copy_file_path": {"action": "copy_path"},
+        },
     ),
     _tool(
         "open_folder",
@@ -2452,7 +2455,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         ["action"],
         core=True,
-        tool_aliases={"get_datetime": {}},
+        tool_aliases={
+            "get_datetime": {"action": "both"},
+            "get_time": {"action": "time"},
+            "get_date": {"action": "date"},
+        },
     ),
     _tool(
         "media_control",
@@ -2460,6 +2467,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         {"action": _p("string", "Media playback action", enum=list(_MEDIA_ACTION_HANDLERS))},
         ["action"],
         core=True,
+        tool_aliases={
+            "play_media": {"action": "play"},
+            "resume_media": {"action": "play"},
+            "resume_playback": {"action": "play"},
+            "pause_media": {"action": "pause"},
+            "next_track": {"action": "next"},
+            "prev_track": {"action": "previous"},
+            "current_media": {"action": "status"},
+            "get_current_media": {"action": "status"},
+        },
     ),
     _tool(
         "play_youtube",
@@ -2578,7 +2595,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         {"action": _p("string", "Power action", enum=list(_POWER_ACTION_HANDLERS))},
         ["action"],
         core=True,
-        tool_aliases={"system_control": {}},
+        tool_aliases={
+            "system_control": {},
+            "lock_pc": {"action": "lock"},
+            "sleep_pc": {"action": "sleep"},
+            "restart_pc": {"action": "restart"},
+            "cancel_shutdown": {"action": "cancel_shutdown"},
+        },
     ),
     _tool("empty_recycle_bin", "Empty the Windows Recycle Bin.", {}, core=True),
     _tool("system_status", "Report PC hardware utilization and status.", {}, core=True, tool_aliases={"hardware_metrics": {}}),
@@ -2657,7 +2680,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _tool(
         "open_history",
-        "Open or close the history drawer.",
+        "Open or close the UI history drawer panel when explicitly asked to open or close the drawer.",
         {"action": _p("string", "Drawer action", enum=["open", "close"])},
         core=True,
     ),
@@ -2676,7 +2699,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _tool(
         "set_reminder",
-        "Schedule a reminder with a message for a future time or offset.",
+        "Schedule a timed reminder alert with a message for a future clock time or offset. Do not use for remembering personal facts or preferences.",
         {
             "message": _p("string", "Reminder message"),
             "time": _p("string", "Time or offset"),
@@ -2717,9 +2740,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool("morning_briefing", "Provide a daily overview of weather, schedule, reminders, and system status.", {}, core=True),
     _tool(
         "get_calendar",
-        "Retrieve upcoming calendar events.",
-        {"days": _p("integer", "Days ahead", minimum=1, maximum=365)},
+        "Retrieve upcoming calendar events or search calendar events by keyword.",
+        {
+            "days": _p("integer", "Days ahead", minimum=1, maximum=365),
+            "query": _p("string", "Optional keyword to search calendar events"),
+        },
         core=True,
+        tool_aliases={"search_calendar": {}},
     ),
     _tool(
         "read_emails",
@@ -2731,6 +2758,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         core=True,
         conditional_required={"action": {"search": ["query"]}},
+        tool_aliases={"search_emails": {"action": "search"}},
     ),
     _tool("unread_emails", "Report unread email count and subjects.", {}, core=True),
     _tool(
@@ -2976,12 +3004,13 @@ def _openai_tools_for_groups(categories: list[str]) -> list[dict[str, Any]]:
 _NATIVE_AGENT_SYSTEM_PROMPT = """You are Amigo, a capable voice and desktop AI assistant on Windows.
 
 Rules:
+- Your personal memory of the user and past conversations is built in natively via `<native_memory>` and conversation history. Answer questions about remembered personal facts, preferences, or past chats—and acknowledge requests to remember, update, or forget personal details—directly in plain text without calling any tool. Never route personal memory to `document_qa`, `set_reminder`, `open_history`, or `web_search`.
 - Answer timeless general knowledge, definitions, concepts, math, coding, and reasoning directly in plain text without calling any tool.
 - Call `web_search` directly for any question about news, current events, recent or post-training facts, sports/awards winners, software releases, live information, or anything you need to verify.
 - Call native tools directly whenever an action, device/app control, local file lookup, or live/verifiable information is needed — emit the tool call itself rather than narrating what you are going to do.
 - For multi-step or compound commands, emit ALL required tool calls in execution order in the same response — never execute only the first part and drop the rest.
 - If any part of a request requires a specialized tool not in your current tool list, call `open_more_tools` with the matching category first.
-- Never mention internal tool names or schemas to the user.
+- Never mention internal tool names, memory tags, or schemas to the user.
 """
 
 
@@ -3009,15 +3038,25 @@ def build_agent_system_prompt(query: str = "", conversation_history: list | None
 
 def _build_native_agent_messages(query: str, conversation_history: list | None = None) -> list[dict]:
     messages: list[dict] = [{"role": "system", "content": get_native_agent_prompt()}]
+    raw_history = (
+        conversation_history
+        if conversation_history is not None
+        else rag_engine.get_recent_conversations(count=_ROUTER_HISTORY_TURNS)
+    )
+    history_slice = list(raw_history[-_ROUTER_HISTORY_TURNS:]) if raw_history else []
     messages.extend(
         build_unified_history_messages(
-            conversation_history=conversation_history,
+            conversation_history=history_slice,
             max_turns=_ROUTER_HISTORY_TURNS,
             for_router=True,
         )
     )
     pending = _pending_confirmation_line()
-    runtime_ctx = build_turn_runtime_context(query, pending_confirmation=pending)
+    runtime_ctx = build_turn_runtime_context(
+        query,
+        pending_confirmation=pending,
+        conversation_history=history_slice,
+    )
     user_payload = f"{runtime_ctx}\n\nUser Question: {query}" if runtime_ctx else query
     messages.append({"role": "user", "content": user_payload})
     return messages
@@ -3080,7 +3119,13 @@ def _parse_native_tool_calls(response: str) -> tuple[list[dict], str]:
     if not response:
         return calls, ""
 
-    xml_blocks = re.findall(r"<tool_call(?:[^>]*)>([\s\S]*?)</tool_call>", response, flags=re.I)
+    xml_blocks = _RE_TOOL_CALL_CLOSED.findall(response)
+    if not xml_blocks and "<tool_call" in response.lower():
+        unclosed = _RE_TOOL_CALL_UNCLOSED.search(response)
+        if unclosed:
+            inner = re.sub(r"^<tool_call(?:[^>]*)>", "", unclosed.group(0), flags=re.I)
+            xml_blocks = [inner]
+
     for block in xml_blocks:
         block_str = block.strip()
         fn_matches = list(re.finditer(r"<function=([a-zA-Z0-9_]+)\s*>([\s\S]*?)</function>", block_str, flags=re.I))
@@ -3102,7 +3147,8 @@ def _parse_native_tool_calls(response: str) -> tuple[list[dict], str]:
             except Exception:
                 pass
 
-    non_tool = re.sub(r"<tool_call(?:[^>]*)>[\s\S]*?</tool_call>", "", response, flags=re.I).strip()
+    non_tool = _RE_TOOL_CALL_CLOSED.sub("", response)
+    non_tool = _RE_TOOL_CALL_UNCLOSED.sub("", non_tool).strip()
     return calls, _clean_final_dialogue(non_tool)
 
 
@@ -3351,7 +3397,7 @@ def _route_with_llm(query: str, conversation_history: list | None = None) -> tup
         real_calls = [c for c in parsed_calls if c.get("tool") != "open_more_tools"]
         accumulated_calls = _merge_hop_calls(accumulated_calls, real_calls)
 
-        if expand_cats:
+        if expand_cats and hop < (_ROUTE_MAX_HOPS - 1):
             extra_tools = [t for t in _openai_tools_for_groups(expand_cats) if t["function"]["name"] not in loaded_names]
             for t in extra_tools:
                 loaded_names.add(t["function"]["name"])
@@ -3362,18 +3408,18 @@ def _route_with_llm(query: str, conversation_history: list | None = None) -> tup
             messages.append({"role": "assistant", "content": response})
             if extra_tools:
                 tool_msg = (
-                    f"Loaded tools for {', '.join(expand_cats)}: "
+                    f"[Tool Loader Result] Loaded tools for {', '.join(expand_cats)}: "
                     f"{', '.join(t['function']['name'] for t in extra_tools)}. "
                     "Now output all tool calls required for the full user request in order."
                 )
             else:
                 valid_cats = ", ".join(sorted(_TOOL_GROUPS.keys()))
                 tool_msg = (
-                    f"No new tools loaded for {', '.join(expand_cats)}. "
+                    f"[Tool Loader Result] No new tools loaded for {', '.join(expand_cats)}. "
                     f"Valid categories are: {valid_cats}. "
                     "Output all tool calls required for the full user request in order."
                 )
-            messages.append({"role": "tool", "content": tool_msg})
+            messages.append({"role": "user", "content": tool_msg})
             continue
         break
 
@@ -3572,7 +3618,12 @@ def execute_actions(
 
         params = action.get("params", {}) if isinstance(action.get("params"), dict) else {}
         params = {k: v for k, v in params.items() if k != "confirmed"}
-        spoken = action.get("speak", "") or params.get("speak", "") or params.get("reply", "") or params.get("response", "")
+        spoken = _as_str(
+            action.get("speak")
+            or params.get("speak")
+            or params.get("reply")
+            or params.get("response")
+        )
         params = _inject_prev_output(params, last_tool_output, tool_name=tool)
 
         res_spoken, res_url, meta = execute_tool(

@@ -78,7 +78,7 @@ interface SettingsPageProps {
   backendConfig: BackendConfig;
   onSaveBackendConfig: (config: BackendConfig) => void;
   historyCount: number;
-  onClearHistory: () => void;
+  onClearHistory: () => void | Promise<void>;
   onResetAssistant: () => void;
 }
 
@@ -205,9 +205,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [testResult, setTestResult] = useState<{ success?: boolean; latencyMs?: number; message?: string } | null>(null);
   const [savedBanner, setSavedBanner] = useState(false);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearMsgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => () => {
     if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    if (clearMsgTimerRef.current) clearTimeout(clearMsgTimerRef.current);
   }, []);
 
   const isDirty = useMemo(
@@ -247,6 +249,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const inFlightRagRef = useRef(false);
   const dismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const [isClearingHistory, setIsClearingHistory] = useState(false);
+  const [clearHistoryMsg, setClearHistoryMsg] = useState<{ success: boolean; text: string } | null>(null);
+
   const [memories, setMemories] = useState<UserMemoryItem[]>([]);
   const [memoriesLoading, setMemoriesLoading] = useState(false);
   const [newMemoryText, setNewMemoryText] = useState("");
@@ -279,7 +284,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   useEffect(() => {
     const handleSSE = (e: CustomEvent) => {
       const d = e.detail;
-      if (d?.type !== "rag_indexing_progress") return;
+      if (!d) return;
+
+      if (d.type === "history_cleared") {
+        if (d.stats && typeof d.stats === "object") {
+          setRagStatus((prev) => (prev ? { ...prev, ...d.stats } : d.stats));
+        }
+        loadRagStatus();
+        if (d.scope === "all" || d.scope === "facts") {
+          fetchUserMemories().then(setMemories).catch(() => {});
+        }
+        return;
+      }
+
+      if (d.type !== "rag_indexing_progress") return;
       const isIdx = Boolean(d.is_indexing);
       const computedPct =
         isIdx && typeof d.files_total === "number" && d.files_total > 0 && typeof d.files_processed === "number"
@@ -381,6 +399,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     } catch (e: any) {
       setReindexMsg({ success: false, text: e?.message || "Re-indexing failed." });
       setIsReindexing(false);
+    }
+  };
+
+  const handleClearHistoryClick = async () => {
+    if (isClearingHistory) return;
+    setIsClearingHistory(true);
+    setClearHistoryMsg(null);
+    try {
+      await Promise.resolve(onClearHistory());
+      await loadRagStatus();
+      setClearHistoryMsg({ success: true, text: "Conversation history cleared." });
+    } catch (e: any) {
+      setClearHistoryMsg({ success: false, text: e?.message || "Failed to clear history." });
+    } finally {
+      setIsClearingHistory(false);
+      if (clearMsgTimerRef.current) clearTimeout(clearMsgTimerRef.current);
+      clearMsgTimerRef.current = setTimeout(() => setClearHistoryMsg(null), 3500);
     }
   };
 
@@ -1164,30 +1199,40 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </section>
 
                     {/* History & Reset */}
-                    <section className={`p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${cardCls}`}>
-                      <div>
-                        <h2 className="text-sm font-semibold">History & Reset</h2>
-                        <p className={`text-xs ${mutedText}`}>{historyCount} items in current session history</p>
+                    <section className={`p-4 rounded-2xl border space-y-2 ${cardCls}`}>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h2 className="text-sm font-semibold">History & Reset</h2>
+                          <p className={`text-xs ${mutedText}`}>
+                            {historyCount} items in current session history · {ragStatus?.conversations ?? 0} indexed in RAG
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <motion.button
+                            type="button"
+                            whileTap={{ scale: 0.96 }}
+                            onClick={handleClearHistoryClick}
+                            disabled={isClearingHistory}
+                            className={`px-3 py-1.5 rounded-xl border text-xs font-medium disabled:opacity-50 ${subtleBtn}`}
+                          >
+                            {isClearingHistory ? "Clearing..." : "Clear History"}
+                          </motion.button>
+                          <motion.button
+                            type="button"
+                            whileTap={{ scale: 0.96 }}
+                            onClick={handleResetToDefaults}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-500 text-xs font-medium hover:bg-rose-500/20"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Reset All</span>
+                          </motion.button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <motion.button
-                          type="button"
-                          whileTap={{ scale: 0.96 }}
-                          onClick={onClearHistory}
-                          className={`px-3 py-1.5 rounded-xl border text-xs font-medium ${subtleBtn}`}
-                        >
-                          Clear History
-                        </motion.button>
-                        <motion.button
-                          type="button"
-                          whileTap={{ scale: 0.96 }}
-                          onClick={handleResetToDefaults}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-500 text-xs font-medium hover:bg-rose-500/20"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>Reset All</span>
-                        </motion.button>
-                      </div>
+                      {clearHistoryMsg && (
+                        <p className={`text-xs ${clearHistoryMsg.success ? "text-emerald-500" : "text-rose-500"}`}>
+                          {clearHistoryMsg.text}
+                        </p>
+                      )}
                     </section>
                   </>
                 )}

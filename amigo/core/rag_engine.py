@@ -1,12 +1,12 @@
 """
-Amigo Infinite Memory & Pure Memvid (Rust Tantivy) RAG Engine.
+Amigo Infinite Native Memory & Pure Memvid (Rust Tantivy) RAG Engine.
 
 Built from scratch for:
-- Infinite cross-session memory (zero artificial caps, zero forced memory expiry).
+- Native cross-session memory (automatic recall + LLM-driven background consolidation).
 - Sub-millisecond hot-path retrieval (in-RAM BM25+ inverted index + atomic state snapshot).
 - Deep archival recall across unlimited history via Memvid Rust Tantivy + RRF fusion.
-- Zero hardcoding (no static stopword lists, phrase lists, or magic title-prefix heuristics).
-- Explicit user-controlled memory retention and granular clearing.
+- Zero hardcoding (no static stopword lists, phrase lists, or regex memory triggers).
+- Explicit user-controlled memory retention and verified granular clearing.
 """
 
 from __future__ import annotations
@@ -77,6 +77,13 @@ class RAGEngineError(Exception):
 def _read_env_str(key: str, default: str) -> str:
     raw = os.getenv(key)
     return raw.strip() if raw and raw.strip() else default
+
+
+def _read_env_bool(key: str, default: bool) -> bool:
+    raw = os.getenv(key)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _read_env_int(key: str, default: int, floor: int | None = None) -> int:
@@ -163,6 +170,15 @@ class EngineConfig:
     fact_ground_score: float
     mail_ground_score: float
     cal_ground_score: float
+    active_state_ttl_seconds: float
+    tool_subject_guard_seconds: float
+    profile_max_facts: int
+    auto_consolidate_memory: bool
+    consolidate_max_tokens: int
+    consolidate_retry_attempts: int
+    consolidate_retry_delay: float
+    consolidate_max_existing_facts: int
+    fact_dedup_jaccard: float
 
     @classmethod
     def from_env(cls) -> "EngineConfig":
@@ -207,6 +223,15 @@ class EngineConfig:
             fact_ground_score=_read_env_float("AMIGO_GROUND_FACT_SCORE", 0.36, floor=0.0),
             mail_ground_score=_read_env_float("AMIGO_GROUND_EMAIL_SCORE", 0.35, floor=0.0),
             cal_ground_score=_read_env_float("AMIGO_GROUND_CAL_SCORE", 0.35, floor=0.0),
+            active_state_ttl_seconds=_read_env_float("AMIGO_ACTIVE_STATE_TTL_SECONDS", 1800.0, floor=30.0),
+            tool_subject_guard_seconds=_read_env_float("AMIGO_TOOL_SUBJECT_GUARD_SECONDS", 12.0, floor=1.0),
+            profile_max_facts=_read_env_int("AMIGO_PROFILE_MAX_FACTS", 20, floor=1),
+            auto_consolidate_memory=_read_env_bool("AMIGO_AUTO_CONSOLIDATE_MEMORY", True),
+            consolidate_max_tokens=_read_env_int("AMIGO_CONSOLIDATE_MAX_TOKENS", 280, floor=64),
+            consolidate_retry_attempts=_read_env_int("AMIGO_CONSOLIDATE_RETRY_ATTEMPTS", 8, floor=1),
+            consolidate_retry_delay=_read_env_float("AMIGO_CONSOLIDATE_RETRY_DELAY", 0.75, floor=0.1),
+            consolidate_max_existing_facts=_read_env_int("AMIGO_CONSOLIDATE_MAX_EXISTING", 40, floor=5),
+            fact_dedup_jaccard=_read_env_float("AMIGO_FACT_DEDUP_JACCARD", 0.86, floor=0.5),
         )
 
 
@@ -227,12 +252,36 @@ CHUNK_OVERLAP = CONFIG.chunk_overlap
 
 _RX_TOKEN = re.compile(r"[^\W_]+(?:['_-][^\W_]+)*", re.UNICODE)
 _RX_SPACE = re.compile(r"\s+")
+_RX_NON_ALNUM = re.compile(r"[^\w]+", re.UNICODE)
 _RX_TANTIVY_ESCAPE = re.compile(r'([+\-!(){}[\]^"~*?:\\/])')
 _RX_PDF_WRAP = re.compile(r"(?<=[a-zA-Z0-9])\r?\n(?=[a-zA-Z0-9])")
 _RX_PDF_GLUE = re.compile(r"([A-Z0-9]{2,})([A-Z][a-z]+)")
 _RX_MD_HEADER = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 _RX_PARA_BREAK = re.compile(r"(?:\r?\n){2,}")
 _RX_SENT_BREAK = re.compile(r"(?<=[.!?])\s+")
+_RX_THINK_BLOCK = re.compile(r"<think>[\s\S]*?</think>", flags=re.IGNORECASE)
+_RX_JSON_FENCE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", flags=re.IGNORECASE)
+
+_NATIVE_CONSOLIDATION_PROMPT = (
+    "You are the internal long-term memory consolidator for a personal AI assistant.\n"
+    "Analyze the user's latest message (with the assistant reply only for conversational context) "
+    "and maintain the user's durable personal memory.\n\n"
+    "Guidelines:\n"
+    "- Store ONLY durable personal information shared by the user: identity, preferences, habits, "
+    "relationships, ongoing projects, tools/devices, locations, goals, schedules, or explicit instructions to remember.\n"
+    "- NEVER store transient small talk, general world facts, one-off queries, or things the assistant invented.\n"
+    "- If the user updates or contradicts an existing memory, emit an entry in \"update\" referencing its integer index.\n"
+    "- If the user asks to forget or remove an existing memory, emit its integer index in \"delete\".\n"
+    "- Keep each fact concise, self-contained, and written in third-person neutral form (e.g., \"User prefers ...\").\n"
+    "- If nothing durable needs to be added, updated, or deleted, return empty fields.\n"
+    "- Output ONLY a valid JSON object matching this exact schema:\n"
+    "{\n"
+    "  \"profile\": {\"name\": \"\", \"role\": \"\", \"city\": \"\"},\n"
+    "  \"add\": [{\"fact\": \"\", \"category\": \"preference\", \"importance\": 0.9}],\n"
+    "  \"update\": [{\"index\": 1, \"fact\": \"\", \"category\": \"preference\"}],\n"
+    "  \"delete\": [1]\n"
+    "}"
+)
 
 
 # ── Pure Helpers ───────────────────────────────────────────────
@@ -246,7 +295,7 @@ def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def _parse_iso_age_seconds(ts: str | None, now: datetime.datetime | None = None) -> float | None:
+def _parse_iso_dt(ts: str | None) -> datetime.datetime | None:
     if not ts:
         return None
     try:
@@ -254,12 +303,21 @@ def _parse_iso_age_seconds(ts: str | None, now: datetime.datetime | None = None)
         if not cleaned:
             return None
         parsed = datetime.datetime.fromisoformat(cleaned)
-        ref = now or datetime.datetime.now(datetime.timezone.utc)
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=ref.tzinfo)
-        return max(0.0, (ref - parsed).total_seconds())
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        return parsed.astimezone(datetime.timezone.utc)
     except Exception:
         return None
+
+
+def _parse_iso_age_seconds(ts: str | None, now: datetime.datetime | None = None) -> float | None:
+    parsed = _parse_iso_dt(ts)
+    if parsed is None:
+        return None
+    ref = now or datetime.datetime.now(datetime.timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=datetime.timezone.utc)
+    return max(0.0, (ref.astimezone(datetime.timezone.utc) - parsed).total_seconds())
 
 
 def _human_age(ts: str | None, now: datetime.datetime | None = None) -> str:
@@ -314,6 +372,44 @@ def _decode_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
     return decoded
 
 
+def _encode_metadata_for_put(meta: dict[str, Any] | None) -> dict[str, Any]:
+    if not meta or not isinstance(meta, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, val in meta.items():
+        if val is None:
+            continue
+        if isinstance(val, (str, int, float, bool)):
+            out[str(key)] = val
+        else:
+            try:
+                out[str(key)] = json.dumps(val, ensure_ascii=False)
+            except Exception:
+                out[str(key)] = str(val)
+    return out
+
+
+def _is_frame_deleted(frame: dict[str, Any] | None) -> bool:
+    if not isinstance(frame, dict):
+        return False
+    if frame.get("deleted") is True or frame.get("is_deleted") is True:
+        return True
+    status = str(frame.get("status") or "").strip().lower()
+    return status in ("deleted", "removed", "tombstone", "inactive")
+
+
+def _frame_matches_tag(frame: dict[str, Any], tag_filter: str) -> bool:
+    tags = frame.get("tags") or []
+    if tag_filter in tags:
+        return True
+    expected_col = TAG_TO_COLLECTION.get(tag_filter)
+    if expected_col:
+        meta = _decode_metadata(frame.get("extra_metadata"))
+        if str(meta.get("record_type") or "") == expected_col:
+            return True
+    return False
+
+
 def _tokenize_preserve_case(text: str) -> list[str]:
     if not text:
         return []
@@ -326,6 +422,28 @@ def _tokenize_preserve_case(text: str) -> list[str]:
 
 def _tokenize(text: str) -> list[str]:
     return [tok.lower() for tok in _tokenize_preserve_case(text)]
+
+
+def _normalize_dedup_text(text: str) -> str:
+    return _RX_NON_ALNUM.sub(" ", (text or "").strip().lower()).strip()
+
+
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = _RX_THINK_BLOCK.sub("", raw).strip()
+    fence = _RX_JSON_FENCE.search(cleaned)
+    if fence:
+        cleaned = fence.group(1).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 
 def _is_trivial_utterance(query: str) -> bool:
@@ -476,6 +594,8 @@ class CorpusStatistics:
         for idx, tok in enumerate(raw_tokens):
             low = tok.lower()
             df = df_map.get(low, 0)
+            dense = any(_is_dense_script_char(ch) for ch in tok)
+            eff_len = int(len(low) * 2.2) if dense else len(low)
 
             if (
                 any(c.isdigit() for c in tok)
@@ -486,7 +606,11 @@ class CorpusStatistics:
                 has_anchor = True
 
             spec = self.token_specificity(tok, all_caps, total_docs, df)
-            if total_docs >= 5 and df > 0 and spec >= 0.76:
+            if total_docs >= 5 and df > 0 and spec >= 0.72:
+                has_anchor = True
+            elif df == 0 and eff_len >= 5 and spec >= 0.58:
+                has_anchor = True
+            elif total_docs < 5 and eff_len >= 6 and spec >= 0.38:
                 has_anchor = True
 
             if low in seen:
@@ -711,6 +835,8 @@ class HotInvertedIndex:
         top_k: int = 8,
         metadata_filter: dict[str, Any] | None = None,
         recency_weight: float = 0.06,
+        exclude_turn_ids: set[str] | None = None,
+        exclude_user_msgs: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         weighted = eff_profile["weighted"] or q_profile["weighted"]
         if not weighted:
@@ -759,18 +885,21 @@ class HotInvertedIndex:
             return []
 
         q_norm = q_profile.get("norm") or ""
+        excl_ids = exclude_turn_ids or set()
+        excl_msgs = exclude_user_msgs or set()
         results: list[dict[str, Any]] = []
 
         for _, raw_bm25, entry in matched_entries:
             if metadata_filter and not _match_metadata_filter(entry.metadata, metadata_filter):
                 continue
-            if (
-                entry.collection == CONVERSATIONS
-                and q_norm
-                and entry.seq == max_seq
-                and _RX_SPACE.sub(" ", str(entry.metadata.get("user_msg") or "")).strip().lower() == q_norm
-            ):
-                continue
+            if entry.collection == CONVERSATIONS:
+                if excl_ids and entry.entry_id in excl_ids:
+                    continue
+                u_norm = _RX_SPACE.sub(" ", str(entry.metadata.get("user_msg") or "")).strip().lower()
+                if excl_msgs and u_norm and u_norm in excl_msgs:
+                    continue
+                if q_norm and entry.seq == max_seq and u_norm == q_norm:
+                    continue
 
             lex_q, sal_q, phr_q = _score_lexical_alignment(q_profile, entry.lower_text, entry.token_set)
             if eff_profile is not q_profile:
@@ -789,9 +918,7 @@ class HotInvertedIndex:
             if sal < 0.30:
                 core *= 0.72
 
-            # Gentle recency tie-breaker only (never erases older memories)
             recency_bonus = recency_weight * (entry.seq / max_seq)
-            # Respect user-stated confidence/importance on facts without time decay
             if entry.collection == USER_FACTS:
                 conf = float(entry.metadata.get("confidence", 0.95))
                 imp = float(entry.metadata.get("importance", 1.0))
@@ -856,8 +983,7 @@ class PersistentStateStore:
     """
     Synchronous-load, atomic-write state store (`memory_state.json`).
     Holds profile, user retention settings, active environment state, complete user-fact
-    catalog, and the hot conversation window. Loads in <2ms on startup so writes NEVER
-    race disk hydration or overwrite saved profiles.
+    catalog, hot conversation window, and per-collection clear watermarks.
     """
 
     def __init__(self, state_path: str, hot_limit: int, flush_delay: float):
@@ -867,7 +993,8 @@ class PersistentStateStore:
         self._lock = threading.RLock()
         self._dirty = False
         self._flush_scheduled = False
-        self._version = 0
+        self._profile_version = 0
+        self._state_version = 0
 
         self.settings: dict[str, Any] = _default_settings()
         self.profile: dict[str, Any] = _default_profile()
@@ -877,6 +1004,7 @@ class PersistentStateStore:
         self.turn_counter: int = 0
         self.topic_weights: dict[str, float] = {}
         self.topic_display: dict[str, str] = {}
+        self.cleared_before: dict[str, str] = {}
         self.migrated_from_memvid: bool = False
 
         self._load_sync()
@@ -908,19 +1036,53 @@ class PersistentStateStore:
                 self.turn_counter = int(raw.get("turn_counter") or len(self.hot_turns))
                 self.topic_weights = dict(raw.get("topic_weights") or {})
                 self.topic_display = dict(raw.get("topic_display") or {})
+                self.cleared_before = {
+                    str(k): str(v)
+                    for k, v in (raw.get("cleared_before") or {}).items()
+                    if k and v
+                }
                 self.migrated_from_memvid = bool(raw.get("migrated_from_memvid", False))
         except Exception as exc:
             logger.warning("[InfiniteMemory] Could not read state snapshot, starting clean: %s", exc)
 
     def bump_version(self) -> int:
         with self._lock:
-            self._version += 1
-            return self._version
+            self._profile_version += 1
+            self._state_version += 1
+            return self._profile_version
+
+    def bump_state_version(self) -> int:
+        with self._lock:
+            self._state_version += 1
+            return self._state_version
 
     @property
     def version(self) -> int:
         with self._lock:
-            return self._version
+            return self._profile_version
+
+    @property
+    def state_version(self) -> int:
+        with self._lock:
+            return self._state_version
+
+    def is_before_clear(self, collection: str, timestamp: str | None) -> bool:
+        with self._lock:
+            cutoff_raw = self.cleared_before.get(collection)
+        if not cutoff_raw:
+            return False
+        cutoff_dt = _parse_iso_dt(cutoff_raw)
+        if cutoff_dt is None:
+            return False
+        item_dt = _parse_iso_dt(timestamp)
+        # Undated legacy frames cannot bypass an explicit clear watermark
+        if item_dt is None:
+            return True
+        return item_dt <= cutoff_dt
+
+    def get_cleared_before_snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self.cleared_before)
 
     def mark_dirty(self, submit_bg: Callable[..., Any] | None = None) -> None:
         with self._lock:
@@ -968,7 +1130,7 @@ class PersistentStateStore:
             "recent_conversations": [dict(t) for t in recent_slice],
         }
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "migrated_from_memvid": self.migrated_from_memvid,
             "settings": dict(self.settings),
             "profile": prof_copy,
@@ -978,6 +1140,7 @@ class PersistentStateStore:
             "turn_counter": self.turn_counter,
             "topic_weights": dict(self.topic_weights),
             "topic_display": dict(self.topic_display),
+            "cleared_before": dict(self.cleared_before),
         }
 
     def _flush_unlocked_snapshot(self) -> None:
@@ -1016,8 +1179,9 @@ class MemvidArchive:
     """
     Manages the single-file Memvid (.mv2) Rust Tantivy archive with:
     - Dedicated write-actor queue for coalesced non-blocking commits.
+    - Per-tag clear epochs to drop stale queued puts after a clear.
+    - Verified deletion with automatic capsule compaction fallback if Tantivy retains deleted frames.
     - LRU frame cache to avoid repeated disk reads.
-    - Clean recovery from stale temp files or locked handles.
     """
 
     def __init__(self, cfg: EngineConfig):
@@ -1029,6 +1193,9 @@ class MemvidArchive:
         self._frame_cache: collections.OrderedDict[str, tuple[float, dict[str, Any]]] = collections.OrderedDict()
         self._frame_lock = threading.Lock()
         self._last_temp_cleanup: float = 0.0
+
+        self._epoch_lock = threading.Lock()
+        self._tag_clear_epoch: dict[str, int] = collections.defaultdict(int)
 
         self._write_q: queue.Queue[tuple[str, Any] | None] = queue.Queue()
         self._writer_started = False
@@ -1043,15 +1210,38 @@ class MemvidArchive:
     def init_error(self) -> Exception | None:
         return self._init_error
 
+    def bump_clear_epoch(self, *tags: str) -> None:
+        with self._epoch_lock:
+            for t in tags:
+                if t:
+                    self._tag_clear_epoch[t] += 1
+
+    def _snapshot_epochs(self, tags: Iterable[str]) -> dict[str, int]:
+        with self._epoch_lock:
+            return {t: self._tag_clear_epoch.get(t, 0) for t in tags if t}
+
+    def _is_stale_put(self, payload: dict[str, Any]) -> bool:
+        epochs = payload.get("epochs") or {}
+        if not epochs:
+            return False
+        with self._epoch_lock:
+            for tag, stamped in epochs.items():
+                if self._tag_clear_epoch.get(tag, 0) != stamped:
+                    return True
+        return False
+
     def cleanup_temps(self, max_age_seconds: float = 300.0) -> int:
         removed = 0
         try:
             if not os.path.isdir(self._cfg.data_dir):
                 return 0
             prefix = f".{os.path.basename(self._cfg.memvid_path)}."
+            compact_prefix = f"{os.path.basename(self._cfg.memvid_path)}.compact."
             now = time.time()
             for entry in os.scandir(self._cfg.data_dir):
-                if not entry.is_file() or not entry.name.startswith(prefix):
+                if not entry.is_file():
+                    continue
+                if not (entry.name.startswith(prefix) or entry.name.startswith(compact_prefix)):
                     continue
                 try:
                     if (now - entry.stat().st_mtime) >= max_age_seconds:
@@ -1110,12 +1300,16 @@ class MemvidArchive:
     def close(self) -> None:
         with self._mv_lock:
             if self._mv is not None:
-                try:
-                    if hasattr(self._mv, "close"):
-                        self._mv.close()
-                except Exception:
-                    pass
+                mv = self._mv
                 self._mv = None
+                for method_name in ("seal", "close"):
+                    fn = getattr(mv, method_name, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                            break
+                        except Exception as exc:
+                            logger.debug("[Memvid] %s() note: %s", method_name, exc)
         self.clear_frame_cache()
 
     def clear_frame_cache(self) -> None:
@@ -1186,6 +1380,8 @@ class MemvidArchive:
             for op, payload in batch:
                 try:
                     if op == "put":
+                        if self._is_stale_put(payload):
+                            continue
                         fid = mv.put(
                             title=payload["title"],
                             text=payload["text"],
@@ -1230,6 +1426,7 @@ class MemvidArchive:
                     "tags": tags,
                     "metadata": metadata,
                     "on_frame_id": on_frame_id,
+                    "epochs": self._snapshot_epochs(tags),
                 },
             )
         )
@@ -1303,6 +1500,153 @@ class MemvidArchive:
         if self.is_open:
             self.commit()
 
+    def _timeline_limit(self, mv: memvid_sdk.Memvid) -> int:
+        st = mv.stats() if hasattr(mv, "stats") else {}
+        return max(
+            int(st.get("frame_count") or 0),
+            int(st.get("active_frame_count") or 0),
+            int(st.get("total_frames") or 0),
+            10000,
+        )
+
+    def _try_remove_frame_unlocked(self, mv: memvid_sdk.Memvid, fid: Any) -> bool:
+        candidates: list[Any] = [fid]
+        if isinstance(fid, str) and fid.isdigit():
+            candidates.insert(0, int(fid))
+        for cand in candidates:
+            try:
+                mv.remove(cand)
+                return True
+            except Exception as exc:
+                logger.debug("[Memvid] mv.remove(%r) failed: %s", cand, exc)
+        return False
+
+    def _count_matching_unlocked(self, mv: memvid_sdk.Memvid, tag_filter: str) -> int:
+        remaining = 0
+        try:
+            timeline = mv.timeline(limit=self._timeline_limit(mv)) or []
+            for item in timeline:
+                if _is_frame_deleted(item):
+                    continue
+                uri = item.get("uri")
+                item_tags = item.get("tags")
+                if isinstance(item_tags, (list, tuple, set)) and len(item_tags) > 0:
+                    if tag_filter in item_tags:
+                        remaining += 1
+                    continue
+                if uri:
+                    try:
+                        fd = mv.frame(uri)
+                        if isinstance(fd, dict) and not _is_frame_deleted(fd) and _frame_matches_tag(fd, tag_filter):
+                            remaining += 1
+                    except Exception:
+                        continue
+        except Exception as exc:
+            logger.debug("[Memvid] Post-delete verification note: %s", exc)
+        return remaining
+
+    def _compact_excluding_unlocked(self, tag_filter: str) -> int:
+        """
+        Rebuilds the .mv2 capsule without frames matching `tag_filter`.
+        Guarantees complete removal from Rust Tantivy when soft-delete retains frames.
+        """
+        mv = self._mv
+        if mv is None:
+            return 0
+
+        kept_frames: list[dict[str, Any]] = []
+        dropped = 0
+        timeline = mv.timeline(limit=self._timeline_limit(mv)) or []
+        for item in timeline:
+            if _is_frame_deleted(item):
+                continue
+            uri = item.get("uri")
+            if not uri:
+                continue
+            try:
+                fd = mv.frame(uri)
+            except Exception:
+                continue
+            if not isinstance(fd, dict) or _is_frame_deleted(fd):
+                continue
+            if _frame_matches_tag(fd, tag_filter):
+                dropped += 1
+                continue
+
+            text = str(fd.get("text") or "").strip()
+            if not text:
+                continue
+            tags = [str(t) for t in (fd.get("tags") or []) if t]
+            title = str(fd.get("title") or (tags[0] if tags else "Record"))
+            meta = _encode_metadata_for_put(_decode_metadata(fd.get("extra_metadata")))
+            kept_frames.append({"title": title, "text": text, "tags": tags, "metadata": meta})
+
+        tmp_mv2 = f"{self._cfg.memvid_path}.compact.{os.getpid()}.{int(time.time() * 1000)}.mv2"
+        new_mv = None
+        try:
+            new_mv = memvid_sdk.create(tmp_mv2, enable_lex=True)
+            for rec in kept_frames:
+                new_mv.put(
+                    title=rec["title"],
+                    text=rec["text"],
+                    tags=rec["tags"],
+                    metadata=rec["metadata"],
+                )
+            new_mv.commit()
+            for method_name in ("seal", "close"):
+                fn = getattr(new_mv, method_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        break
+                    except Exception:
+                        pass
+            new_mv = None
+
+            self.close()
+            replaced = False
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_mv2, self._cfg.memvid_path)
+                    replaced = True
+                    break
+                except OSError as exc:
+                    if attempt < 4:
+                        time.sleep(0.15 * (attempt + 1))
+                        continue
+                    raise exc
+
+            if replaced:
+                self._mv = memvid_sdk.use("basic", self._cfg.memvid_path, enable_lex=True)
+                self._init_error = None
+                self.clear_frame_cache()
+                logger.info(
+                    "[Memvid] Compacted capsule excluding '%s' (dropped=%d, kept=%d)",
+                    tag_filter,
+                    dropped,
+                    len(kept_frames),
+                )
+            return dropped
+        except Exception as exc:
+            logger.error("[Memvid] Capsule compaction failed (%s); keeping original capsule", exc)
+            if new_mv is not None:
+                for method_name in ("seal", "close"):
+                    fn = getattr(new_mv, method_name, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                            break
+                        except Exception:
+                            pass
+            try:
+                if os.path.exists(tmp_mv2):
+                    os.remove(tmp_mv2)
+            except OSError:
+                pass
+            if self._mv is None:
+                self.open()
+            return 0
+
     def find(self, queries: list[str], fetch_k: int) -> tuple[list[dict[str, Any]], bool]:
         if not queries:
             return [], False
@@ -1321,6 +1665,8 @@ class MemvidArchive:
                 try:
                     res = mv.find(tq, k=fetch_k)
                     for h in (res.get("hits") or []):
+                        if _is_frame_deleted(h):
+                            continue
                         uri = str(h.get("uri") or "")
                         if uri and uri in seen_uris:
                             continue
@@ -1368,7 +1714,7 @@ class MemvidArchive:
             for uri in missing:
                 try:
                     fd = mv.frame(uri)
-                    if isinstance(fd, dict):
+                    if isinstance(fd, dict) and not _is_frame_deleted(fd):
                         fetched[uri] = fd
                 except Exception:
                     pass
@@ -1387,50 +1733,77 @@ class MemvidArchive:
 
         return found, False
 
-    def remove_by_predicate(self, tag_filter: str, predicate: Callable[[dict[str, Any]], bool] | None = None, do_commit: bool = True) -> int:
+    def remove_by_predicate(
+        self,
+        tag_filter: str,
+        predicate: Callable[[dict[str, Any]], bool] | None = None,
+        do_commit: bool = True,
+    ) -> int:
+        if predicate is None:
+            self.bump_clear_epoch(tag_filter)
         self.drain_and_commit(shutdown=False)
         mv = self.open()
         removed = 0
+        remove_failures = 0
         evict: list[str] = []
 
         with self._mv_lock:
-            st = mv.stats() if hasattr(mv, "stats") else {}
-            total = int(st.get("active_frame_count") or st.get("frame_count") or 0)
-            if total <= 0:
-                return 0
-            for item in (mv.timeline(limit=total) or []):
+            timeline = mv.timeline(limit=self._timeline_limit(mv)) or []
+            for item in timeline:
+                if _is_frame_deleted(item):
+                    continue
                 fid = item.get("frame_id")
                 uri = item.get("uri")
                 if fid is None or not uri:
                     continue
+
                 item_tags = item.get("tags")
-                if isinstance(item_tags, (list, tuple, set)) and tag_filter not in item_tags:
+                has_nonempty_tags = isinstance(item_tags, (list, tuple, set)) and len(item_tags) > 0
+                if has_nonempty_tags and tag_filter not in item_tags:
                     continue
+
                 try:
-                    if predicate is None and isinstance(item_tags, (list, tuple, set)):
-                        mv.remove(fid)
-                        evict.append(uri)
-                        removed += 1
-                    else:
-                        fd = mv.frame(uri)
-                        if not isinstance(fd, dict):
-                            continue
-                        if tag_filter not in (fd.get("tags") or []):
-                            continue
-                        if predicate is None or predicate(fd):
-                            mv.remove(fid)
+                    if predicate is None and has_nonempty_tags:
+                        if self._try_remove_frame_unlocked(mv, fid):
                             evict.append(uri)
                             removed += 1
-                except Exception:
+                        else:
+                            remove_failures += 1
+                    else:
+                        fd = mv.frame(uri)
+                        if not isinstance(fd, dict) or _is_frame_deleted(fd):
+                            continue
+                        if not _frame_matches_tag(fd, tag_filter):
+                            continue
+                        if predicate is None or predicate(fd):
+                            if self._try_remove_frame_unlocked(mv, fid):
+                                evict.append(uri)
+                                removed += 1
+                            else:
+                                remove_failures += 1
+                except Exception as exc:
+                    logger.debug("[Memvid] Inspect/remove note (%s): %s", uri, exc)
+                    remove_failures += 1
                     continue
+
             if removed > 0 and do_commit:
                 self._commit_unlocked(mv)
 
+            # Verify full-collection purges; compact capsule if Tantivy retains zombie frames
+            if predicate is None and do_commit:
+                remaining = self._count_matching_unlocked(mv, tag_filter)
+                if remaining > 0 or remove_failures > 0:
+                    compacted = self._compact_excluding_unlocked(tag_filter)
+                    removed = max(removed, compacted)
+
         if evict:
             self.evict_uris(evict)
+        if predicate is None:
+            self.clear_frame_cache()
         return removed
 
     def recreate_empty(self) -> None:
+        self.bump_clear_epoch(*COLLECTION_TAGS.values())
         self.drain_and_commit(shutdown=False)
         with self._mv_lock:
             self.close()
@@ -1445,35 +1818,70 @@ class MemvidArchive:
             self._init_error = None
             self._ensure_writer_thread()
 
-    def scan_stats_and_records(self) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    def scan_stats_and_records(
+        self,
+        cleared_before: dict[str, str] | None = None,
+    ) -> tuple[dict[str, int], list[dict[str, Any]]]:
         counts = {col: 0 for col in ALL_COLLECTIONS}
         counts["total"] = 0
         records: list[dict[str, Any]] = []
+        cutoffs = {
+            col: _parse_iso_dt(ts)
+            for col, ts in (cleared_before or {}).items()
+            if ts
+        }
         try:
             mv = self.open()
             with self._mv_lock:
-                st = mv.stats() if hasattr(mv, "stats") else {}
-                total = int(st.get("active_frame_count") or st.get("frame_count") or 0)
-                counts["total"] = total
-                if total <= 0:
-                    return counts, records
-                timeline = mv.timeline(limit=total) or []
+                timeline = mv.timeline(limit=self._timeline_limit(mv)) or []
                 for item in timeline:
+                    if _is_frame_deleted(item):
+                        continue
                     uri = item.get("uri")
                     fid = item.get("frame_id")
                     tags = item.get("tags")
                     fd: dict[str, Any] = {}
-                    if not isinstance(tags, (list, tuple, set)) and uri:
+                    has_nonempty_tags = isinstance(tags, (list, tuple, set)) and len(tags) > 0
+                    if not has_nonempty_tags and uri:
                         try:
                             fd = mv.frame(uri) or {}
+                            if _is_frame_deleted(fd):
+                                continue
                             tags = fd.get("tags") or []
                         except Exception:
                             tags = []
                     tag_set = set(tags or [])
+
+                    matched_col: str | None = None
                     for col, tag in COLLECTION_TAGS.items():
                         if tag in tag_set:
-                            counts[col] += 1
+                            matched_col = col
                             break
+                    if matched_col is None and fd:
+                        rec_type = str(_decode_metadata(fd.get("extra_metadata")).get("record_type") or "")
+                        if rec_type in COLLECTION_TAGS:
+                            matched_col = rec_type
+                            tag_set.add(COLLECTION_TAGS[rec_type])
+
+                    if matched_col and cutoffs.get(matched_col) is not None:
+                        if not fd and uri:
+                            try:
+                                fd = mv.frame(uri) or {}
+                            except Exception:
+                                fd = {}
+                        if _is_frame_deleted(fd):
+                            continue
+                        meta = _decode_metadata(fd.get("extra_metadata"))
+                        item_dt = _parse_iso_dt(meta.get("timestamp") or fd.get("created_at") or item.get("created_at"))
+                        if item_dt is None or item_dt <= cutoffs[matched_col]:
+                            continue
+
+                    if matched_col:
+                        counts[matched_col] += 1
+                        counts["total"] += 1
+                    elif tag_set:
+                        counts["total"] += 1
+
                     records.append({"frame_id": fid, "uri": uri, "tags": tag_set, "frame": fd})
         except Exception as exc:
             logger.debug("[Memvid] Stats scan note: %s", exc)
@@ -1782,16 +2190,17 @@ class DocumentProcessor:
 
 
 # ═══════════════════════════════════════════════════════════════
-#  5. Infinite Memory Engine Orchestrator
+#  5. Infinite Native Memory Engine Orchestrator
 # ═══════════════════════════════════════════════════════════════
 
 class InfiniteMemoryEngine:
     """
-    Unified infinite memory coordinator combining:
+    Unified infinite native memory coordinator combining:
     - Synchronous <2ms state snapshot (`PersistentStateStore`)
     - Sub-millisecond RAM inverted BM25+ index (`HotInvertedIndex`)
     - Unlimited durable Memvid Rust Tantivy archive (`MemvidArchive`)
-    - Explicit user-controlled memory retention & scoped clearing
+    - Automatic, zero-hardcoding LLM-driven memory consolidation (add/update/forget)
+    - Explicit user-controlled memory retention & verified scoped clearing
     """
 
     def __init__(self, cfg: EngineConfig):
@@ -1812,7 +2221,17 @@ class InfiniteMemoryEngine:
         self._exec_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=cfg.executor_workers, thread_name_prefix="AmigoInfiniteMem")
         self._shutdown = False
+        self._init_lock = threading.Lock()
         self._initialized = False
+
+        # Native LLM memory consolidator (single sequential background actor)
+        self._llm_fn_lock = threading.Lock()
+        self._memory_llm_fn: Callable[..., str] | None = None
+        self._consolidation_q: queue.Queue[tuple[int, str, str] | None] = queue.Queue(maxsize=64)
+        self._consolidation_started = False
+        self._consolidation_lock = threading.Lock()
+        self._consolidation_thread: threading.Thread | None = None
+        self._clear_generation: int = 0
 
         # Warm RAM inverted index synchronously from state snapshot (< 2ms)
         self._warm_hot_index_from_state()
@@ -1825,6 +2244,265 @@ class InfiniteMemoryEngine:
                 return self._executor.submit(fn, *args, **kwargs)
             except RuntimeError:
                 return None
+
+    def register_memory_llm(self, fn: Callable[..., str] | None) -> None:
+        with self._llm_fn_lock:
+            self._memory_llm_fn = fn
+
+    def _resolve_memory_llm(self) -> Callable[..., str] | None:
+        with self._llm_fn_lock:
+            if self._memory_llm_fn is not None:
+                return self._memory_llm_fn
+        try:
+            from amigo.core.llm_agent import query_local_llm
+            return query_local_llm
+        except Exception:
+            return None
+
+    def _ensure_consolidation_worker(self) -> None:
+        with self._consolidation_lock:
+            if self._consolidation_started or self._shutdown:
+                return
+            self._consolidation_started = True
+            self._consolidation_thread = threading.Thread(
+                target=self._consolidation_loop,
+                name="AmigoMemoryConsolidator",
+                daemon=True,
+            )
+            self._consolidation_thread.start()
+
+    def _cancel_pending_consolidations(self) -> int:
+        with self._consolidation_lock:
+            self._clear_generation += 1
+            new_gen = self._clear_generation
+        while True:
+            try:
+                item = self._consolidation_q.get_nowait()
+                if item is None:
+                    self._consolidation_q.put_nowait(None)
+                    self._consolidation_q.task_done()
+                    break
+                self._consolidation_q.task_done()
+            except queue.Empty:
+                break
+        return new_gen
+
+    def _enqueue_consolidation(self, user_msg: str, assistant_msg: str) -> None:
+        if self._shutdown or not self.cfg.auto_consolidate_memory:
+            return
+        if not user_msg or len(user_msg.strip()) < 3 or _is_trivial_utterance(user_msg):
+            return
+        self._ensure_consolidation_worker()
+        with self._consolidation_lock:
+            gen = self._clear_generation
+        try:
+            self._consolidation_q.put_nowait((gen, user_msg, assistant_msg))
+        except queue.Full:
+            try:
+                self._consolidation_q.get_nowait()
+                self._consolidation_q.task_done()
+            except queue.Empty:
+                pass
+            try:
+                self._consolidation_q.put_nowait((gen, user_msg, assistant_msg))
+            except queue.Full:
+                pass
+
+    def _consolidation_loop(self) -> None:
+        while True:
+            item = self._consolidation_q.get()
+            if item is None:
+                self._consolidation_q.task_done()
+                return
+            try:
+                if not self._shutdown:
+                    gen, user_msg, assistant_msg = item
+                    with self._consolidation_lock:
+                        if gen != self._clear_generation:
+                            continue
+                    self.consolidate_turn_memory(
+                        user_msg,
+                        assistant_msg,
+                        non_blocking=True,
+                        _expected_gen=gen,
+                    )
+            except Exception as exc:
+                logger.debug("[NativeMemory] Consolidation skipped: %s", exc)
+            finally:
+                self._consolidation_q.task_done()
+
+    def consolidate_turn_memory(
+        self,
+        user_msg: str,
+        assistant_msg: str = "",
+        *,
+        non_blocking: bool = True,
+        _expected_gen: int | None = None,
+    ) -> dict[str, int]:
+        """
+        Zero-hardcoding native memory consolidation: uses the local LLM with
+        structured JSON output to add durable facts, update contradicting facts,
+        and remove user-requested forgotten memories.
+        """
+        summary = {"added": 0, "updated": 0, "deleted": 0, "profile_updated": 0}
+        if self._shutdown or not user_msg or _is_trivial_utterance(user_msg):
+            return summary
+
+        with self._consolidation_lock:
+            gen = self._clear_generation if _expected_gen is None else _expected_gen
+            if gen != self._clear_generation:
+                return summary
+
+        with self.state._lock:
+            if not (self.state.settings.get("infinite_memory", True) and self.state.settings.get("persist_facts", True)):
+                return summary
+
+        llm_fn = self._resolve_memory_llm()
+        if llm_fn is None:
+            return summary
+
+        existing = self.list_user_memories()[: self.cfg.consolidate_max_existing_facts]
+        idx_to_id: dict[int, str] = {}
+        existing_lines: list[str] = []
+        for idx, mem in enumerate(existing, start=1):
+            idx_to_id[idx] = mem["id"]
+            existing_lines.append(f"[{idx}] ({mem.get('category', 'fact')}) {mem['text']}")
+
+        prof = self.load_profile()
+        ident = prof.get("identity") or {}
+        prefs = prof.get("preferences") or {}
+        prof_summary = (
+            f"name={ident.get('name') or 'unknown'}, "
+            f"role={ident.get('role') or 'unknown'}, "
+            f"city={prefs.get('favorite_city') or 'unknown'}"
+        )
+
+        payload_parts = [
+            f"Current profile: {prof_summary}",
+            "Existing memories:\n" + ("\n".join(existing_lines) if existing_lines else "(none)"),
+            f"Latest User message: {user_msg[:900]}",
+        ]
+        if assistant_msg:
+            payload_parts.append(f"Assistant reply (context only): {assistant_msg[:450]}")
+
+        messages = [
+            {"role": "system", "content": _NATIVE_CONSOLIDATION_PROMPT},
+            {"role": "user", "content": "\n\n".join(payload_parts)},
+        ]
+
+        raw_out = ""
+        attempts = self.cfg.consolidate_retry_attempts if non_blocking else 1
+        for attempt in range(attempts):
+            if self._shutdown:
+                return summary
+            with self._consolidation_lock:
+                if gen != self._clear_generation:
+                    return summary
+            try:
+                raw_out = llm_fn(
+                    messages,
+                    system_prompt="",
+                    max_tokens=self.cfg.consolidate_max_tokens,
+                    temperature=0.0,
+                    thinking=False,
+                    sanitize=False,
+                    non_blocking=non_blocking,
+                    response_format={"type": "json_object"},
+                )
+            except TypeError:
+                raw_out = llm_fn(messages)
+            except Exception as exc:
+                logger.debug("[NativeMemory] LLM consolidation call error: %s", exc)
+                return summary
+
+            if raw_out and raw_out.strip():
+                break
+            if attempt + 1 < attempts:
+                time.sleep(self.cfg.consolidate_retry_delay)
+
+        with self._consolidation_lock:
+            if gen != self._clear_generation:
+                return summary
+
+        parsed = _extract_json_object(raw_out)
+        if not parsed:
+            return summary
+
+        # 1. Profile updates (identity / city)
+        prof_updates = parsed.get("profile")
+        if isinstance(prof_updates, dict):
+            clean_prof: dict[str, Any] = {}
+            for field_key in ("name", "role", "city"):
+                val = str(prof_updates.get(field_key) or "").strip()
+                if val and val.lower() not in ("unknown", "none", "null", "n/a"):
+                    clean_prof[field_key] = val
+            if clean_prof:
+                self.extract_profile_updates(user_msg, profile_updates=clean_prof)
+                summary["profile_updated"] += len(clean_prof)
+
+        # 2. Deletions (user asked to forget / remove)
+        raw_deletes = parsed.get("delete")
+        if isinstance(raw_deletes, list):
+            for entry in raw_deletes:
+                try:
+                    idx = int(entry)
+                except (TypeError, ValueError):
+                    continue
+                target_id = idx_to_id.get(idx)
+                if target_id and self.delete_user_memory(target_id):
+                    summary["deleted"] += 1
+
+        # 3. Updates (contradiction resolution / refinement)
+        raw_updates = parsed.get("update")
+        if isinstance(raw_updates, list):
+            for entry in raw_updates:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    idx = int(entry.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                fact_text = str(entry.get("fact") or "").strip()
+                target_id = idx_to_id.get(idx)
+                if target_id and len(fact_text) >= 3:
+                    cat = str(entry.get("category") or "").strip() or None
+                    updated = self.update_user_memory(
+                        target_id,
+                        text=fact_text,
+                        category=cat,
+                        source="correction",
+                    )
+                    if updated:
+                        summary["updated"] += 1
+
+        # 4. New facts
+        raw_adds = parsed.get("add")
+        if isinstance(raw_adds, list):
+            for entry in raw_adds:
+                if isinstance(entry, str):
+                    fact_text = entry.strip()
+                    cat = "custom"
+                    imp = 0.9
+                elif isinstance(entry, dict):
+                    fact_text = str(entry.get("fact") or "").strip()
+                    cat = str(entry.get("category") or "custom").strip() or "custom"
+                    try:
+                        imp = float(entry.get("importance", 0.9))
+                    except (TypeError, ValueError):
+                        imp = 0.9
+                else:
+                    continue
+                if len(fact_text) >= 3:
+                    res = self.add_user_fact(
+                        fact_text,
+                        category=cat,
+                        importance=imp,
+                        source="user-stated",
+                    )
+                    if res and res != "existing":
+                        summary["added"] += 1
+
+        return summary
 
     def _warm_hot_index_from_state(self) -> None:
         with self.state._lock:
@@ -1864,12 +2542,17 @@ class InfiniteMemoryEngine:
     def _migrate_legacy_capsule_if_needed(self) -> None:
         """
         One-time migration when upgrading from an older Memvid-only capsule
-        that has no `memory_state.json` yet, so existing user memories are never lost.
+        that has no `memory_state.json` yet, respecting any clear watermarks.
         """
         with self.state._lock:
             if self.state.migrated_from_memvid:
                 return
-            has_existing_state = bool(self.state.facts or self.state.hot_turns or self.state.profile.get("identity", {}).get("name"))
+            has_existing_state = bool(
+                self.state.facts
+                or self.state.hot_turns
+                or self.state.cleared_before
+                or self.state.profile.get("identity", {}).get("name")
+            )
             if has_existing_state:
                 self.state.migrated_from_memvid = True
                 self.state.mark_dirty(self._submit_bg)
@@ -1880,7 +2563,9 @@ class InfiniteMemoryEngine:
                 self.state.migrated_from_memvid = True
             return
 
-        counts, records = self.archive.scan_stats_and_records()
+        counts, records = self.archive.scan_stats_and_records(
+            cleared_before=self.state.get_cleared_before_snapshot()
+        )
         with self._stats_lock:
             self._stats_cache = counts
             self._stats_time = time.monotonic()
@@ -1894,6 +2579,8 @@ class InfiniteMemoryEngine:
             if not fd and uri and ({"user_fact", "conversation", "system_profile"} & tags):
                 batch, _ = self.archive.fetch_frames_batch([uri])
                 fd = batch.get(uri, {})
+            if _is_frame_deleted(fd):
+                continue
 
             meta = _decode_metadata(fd.get("extra_metadata"))
             if "system_profile" in tags:
@@ -1907,6 +2594,9 @@ class InfiniteMemoryEngine:
                     except Exception:
                         pass
             elif "user_fact" in tags:
+                ts = str(meta.get("timestamp") or fd.get("created_at") or _utc_now_iso())
+                if self.state.is_before_clear(USER_FACTS, ts):
+                    continue
                 fact_txt = str(meta.get("fact") or fd.get("text") or "").strip()
                 if fact_txt:
                     cat = str(meta.get("category") or "user_profile")
@@ -1921,13 +2611,17 @@ class InfiniteMemoryEngine:
                         "importance": float(meta.get("importance", 1.0)),
                         "confidence": float(meta.get("confidence", _default_confidence(src))),
                         "source": src,
-                        "timestamp": str(meta.get("timestamp") or fd.get("created_at") or _utc_now_iso()),
+                        "timestamp": ts,
                     }
                     with self.state._lock:
-                        if not any(existing["text"].lower() == fact_txt.lower() for existing in self.state.facts.values()):
+                        norm_new = _normalize_dedup_text(fact_txt)
+                        if not any(_normalize_dedup_text(existing["text"]) == norm_new for existing in self.state.facts.values()):
                             self.state.facts[fact_id] = frec
                     self.hot_index.upsert(fact_id, USER_FACTS, fact_txt, frec["timestamp"], frec)
             elif "conversation" in tags:
+                ts = str(meta.get("timestamp") or fd.get("created_at") or "")
+                if self.state.is_before_clear(CONVERSATIONS, ts):
+                    continue
                 u = str(meta.get("user_msg") or "").strip()
                 a = str(meta.get("assistant_msg") or "").strip()
                 if u:
@@ -1939,7 +2633,7 @@ class InfiniteMemoryEngine:
                             "user": u,
                             "assistant": a,
                             "tool": str(meta.get("tool") or "chat"),
-                            "timestamp": str(meta.get("timestamp") or fd.get("created_at") or ""),
+                            "timestamp": ts,
                             "importance": float(meta.get("importance", 1.0)),
                             "url": str(meta.get("url") or "") or None,
                         }
@@ -1969,20 +2663,25 @@ class InfiniteMemoryEngine:
                     },
                 )
             self.state.migrated_from_memvid = True
+        self.state.bump_version()
         self.state.mark_dirty(self._submit_bg)
 
     def init_engine(self, background: bool = True) -> None:
-        if self._initialized:
-            return
+        with self._init_lock:
+            if self._initialized:
+                return
 
         def _boot() -> None:
-            try:
-                self.archive.open()
-                self._migrate_legacy_capsule_if_needed()
-                self._initialized = True
-                self._auto_index_documents_if_empty()
-            except Exception as exc:
-                logger.error("[InfiniteMemory] Boot error: %s", exc)
+            with self._init_lock:
+                if self._initialized:
+                    return
+                try:
+                    self.archive.open()
+                    self._migrate_legacy_capsule_if_needed()
+                    self._initialized = True
+                    self._auto_index_documents_if_empty()
+                except Exception as exc:
+                    logger.error("[InfiniteMemory] Boot error: %s", exc)
 
         if background:
             self._submit_bg(_boot)
@@ -2031,6 +2730,7 @@ class InfiniteMemoryEngine:
             if clear_on_exit is not None:
                 self.state.settings["clear_on_exit"] = bool(clear_on_exit)
             updated = dict(self.state.settings)
+        self.state.bump_state_version()
         self.state.mark_dirty(self._submit_bg)
         return updated
 
@@ -2039,8 +2739,8 @@ class InfiniteMemoryEngine:
         Explicit user-triggered memory clearing.
         Scopes:
         - "session": clears only transient active PC state & topic focus (infinite history preserved)
-        - "conversations": clears conversation history from RAM + Memvid archive
-        - "facts": clears saved user facts from RAM + Memvid archive
+        - "conversations": clears ALL conversation history from RAM, state snapshot, and Memvid archive
+        - "facts": clears saved user facts from RAM, state snapshot, and Memvid archive
         - "documents" / "emails" / "calendar": clears that indexed collection from Memvid
         - "all": complete reset of all memory tiers and Memvid capsule
         """
@@ -2052,11 +2752,14 @@ class InfiniteMemoryEngine:
                 self.state.active_state = _default_active_state()
                 self.state.topic_weights.clear()
                 self.state.topic_display.clear()
+            self.state.bump_state_version()
             self.clear_search_cache()
             self.state.mark_dirty(self._submit_bg)
             return cleared
 
         if norm_scope == "conversations":
+            self._cancel_pending_consolidations()
+            cutoff = _utc_now_iso()
             with self.state._lock:
                 self.state.hot_turns.clear()
                 self.state.profile["recent_conversations"] = []
@@ -2064,34 +2767,47 @@ class InfiniteMemoryEngine:
                 self.state.topic_weights.clear()
                 self.state.topic_display.clear()
                 self.state.turn_counter = 0
+                self.state.cleared_before[CONVERSATIONS] = cutoff
             self.hot_index.clear_collection(CONVERSATIONS)
             cleared["removed"] = self.archive.remove_by_predicate("conversation", do_commit=True)
+            self.state.bump_state_version()
             self.clear_search_cache()
+            self.archive.clear_frame_cache()
             self._invalidate_stats()
             self.state.flush_now()
             return cleared
 
         if norm_scope == "facts":
+            self._cancel_pending_consolidations()
+            cutoff = _utc_now_iso()
             with self.state._lock:
                 self.state.facts.clear()
+                self.state.cleared_before[USER_FACTS] = cutoff
             self.hot_index.clear_collection(USER_FACTS)
             cleared["removed"] = self.archive.remove_by_predicate("user_fact", do_commit=True)
             self.state.bump_version()
             self.clear_search_cache()
+            self.archive.clear_frame_cache()
             self._invalidate_stats()
             self.state.flush_now()
             return cleared
 
         if norm_scope in (DOCUMENTS, EMAILS, CALENDAR):
             tag = COLLECTION_TAGS[norm_scope]
+            with self.state._lock:
+                self.state.cleared_before[norm_scope] = _utc_now_iso()
             cleared["removed"] = self.archive.remove_by_predicate(tag, do_commit=True)
             if norm_scope == DOCUMENTS:
                 self.archive._delete_file_hashes()
+            self.state.bump_state_version()
             self.clear_search_cache()
+            self.archive.clear_frame_cache()
             self._invalidate_stats()
+            self.state.flush_now()
             return cleared
 
         if norm_scope == "all":
+            self._cancel_pending_consolidations()
             with self.state._lock:
                 preserved_settings = dict(self.state.settings)
                 self.state.profile = _default_profile()
@@ -2100,6 +2816,7 @@ class InfiniteMemoryEngine:
                 self.state.hot_turns.clear()
                 self.state.topic_weights.clear()
                 self.state.topic_display.clear()
+                self.state.cleared_before.clear()
                 self.state.turn_counter = 0
                 self.state.settings = preserved_settings
                 self.state.migrated_from_memvid = True
@@ -2123,6 +2840,7 @@ class InfiniteMemoryEngine:
 
     def _invalidate_stats(self) -> None:
         with self._stats_lock:
+            self._stats_cache = None
             self._stats_time = 0.0
 
     def _bump_stat(self, collection: str, delta: int = 1) -> None:
@@ -2138,10 +2856,13 @@ class InfiniteMemoryEngine:
             if self._stats_cache is not None and (now - self._stats_time < 30.0):
                 return dict(self._stats_cache)
 
-        counts, _ = self.archive.scan_stats_and_records()
+        counts, _ = self.archive.scan_stats_and_records(
+            cleared_before=self.state.get_cleared_before_snapshot()
+        )
         with self.state._lock:
             counts[USER_FACTS] = max(counts.get(USER_FACTS, 0), len(self.state.facts))
             counts[CONVERSATIONS] = max(counts.get(CONVERSATIONS, 0), len(self.state.hot_turns))
+            counts["total"] = sum(counts.get(col, 0) for col in ALL_COLLECTIONS)
         with self._stats_lock:
             self._stats_cache = counts
             self._stats_time = now
@@ -2215,7 +2936,7 @@ class InfiniteMemoryEngine:
                         scored[low] = (norm_w, disp)
 
         if not scored:
-            active_state = self.get_active_state()
+            active_state = self.get_active_state(clean_expired=True)
             for candidate_src in (
                 (active_state.get("active_subject") or {}).get("name") or "",
                 os.path.splitext((active_state.get("active_file") or {}).get("name") or "")[0].replace("_", " ").replace("-", " "),
@@ -2236,7 +2957,19 @@ class InfiniteMemoryEngine:
         ][:3]
         return f"{clean} {' '.join(anchors)}".strip() if anchors else clean
 
-    # ── Conversations (Infinite Append + Instant RAM) ──────────
+    # ── Conversations (Infinite Append + Instant RAM + Native Consolidation) ──
+
+    def _should_update_active_subject(self, tool: str) -> bool:
+        with self.state._lock:
+            cur = self.state.active_state.get("active_subject")
+        if not isinstance(cur, dict) or not cur.get("name"):
+            return True
+        if tool == "chat":
+            return True
+        age = _parse_iso_age_seconds(cur.get("timestamp"))
+        if age is not None and age < self.cfg.tool_subject_guard_seconds:
+            return False
+        return True
 
     def add_conversation(
         self,
@@ -2249,6 +2982,7 @@ class InfiniteMemoryEngine:
         state_update: dict | None = None,
         importance: float = 1.0,
         url: str | None = None,
+        auto_consolidate: bool = True,
     ) -> str | None:
         if not user_msg or not user_msg.strip():
             return None
@@ -2260,7 +2994,10 @@ class InfiniteMemoryEngine:
         clean_u = _RX_SPACE.sub(" ", user_msg).strip()[:1200]
         clean_a = re.sub(r"[ \t]+", " ", assistant_msg or "").strip()[:1800]
         now_iso = _utc_now_iso()
-        eff_imp = round(max(min(1.0, importance * 0.65), min(0.95, 0.45 + ((len(clean_u) + len(clean_a)) / 600.0) * 0.50)), 2)
+        eff_imp = round(
+            max(min(1.0, importance * 0.65), min(0.95, 0.45 + ((len(clean_u) + len(clean_a)) / 600.0) * 0.50)),
+            2,
+        )
 
         turn_id = uuid.uuid4().hex
         with self.state._lock:
@@ -2307,11 +3044,12 @@ class InfiniteMemoryEngine:
 
         salient = self.stats.salient_terms(f"{clean_u} {clean_a[:400]}", max_terms=6)
         self._update_topics(salient, eff_imp)
-        if salient:
+        if salient and self._should_update_active_subject(tool):
             self.update_active_state("active_subject", {"name": " ".join(salient[:4]), "category": tool, "url": url or ""})
         if url:
             self.update_active_state("last_link", {"url": url, "title": clean_a[:80], "tool": tool})
 
+        self.state.bump_state_version()
         self.clear_search_cache()
         self._bump_stat(CONVERSATIONS, 1)
 
@@ -2319,11 +3057,15 @@ class InfiniteMemoryEngine:
             self.state.mark_dirty(self._submit_bg)
 
             def _bind_frame_id(fid: Any) -> None:
+                updated = False
                 with self.state._lock:
                     for item in reversed(self.state.hot_turns):
                         if item.get("id") == turn_id:
                             item["frame_id"] = str(fid)
+                            updated = True
                             break
+                if updated:
+                    self.state.mark_dirty(self._submit_bg)
 
             meta: dict[str, Any] = {
                 "record_id": turn_id,
@@ -2349,6 +3091,8 @@ class InfiniteMemoryEngine:
 
         if remember and remember.strip():
             self.extract_profile_updates(clean_u, remember=remember)
+        elif auto_consolidate and settings.get("infinite_memory", True) and settings.get("persist_facts", True):
+            self._enqueue_consolidation(clean_u, clean_a)
 
         return turn_id
 
@@ -2382,6 +3126,7 @@ class InfiniteMemoryEngine:
             )
 
         if found_hot or removed_disk:
+            self.state.bump_state_version()
             self.clear_search_cache()
             self._invalidate_stats()
             self.state.mark_dirty(self._submit_bg)
@@ -2398,15 +3143,21 @@ class InfiniteMemoryEngine:
         if offset == 0 and len(hot) >= limit:
             return hot[-limit:]
 
-        # Pull full infinite conversation timeline from Memvid when caller asks beyond hot RAM window
-        _, records = self.archive.scan_stats_and_records()
+        _, records = self.archive.scan_stats_and_records(
+            cleared_before=self.state.get_cleared_before_snapshot()
+        )
         conv_uris = [r["uri"] for r in records if "conversation" in r["tags"] and r.get("uri")]
         frames, _ = self.archive.fetch_frames_batch(conv_uris)
 
         merged: dict[str, dict[str, Any]] = {}
         for uri in conv_uris:
             fd = frames.get(uri) or {}
+            if _is_frame_deleted(fd):
+                continue
             meta = _decode_metadata(fd.get("extra_metadata"))
+            ts = str(meta.get("timestamp") or fd.get("created_at") or "")
+            if self.state.is_before_clear(CONVERSATIONS, ts):
+                continue
             u = str(meta.get("user_msg") or "").strip()
             if not u:
                 continue
@@ -2416,7 +3167,7 @@ class InfiniteMemoryEngine:
                 "user": u,
                 "assistant": str(meta.get("assistant_msg") or "").strip(),
                 "tool": str(meta.get("tool") or "chat"),
-                "timestamp": str(meta.get("timestamp") or fd.get("created_at") or ""),
+                "timestamp": ts,
                 "importance": float(meta.get("importance", 1.0)),
                 "url": meta.get("url") or None,
             }
@@ -2466,15 +3217,39 @@ class InfiniteMemoryEngine:
         if not fact or len(fact.strip()) < 3:
             return None
         clean = fact.strip()
+        norm_clean = _normalize_dedup_text(clean)
+        clean_toks = set(_tokenize(clean))
         norm_src = _normalize_source_label(source, category)
         eff_conf = round(max(0.05, min(1.0, float(confidence if confidence is not None else _default_confidence(norm_src)))), 2)
         eff_imp = round(max(0.1, min(1.0, float(importance))), 2)
         now_iso = _utc_now_iso()
 
+        near_dup_id: str | None = None
         with self.state._lock:
-            for existing in self.state.facts.values():
-                if existing["text"].lower() == clean.lower():
+            for fid, existing in self.state.facts.items():
+                ex_norm = _normalize_dedup_text(existing["text"])
+                if ex_norm == norm_clean:
                     return "existing"
+                if clean_toks:
+                    ex_toks = set(_tokenize(existing["text"]))
+                    if ex_toks:
+                        jaccard = len(clean_toks & ex_toks) / max(1, len(clean_toks | ex_toks))
+                        if jaccard >= self.cfg.fact_dedup_jaccard:
+                            near_dup_id = fid
+                            break
+
+        if near_dup_id is not None:
+            self.update_user_memory(
+                near_dup_id,
+                text=clean,
+                category=category,
+                confidence=eff_conf,
+                source=norm_src,
+                importance=eff_imp,
+            )
+            return near_dup_id
+
+        with self.state._lock:
             settings = dict(self.state.settings)
             fact_id = uuid.uuid4().hex
             record = {
@@ -2499,9 +3274,13 @@ class InfiniteMemoryEngine:
             self.state.mark_dirty(self._submit_bg)
 
             def _bind_fid(fid: Any) -> None:
+                updated = False
                 with self.state._lock:
                     if fact_id in self.state.facts:
                         self.state.facts[fact_id]["frame_id"] = str(fid)
+                        updated = True
+                if updated:
+                    self.state.mark_dirty(self._submit_bg)
 
             self.archive.enqueue_put(
                 title=f"Memory: {category}",
@@ -2567,7 +3346,7 @@ class InfiniteMemoryEngine:
             new_src = _normalize_source_label(source if source is not None else old.get("source"), new_cat)
             new_conf = round(max(0.05, min(1.0, float(confidence if confidence is not None else old.get("confidence", 0.95)))), 2)
             new_imp = round(max(0.1, min(1.0, float(importance if importance is not None else old.get("importance", 1.0)))), 2)
-            ts = old.get("timestamp") or _utc_now_iso()
+            ts = _utc_now_iso()
 
             updated = {
                 "id": mid,
@@ -2594,9 +3373,13 @@ class InfiniteMemoryEngine:
             )
 
         def _bind_new_fid(fid: Any) -> None:
+            saved = False
             with self.state._lock:
                 if mid in self.state.facts:
                     self.state.facts[mid]["frame_id"] = str(fid)
+                    saved = True
+            if saved:
+                self.state.mark_dirty(self._submit_bg)
 
         self.archive.enqueue_put(
             title=f"Memory: {new_cat}",
@@ -2669,11 +3452,18 @@ class InfiniteMemoryEngine:
 
     def save_profile(self, profile: dict[str, Any]) -> None:
         with self.state._lock:
+            cur_stats = dict(self.state.profile.get("stats") or {})
+            new_stats = dict(profile.get("stats") or {})
+            merged_stats = {**cur_stats, **new_stats}
+            merged_stats["total_interactions"] = max(
+                int(cur_stats.get("total_interactions") or 0),
+                int(new_stats.get("total_interactions") or 0),
+            )
             self.state.profile = {
                 "identity": dict(profile.get("identity") or {}),
                 "ui_settings": dict(profile.get("ui_settings") or {}),
                 "preferences": dict(profile.get("preferences") or {}),
-                "stats": dict(profile.get("stats") or {}),
+                "stats": merged_stats,
                 "recent_conversations": [dict(c) for c in (profile.get("recent_conversations") or [])],
             }
         self.state.bump_version()
@@ -2687,19 +3477,22 @@ class InfiniteMemoryEngine:
 
         if isinstance(profile_updates, dict):
             if name := str(profile_updates.get("name") or "").strip():
-                identity["name"] = name
-                self.add_user_fact(f"User's name is {name}", category="identity", importance=0.95, source="user-stated")
-                changed = True
+                if identity.get("name") != name:
+                    identity["name"] = name
+                    self.add_user_fact(f"User's name is {name}", category="identity", importance=0.95, source="user-stated")
+                    changed = True
             if role := str(profile_updates.get("role") or "").strip():
-                identity["role"] = role
-                self.add_user_fact(f"User's role is {role}", category="identity", importance=0.90, source="user-stated")
-                changed = True
+                if identity.get("role") != role:
+                    identity["role"] = role
+                    self.add_user_fact(f"User's role is {role}", category="identity", importance=0.90, source="user-stated")
+                    changed = True
             if city := str(profile_updates.get("city") or profile_updates.get("favorite_city") or "").strip():
-                preferences["favorite_city"] = city
-                self.add_user_fact(f"User lives in {city}", category="preference", importance=0.85, source="user-stated")
-                changed = True
+                if preferences.get("favorite_city") != city:
+                    preferences["favorite_city"] = city
+                    self.add_user_fact(f"User lives in {city}", category="preference", importance=0.85, source="user-stated")
+                    changed = True
             for k, v in (profile_updates.get("preferences") or {}).items():
-                if k and v is not None:
+                if k and v is not None and preferences.get(str(k)) != v:
                     preferences[str(k)] = v
                     changed = True
 
@@ -2711,9 +3504,22 @@ class InfiniteMemoryEngine:
             self.save_profile(profile)
 
     def get_active_state(self, clean_expired: bool = False) -> dict[str, Any]:
-        # Active state persists across restarts in infinite mode unless user explicitly clears session
         with self.state._lock:
-            return copy.deepcopy(self.state.active_state)
+            snapshot = copy.deepcopy(self.state.active_state)
+        if not clean_expired:
+            return snapshot
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        ttl = self.cfg.active_state_ttl_seconds
+        cleaned: dict[str, Any] = {}
+        for slot, val in snapshot.items():
+            if isinstance(val, dict) and val.get("timestamp"):
+                age = _parse_iso_age_seconds(val.get("timestamp"), now=now)
+                if age is not None and age > ttl:
+                    cleaned[slot] = None if slot == "current_media" else {k: (None if k == "timestamp" else "") for k in val}
+                    continue
+            cleaned[slot] = val
+        return cleaned
 
     def update_active_state(self, slot: str, data: dict | list | None) -> None:
         if not slot:
@@ -2736,19 +3542,34 @@ class InfiniteMemoryEngine:
                 if slot_val:
                     slot_val["timestamp"] = _utc_now_iso()
                     self.state.active_state[slot] = slot_val
+        self.state.bump_state_version()
         self.state.mark_dirty(self._submit_bg)
 
     # ── Hybrid Infinite Search (RAM BM25+ + Memvid Tantivy + RRF + MMR) ──
 
-    def _episodic_recent_turns(self, q_norm: str, limit: int, exclude_keys: set[str]) -> list[dict[str, Any]]:
-        turns = self.get_recent_conversations(max(limit + 2, 8))
+    def _episodic_recent_turns(
+        self,
+        q_norm: str,
+        limit: int,
+        exclude_keys: set[str],
+        exclude_turn_ids: set[str] | None = None,
+        exclude_user_msgs: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        turns = self.get_recent_conversations(max(limit + 6, 12))
         out: list[dict[str, Any]] = []
         now = datetime.datetime.now(datetime.timezone.utc)
+        excl_ids = exclude_turn_ids or set()
+        excl_msgs = exclude_user_msgs or set()
 
         for rev_idx, t in enumerate(reversed(turns)):
+            tid = str(t.get("id") or "")
+            if tid and tid in excl_ids:
+                continue
             u = str(t.get("user") or "").strip()
             a = str(t.get("assistant") or "").strip()
             u_norm = _RX_SPACE.sub(" ", u).strip().lower()
+            if excl_msgs and u_norm in excl_msgs:
+                continue
             if q_norm and u_norm == q_norm and rev_idx == 0:
                 continue
             dedup = f"conv::{u_norm[:160]}::{_RX_SPACE.sub(' ', a).strip().lower()[:120]}"
@@ -2756,10 +3577,14 @@ class InfiniteMemoryEngine:
                 continue
             age = _human_age(t.get("timestamp"), now=now)
             score = round(max(0.46, 0.64 - 0.025 * len(out)), 4)
-            text = f"[Recent Turn #{t.get('seq', 0)} ({age})]\nUser: {u}\nAssistant: {a}" if a else f"[Recent Turn #{t.get('seq', 0)} ({age})]\nUser: {u}"
+            text = (
+                f"[Recent Turn #{t.get('seq', 0)} ({age})]\nUser: {u}\nAssistant: {a}"
+                if a
+                else f"[Recent Turn #{t.get('seq', 0)} ({age})]\nUser: {u}"
+            )
             out.append(
                 {
-                    "id": str(t.get("id") or ""),
+                    "id": tid,
                     "text": text,
                     "source": CONVERSATIONS,
                     "score": score,
@@ -2768,7 +3593,7 @@ class InfiniteMemoryEngine:
                     "salient_coverage": 0.0,
                     "phrase_bonus": 0.0,
                     "metadata": {
-                        "id": t.get("id", ""),
+                        "id": tid,
                         "user_msg": u,
                         "assistant_msg": a,
                         "tool": t.get("tool", "chat"),
@@ -2830,6 +3655,9 @@ class InfiniteMemoryEngine:
         metadata_filter: dict | None = None,
         conversation_history: list | None = None,
         skip_rag: bool = False,
+        exclude_turn_ids: set[str] | None = None,
+        exclude_user_msgs: set[str] | None = None,
+        include_episodic_fallback: bool = True,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         if skip_rag or not query or not query.strip() or _is_trivial_utterance(query):
@@ -2842,7 +3670,6 @@ class InfiniteMemoryEngine:
             elif query_type in ("document_qa", "document", "file"):
                 target_collections = [DOCUMENTS]
             else:
-                # Infinite memory: always consider facts, past conversations, and documents
                 target_collections = [DOCUMENTS, USER_FACTS, CONVERSATIONS]
         elif CONVERSATIONS in target_collections and query_type != "auto":
             explicit_memory = True
@@ -2853,6 +3680,9 @@ class InfiniteMemoryEngine:
         effective_q = self.resolve_query(query, conversation_history)
         is_followup = effective_q != query.strip()
 
+        excl_ids = set(exclude_turn_ids or ())
+        excl_msgs = {_RX_SPACE.sub(" ", m).strip().lower() for m in (exclude_user_msgs or ()) if m and m.strip()}
+
         meta_sig = json.dumps(metadata_filter, sort_keys=True) if metadata_filter else ""
         cache_key = (
             query.strip().lower(),
@@ -2860,7 +3690,10 @@ class InfiniteMemoryEngine:
             tuple(sorted(target_collections)),
             top_k,
             explicit_memory,
+            include_episodic_fallback,
             meta_sig,
+            tuple(sorted(excl_ids)),
+            tuple(sorted(excl_msgs)),
         )
         now = time.monotonic()
         with self._search_cache_lock:
@@ -2885,6 +3718,8 @@ class InfiniteMemoryEngine:
                 top_k=max(top_k * 2, 10),
                 metadata_filter=metadata_filter,
                 recency_weight=self.cfg.recency_tiebreak_weight,
+                exclude_turn_ids=excl_ids,
+                exclude_user_msgs=excl_msgs,
             )
             for hit in ram_hits:
                 key = self._dedup_key(hit)
@@ -2892,9 +3727,10 @@ class InfiniteMemoryEngine:
                 if prev is None or hit["score"] > prev["score"]:
                     merged[key] = hit
 
-        # Tier 2: Infinite Deep Archive via Memvid Rust Tantivy (NEVER skips past sessions)
+        # Tier 2: Infinite Deep Archive via Memvid Rust Tantivy (enforces clear watermarks & deleted guards)
         disk_collections = [c for c in target_collections if c in COLLECTION_TAGS]
         disk_tags = {COLLECTION_TAGS[c] for c in disk_collections}
+        cleared_snap = self.state.get_cleared_before_snapshot()
         lock_missed = False
 
         if disk_tags:
@@ -2914,6 +3750,8 @@ class InfiniteMemoryEngine:
             need_uris: list[str] = []
 
             for hit in raw_hits:
+                if _is_frame_deleted(hit):
+                    continue
                 raw_tags = set(hit.get("tags") or [])
                 if raw_tags and not (raw_tags & disk_tags):
                     continue
@@ -2938,7 +3776,7 @@ class InfiniteMemoryEngine:
 
                 prelim.append((hit, raw_tags, txt, lex, sal, phr))
                 uri = hit.get("uri")
-                if uri and (not hit.get("extra_metadata") or not raw_tags):
+                if uri and (not hit.get("extra_metadata") or not raw_tags or bool(cleared_snap)):
                     need_uris.append(uri)
 
             frames, frame_miss = self.archive.fetch_frames_batch(need_uris)
@@ -2947,18 +3785,40 @@ class InfiniteMemoryEngine:
             for rank_idx, (hit, raw_tags, txt, lex, sal, phr) in enumerate(prelim):
                 uri = hit.get("uri")
                 fd = frames.get(uri, {}) if uri else {}
-                resolved_tags = raw_tags or set(fd.get("tags") or [])
-                matched_tags = resolved_tags & disk_tags
-                if not matched_tags:
+                if _is_frame_deleted(fd):
+                    continue
+                # If we asked Memvid for this frame and it no longer exists, skip it
+                if uri and uri in need_uris and not fd and not frame_miss:
                     continue
 
-                tag = next(iter(matched_tags))
-                col = TAG_TO_COLLECTION[tag]
+                resolved_tags = raw_tags or set(fd.get("tags") or [])
+                matched_tags = resolved_tags & disk_tags
                 meta = _decode_metadata(hit.get("extra_metadata") or fd.get("extra_metadata"))
+                if not matched_tags:
+                    rec_type = str(meta.get("record_type") or "")
+                    if rec_type in disk_collections:
+                        col = rec_type
+                    else:
+                        continue
+                else:
+                    tag = next(iter(matched_tags))
+                    col = TAG_TO_COLLECTION[tag]
+
+                frame_ts = str(meta.get("timestamp") or fd.get("created_at") or hit.get("created_at") or "")
+                if self.state.is_before_clear(col, frame_ts):
+                    continue
+
                 if metadata_filter and not _match_metadata_filter(meta, metadata_filter):
                     continue
                 if col == DOCUMENTS and _is_excluded_project_path(meta.get("filepath")):
                     continue
+                if col == CONVERSATIONS:
+                    rid = str(meta.get("record_id") or "")
+                    if rid and rid in excl_ids:
+                        continue
+                    u_norm = _RX_SPACE.sub(" ", str(meta.get("user_msg") or "")).strip().lower()
+                    if u_norm and u_norm in excl_msgs:
+                        continue
 
                 raw_bm25 = float(hit.get("score") or 0.0)
                 bm25_norm = raw_bm25 / (raw_bm25 + 2.0)
@@ -2969,8 +3829,8 @@ class InfiniteMemoryEngine:
                 score = round(min(1.0, max(0.0, combined)), 4)
 
                 meta["memory_tier"] = "infinite_archive"
-                if meta.get("timestamp"):
-                    meta["relative_age"] = _human_age(meta.get("timestamp"))
+                if frame_ts:
+                    meta["relative_age"] = _human_age(frame_ts)
 
                 cand = {
                     "id": str(meta.get("record_id") or uri or ""),
@@ -2988,11 +3848,10 @@ class InfiniteMemoryEngine:
                 if prev is None:
                     merged[key] = cand
                 else:
-                    # Reciprocal rank consensus boost when both RAM and Deep Archive agree
                     merged[key]["score"] = round(min(1.0, max(prev["score"], cand["score"]) + 0.03), 4)
 
-        # Episodic continuity turns when memory is explicitly queried or on follow-ups
-        if CONVERSATIONS in target_collections and (explicit_memory or is_followup):
+        # Episodic continuity turns only when explicitly requested and not suppressed
+        if include_episodic_fallback and CONVERSATIONS in target_collections and (explicit_memory or is_followup):
             strong_conv = sum(
                 1
                 for item in merged.values()
@@ -3000,7 +3859,13 @@ class InfiniteMemoryEngine:
             )
             budget = max(top_k, 5) if strong_conv == 0 else min(2, max(0, top_k - strong_conv))
             if budget > 0:
-                episodic = self._episodic_recent_turns(q_profile["norm"], limit=budget, exclude_keys=set(merged.keys()))
+                episodic = self._episodic_recent_turns(
+                    q_profile["norm"],
+                    limit=budget,
+                    exclude_keys=set(merged.keys()),
+                    exclude_turn_ids=excl_ids,
+                    exclude_user_msgs=excl_msgs,
+                )
                 for ep in episodic:
                     merged[self._dedup_key(ep)] = ep
 
@@ -3015,7 +3880,7 @@ class InfiniteMemoryEngine:
 
         return final
 
-    # ── Grounding Gatekeeper & Prompt Builders ─────────────────
+    # ── Grounding Gatekeeper & Native Memory Context Builder ───
 
     def is_grounded(self, result: dict[str, Any], floor: float = 0.34) -> bool:
         score = float(result.get("score") or 0.0)
@@ -3037,6 +3902,108 @@ class InfiniteMemoryEngine:
         if src == CALENDAR:
             return score >= max(floor, self.cfg.cal_ground_score) and lex >= 0.26 and sal >= 0.45
         return score >= max(floor, 0.36) and lex >= 0.24
+
+    def build_native_memory_context(
+        self,
+        query: str,
+        conversation_history: list[dict[str, Any]] | None = None,
+        max_facts: int | None = None,
+        max_recalled: int = 4,
+        max_chars: int = 2400,
+    ) -> str:
+        """
+        Builds Amigo's unified native memory block for direct injection into every turn:
+        1. Structured profile + durable user facts (permanent personal memory).
+        2. Grounded, deduplicated cross-session recall (relevant older facts and past
+           conversations NOT already present in the active chat history window).
+        """
+        profile = self.load_profile()
+        fact_lines: list[str] = []
+        seen_facts: set[str] = set()
+        used = 0
+
+        def _append_fact(line: str, raw_key: str) -> bool:
+            nonlocal used
+            norm = _normalize_dedup_text(raw_key)
+            if not norm or norm in seen_facts:
+                return False
+            if used + len(line) + 2 > max_chars:
+                return False
+            seen_facts.add(norm)
+            fact_lines.append(line)
+            used += len(line) + 2
+            return True
+
+        ident = profile.get("identity") or {}
+        prefs = profile.get("preferences") or {}
+        if name := str(ident.get("name") or "").strip():
+            _append_fact(f"- Name: {name}", f"user's name is {name}")
+            seen_facts.add(_normalize_dedup_text(name))
+        if role := str(ident.get("role") or "").strip():
+            _append_fact(f"- Role: {role}", f"user's role is {role}")
+        if city := str(prefs.get("favorite_city") or "").strip():
+            _append_fact(f"- Location: {city}", f"user lives in {city}")
+
+        cap = max_facts if max_facts is not None else self.cfg.profile_max_facts
+        for mem in self.list_user_memories()[:cap]:
+            txt = str(mem.get("text") or "").strip()
+            if txt:
+                _append_fact(f"- {txt}", txt)
+
+        history = conversation_history if conversation_history is not None else self.get_recent_conversations(8)
+        excl_ids: set[str] = set()
+        excl_msgs: set[str] = set()
+        for turn in history:
+            if not isinstance(turn, dict):
+                continue
+            tid = str(turn.get("id") or "").strip()
+            if tid:
+                excl_ids.add(tid)
+            u_txt = str(turn.get("user") or turn.get("user_query") or turn.get("query") or "").strip()
+            if u_txt:
+                excl_msgs.add(_RX_SPACE.sub(" ", u_txt).strip().lower())
+
+        recalled_conv_lines: list[str] = []
+        q_clean = (query or "").strip()
+        if q_clean and not _is_trivial_utterance(q_clean):
+            hits = self.search(
+                q_clean,
+                target_collections=[USER_FACTS, CONVERSATIONS],
+                top_k=max(max_recalled + 4, 8),
+                query_type="memory",
+                conversation_history=history,
+                exclude_turn_ids=excl_ids,
+                exclude_user_msgs=excl_msgs,
+                include_episodic_fallback=False,
+            )
+            for hit in hits:
+                if not self.is_grounded(hit, floor=0.34):
+                    continue
+                src = hit.get("source")
+                txt = str(hit.get("text") or "").strip()
+                if not txt:
+                    continue
+                if src == USER_FACTS:
+                    _append_fact(f"- {txt}", txt)
+                elif src == CONVERSATIONS and len(recalled_conv_lines) < max_recalled:
+                    meta = hit.get("metadata") or {}
+                    age = meta.get("relative_age") or _human_age(meta.get("timestamp"))
+                    snippet = txt[:320].replace("\n", " | ")
+                    line = f"- [{age}] {snippet}"
+                    if used + len(line) + 2 <= max_chars:
+                        recalled_conv_lines.append(line)
+                        used += len(line) + 2
+
+        if not fact_lines and not recalled_conv_lines:
+            return ""
+
+        sections: list[str] = []
+        if fact_lines:
+            sections.append("Known About User:\n" + "\n".join(fact_lines))
+        if recalled_conv_lines:
+            sections.append("Relevant Past Conversations:\n" + "\n".join(recalled_conv_lines))
+
+        return "<native_memory>\n" + "\n\n".join(sections) + "\n</native_memory>"
 
     def build_rag_context(
         self,
@@ -3101,7 +4068,7 @@ class InfiniteMemoryEngine:
                 parts.append(label)
                 used += len(label)
 
-        active_fp = str((self.get_active_state().get("active_file") or {}).get("path") or "")
+        active_fp = str((self.get_active_state(clean_expired=True).get("active_file") or {}).get("path") or "")
         if not any("[From document" in p for p in parts) and active_fp and os.path.exists(active_fp) and is_followup:
             fctx = self.build_file_context(active_fp, resolved, max_chars=max(400, max_chars - used))
             if fctx:
@@ -3112,7 +4079,7 @@ class InfiniteMemoryEngine:
 
         return (
             "<supplementary_context>\n"
-            "Verified passages from the user's Infinite Memory and local Memvid records:\n"
+            "Verified passages from local records:\n"
             "- Use ONLY passages that directly answer the user's question and entity.\n"
             "- Do not blend details from unrelated memories or documents.\n"
             "- Preserve exact dates, numbers, codes, and names.\n"
@@ -3301,6 +4268,7 @@ class InfiniteMemoryEngine:
                 "file_type": os.path.splitext(filename)[1].lower(),
                 "chunk_index": chunk_index,
                 "total_chunks": total_chunks,
+                "timestamp": _utc_now_iso(),
             },
             do_commit=commit_now,
         )
@@ -3367,11 +4335,12 @@ class InfiniteMemoryEngine:
                 "date": date,
                 "is_read": is_read,
                 "folder": folder,
+                "timestamp": _utc_now_iso(),
             },
         )
         self.stats.observe(_tokenize(body))
         self._bump_stat(EMAILS, 1)
-        self.state.bump_version()
+        self.state.bump_state_version()
         self.clear_search_cache()
 
     def index_calendar_event(
@@ -3397,23 +4366,36 @@ class InfiniteMemoryEngine:
                 "start": start,
                 "end": end,
                 "location": (location or "")[:200],
+                "timestamp": _utc_now_iso(),
             },
         )
         self.stats.observe(_tokenize(text))
         self._bump_stat(CALENDAR, 1)
-        self.state.bump_version()
+        self.state.bump_state_version()
         self.clear_search_cache()
 
     # ── Clean Shutdown ─────────────────────────────────────────
 
     def shutdown(self) -> None:
         with self._exec_lock:
-            if not self._shutdown:
-                self._shutdown = True
-                try:
-                    self._executor.shutdown(wait=True, cancel_futures=False)
-                except Exception:
-                    pass
+            self._shutdown = True
+
+        with self._consolidation_lock:
+            c_started = self._consolidation_started
+            c_thread = self._consolidation_thread
+        if c_started:
+            try:
+                self._consolidation_q.put_nowait(None)
+            except queue.Full:
+                pass
+            if c_thread is not None and c_thread.is_alive():
+                c_thread.join(timeout=2.0)
+
+        with self._exec_lock:
+            try:
+                self._executor.shutdown(wait=True, cancel_futures=False)
+            except Exception:
+                pass
 
         settings = self.get_memory_settings()
         if settings.get("clear_on_exit", False):
@@ -3478,6 +4460,37 @@ def get_index_stats() -> dict[str, int]:
     return _engine.get_stats()
 
 
+# ── Native Memory Hooks ────────────────────────────────────────
+
+def register_memory_llm(fn: Callable[..., str] | None) -> None:
+    _engine.register_memory_llm(fn)
+
+
+def consolidate_turn_memory(
+    user_msg: str,
+    assistant_msg: str = "",
+    *,
+    non_blocking: bool = False,
+) -> dict[str, int]:
+    return _engine.consolidate_turn_memory(user_msg, assistant_msg, non_blocking=non_blocking)
+
+
+def build_native_memory_context(
+    query: str,
+    conversation_history: list[dict[str, Any]] | None = None,
+    max_facts: int | None = None,
+    max_recalled: int = 4,
+    max_chars: int = 2400,
+) -> str:
+    return _engine.build_native_memory_context(
+        query=query,
+        conversation_history=conversation_history,
+        max_facts=max_facts,
+        max_recalled=max_recalled,
+        max_chars=max_chars,
+    )
+
+
 # ── User Choice & Granular Memory Controls ─────────────────────
 
 def get_memory_settings() -> dict[str, Any]:
@@ -3527,6 +4540,7 @@ def add_conversation(
     state_update: dict | None = None,
     importance: float = 1.0,
     url: str | None = None,
+    auto_consolidate: bool = True,
 ) -> str | None:
     return _engine.add_conversation(
         user_msg=user_msg,
@@ -3538,6 +4552,7 @@ def add_conversation(
         state_update=state_update,
         importance=importance,
         url=url,
+        auto_consolidate=auto_consolidate,
     )
 
 
@@ -3662,6 +4677,10 @@ def get_profile_version() -> int:
     return _engine.state.version
 
 
+def get_state_version() -> int:
+    return _engine.state.state_version
+
+
 def extract_user_profile_updates(user_query: str, remember: str = "", profile_updates: dict | None = None) -> None:
     _engine.extract_profile_updates(user_query=user_query, remember=remember, profile_updates=profile_updates)
 
@@ -3673,21 +4692,25 @@ def get_user_profile_prompt(query: str = "", semantic_search: bool = True, max_f
 
     if name := (profile.get("identity") or {}).get("name"):
         parts.append(f"User's name: {name}.")
+    if role := (profile.get("identity") or {}).get("role"):
+        parts.append(f"User's role: {role}.")
     if city := (profile.get("preferences") or {}).get("favorite_city"):
         parts.append(f"User's location: {city}.")
 
-    cap = max_facts if max_facts is not None else _read_env_int("AMIGO_PROFILE_MAX_FACTS", 20, floor=1)
+    cap = max_facts if max_facts is not None else CONFIG.profile_max_facts
     for mem in _engine.list_user_memories()[:cap]:
         txt = str(mem.get("text") or "").strip()
-        if txt and txt.lower() not in seen:
-            seen.add(txt.lower())
+        norm = _normalize_dedup_text(txt)
+        if txt and norm not in seen:
+            seen.add(norm)
             parts.append(f"Saved user fact: {txt}")
 
     if semantic_search and query and not _is_trivial_utterance(query):
         for hit in _engine.search(query, target_collections=[USER_FACTS], top_k=4):
             txt = str(hit.get("text") or "").strip()
-            if txt and txt.lower() not in seen and _engine.is_grounded(hit, floor=0.40):
-                seen.add(txt.lower())
+            norm = _normalize_dedup_text(txt)
+            if txt and norm not in seen and _engine.is_grounded(hit, floor=0.40):
+                seen.add(norm)
                 parts.append(f"Relevant user memory: {txt}")
 
     if not parts:
@@ -3709,7 +4732,7 @@ def update_active_state(slot: str, data: dict | list | None) -> None:
 
 
 def get_active_context_prompt() -> str:
-    state = _engine.get_active_state()
+    state = _engine.get_active_state(clean_expired=True)
     parts: list[str] = []
     if isinstance(link := state.get("last_link"), dict) and (u := link.get("url")):
         parts.append(f"Active Link: {u} ({link.get('title') or 'Link'})")
@@ -3751,6 +4774,9 @@ def search(
     metadata_filter: dict | None = None,
     conversation_history: list | None = None,
     skip_rag: bool = False,
+    exclude_turn_ids: set[str] | None = None,
+    exclude_user_msgs: set[str] | None = None,
+    include_episodic_fallback: bool = True,
     **kwargs: Any,
 ) -> list[dict[str, Any]]:
     return _engine.search(
@@ -3761,6 +4787,9 @@ def search(
         metadata_filter=metadata_filter,
         conversation_history=conversation_history,
         skip_rag=skip_rag,
+        exclude_turn_ids=exclude_turn_ids,
+        exclude_user_msgs=exclude_user_msgs,
+        include_episodic_fallback=include_episodic_fallback,
         **kwargs,
     )
 

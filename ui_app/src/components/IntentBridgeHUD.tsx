@@ -1,5 +1,5 @@
-import React, { useRef, useEffect } from "react";
-import { motion } from "motion/react";
+import React, { useRef, useEffect, useState, useMemo } from "react";
+import { motion, AnimatePresence } from "motion/react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   AiBrain01Icon,
@@ -39,315 +39,240 @@ export const NON_ACTION_INTENTS = new Set([
   "unknown",
 ]);
 
-// Generalized Action Intent Detection
 export function isActionIntent(_text: string, intent?: string): boolean {
   if (intent !== undefined && intent !== null && intent.trim() !== "") {
     return !NON_ACTION_INTENTS.has(intent.toLowerCase().trim());
   }
-
   return false;
 }
 
-interface ActionVisualInfo {
-  name: string;
-  category: string;
-  actionVerb: string;
-  completedText: string;
-  icon: any;
-  accentColor: string;
-  glowColor: string;
-}
+type ExecutionPhase = "running" | "success" | "warning" | "error" | "offline";
+
+const AUTO_DISMISS_MS = 6500;
+const MAX_CHIP_CHARS = 32;
 
 const SENSITIVE_KEY_PATTERN =
   /(?:key|token|auth|secret|pass|cred|bearer|hash|salt|jwt|session|cookie|private)/i;
 
-function extractDynamicParam(
-  params?: Record<string, any>,
-  prompt?: string
-): string {
-  if (params && typeof params === "object") {
-    const candidateKeys = [
-      "query",
-      "q",
-      "song",
-      "video",
-      "app_name",
-      "application",
-      "app",
-      "city",
-      "location",
-      "target",
-      "task",
-      "action",
-      "command",
-      "recipient",
-      "to",
-      "subject",
-      "file",
-      "filename",
-      "path",
-      "title",
-      "url",
-      "text",
-      "message",
-    ];
-    for (const key of candidateKeys) {
-      if (SENSITIVE_KEY_PATTERN.test(key)) continue;
-      const val = params[key];
-      if (typeof val === "string" && val.trim()) {
-        const trimmed = val.trim();
-        return trimmed.length > 34 ? trimmed.slice(0, 32) + "..." : trimmed;
-      }
-    }
-    for (const [key, val] of Object.entries(params)) {
-      if (SENSITIVE_KEY_PATTERN.test(key) || key.startsWith("_")) continue;
-      if (typeof val === "string" && val.trim()) {
-        const trimmed = val.trim();
-        return trimmed.length > 34 ? trimmed.slice(0, 32) + "..." : trimmed;
-      }
-    }
-  }
+const INTERNAL_META_KEYS = new Set([
+  "label",
+  "detail",
+  "tool",
+  "intent",
+  "status",
+  "confirmed",
+  "card_type",
+  "request_id",
+  "duration_ms",
+  "original_prompt",
+  "requires_confirmation",
+  "requires_clarification",
+  "silent",
+  "skip_naturalize",
+]);
 
-  // Fallback: extract target directly from prompt
-  if (prompt && prompt.trim()) {
-    const clean = prompt.trim().replace(/[.!?]+$/, "");
-    const match = clean.match(
-      /^(?:open|launch|start|run|play|search\s+for|find)\s+(.+)$/i
-    );
-    if (match && match[1]) {
-      const target = match[1].trim();
-      return target.length > 34 ? target.slice(0, 32) + "..." : target;
-    }
-  }
-
-  return "";
-}
-
-function formatIntentName(raw: string): string {
-  if (!raw) return "Agentic Tool";
+/** Tokenize snake_case, kebab-case, dot.case, and camelCase identifiers into lowercase terms. */
+function tokenizeIdentifier(raw: string): string[] {
+  if (!raw) return [];
   return raw
-    .replace(/[_\-.]+/g, " ")
-    .trim()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[^a-zA-Z0-9]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
 }
 
-function resolveActionInfo(
-  intent?: string,
+/** Format any raw tool/intent identifier into a clean display label. */
+function formatIdentifier(raw: string): string {
+  const tokens = tokenizeIdentifier(raw);
+  if (tokens.length === 0) return "Action";
+  return tokens
+    .map((tok) => (tok.length <= 2 ? tok.toUpperCase() : tok[0].toUpperCase() + tok.slice(1)))
+    .join(" ");
+}
+
+/** Shorten URLs, filesystem paths, and long strings into scannable chip text. */
+function formatDisplayValue(raw: string, maxLen = MAX_CHIP_CHARS): string {
+  let clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+
+  if (/^https?:\/\//i.test(clean)) {
+    try {
+      const parsed = new URL(clean);
+      const host = parsed.hostname.replace(/^www\./i, "");
+      const pathPart = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+      clean = `${host}${pathPart}`;
+    } catch {
+      // Keep raw string if URL parsing fails
+    }
+  } else if (/^(?:[a-zA-Z]:[\\/]|\/)[^\n]+/.test(clean)) {
+    const parts = clean.split(/[\\/]/).filter(Boolean);
+    if (parts.length > 0) {
+      clean = parts[parts.length - 1];
+    }
+  }
+
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1).trimEnd()}…` : clean;
+}
+
+/**
+ * Dynamically extracts the highest-signal user-facing parameter snippet from an arbitrary
+ * params object without relying on a hardcoded list of tool parameter names.
+ */
+function extractBestParam(
   params?: Record<string, any>,
-  prompt?: string
-): ActionVisualInfo {
-  const cleanIntent = (intent || "").toLowerCase().trim();
-  const p = params || {};
-  const paramVal = extractDynamicParam(p, prompt);
-
-  // File Search / Explorer
-  if (
-    cleanIntent.includes("file") ||
-    cleanIntent.includes("folder") ||
-    cleanIntent === "find_files"
-  ) {
-    const q = paramVal || "Documents";
-    return {
-      name: "File Search",
-      category: "Filesystem",
-      actionVerb: `Searching files for "${q}"...`,
-      completedText: `File Match Located`,
-      icon: Folder01Icon,
-      accentColor: "#6366f1",
-      glowColor: "rgba(99, 102, 241, 0.4)",
-    };
+  prompt?: string,
+  resolvedLabel?: string
+): { value: string; extraCount: number } {
+  if (!params || typeof params !== "object") {
+    return { value: "", extraCount: 0 };
   }
 
-  // YouTube
-  if (cleanIntent.includes("youtube")) {
-    const q = paramVal || "YouTube Video";
-    return {
-      name: "YouTube",
-      category: "Media",
-      actionVerb: `Streaming "${q}"...`,
-      completedText: `Playing on YouTube`,
-      icon: YoutubeIcon,
-      accentColor: "#ef4444",
-      glowColor: "rgba(239, 68, 68, 0.4)",
-    };
+  const labelNorm = (resolvedLabel || "").toLowerCase().trim();
+  const promptNorm = (prompt || "").toLowerCase().trim();
+
+  // Prefer backend-provided detail if it adds information beyond the label itself
+  if (typeof params.detail === "string" && params.detail.trim()) {
+    const formatted = formatDisplayValue(params.detail);
+    if (formatted && formatted.toLowerCase() !== labelNorm) {
+      return { value: formatted, extraCount: 0 };
+    }
   }
 
-  // Spotify / Music
-  if (
-    cleanIntent.includes("spotify") ||
-    (cleanIntent.includes("music") && !cleanIntent.includes("search"))
-  ) {
-    return {
-      name: "Spotify",
-      category: "Audio",
-      actionVerb: paramVal ? `Playing "${paramVal}"...` : "Routing Audio Stream...",
-      completedText: "Playback Updated",
-      icon: SpotifyIcon,
-      accentColor: "#10b981",
-      glowColor: "rgba(16, 185, 129, 0.4)",
-    };
+  const candidates: Array<{ value: string; score: number }> = [];
+
+  for (const [key, rawVal] of Object.entries(params)) {
+    const keyLow = key.toLowerCase();
+    if (key.startsWith("_") || INTERNAL_META_KEYS.has(keyLow) || SENSITIVE_KEY_PATTERN.test(keyLow)) {
+      continue;
+    }
+
+    let strVal = "";
+    if (typeof rawVal === "string") {
+      strVal = rawVal.trim();
+    } else if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
+      strVal = String(rawVal);
+    }
+
+    if (!strVal) continue;
+    // Skip raw serialized JSON blobs or UUID-like IDs
+    if ((strVal.startsWith("{") && strVal.endsWith("}")) || /^[0-9a-f-]{24,}$/i.test(strVal)) {
+      continue;
+    }
+
+    const formatted = formatDisplayValue(strVal);
+    if (!formatted || formatted.toLowerCase() === labelNorm) continue;
+
+    // Score by information density: concise, human-readable strings rank highest
+    let score = 1.0;
+    if (typeof rawVal === "string") score += 0.4;
+    if (formatted.length >= 2 && formatted.length <= 28) score += 0.35;
+    if (/^https?:\/\//i.test(strVal)) score -= 0.15;
+    if (promptNorm && formatted.toLowerCase() === promptNorm) score -= 0.25;
+
+    candidates.push({ value: formatted, score });
   }
 
-  // Web Search / Google
-  if (
-    cleanIntent === "google_search" ||
-    cleanIntent === "web_search" ||
-    cleanIntent === "search"
-  ) {
-    const q = paramVal || prompt || "Web Knowledge";
-    return {
-      name: "Google Search",
-      category: "Web Radar",
-      actionVerb: `Searching "${q}"...`,
-      completedText: `Results Retrieved`,
-      icon: Search01Icon,
-      accentColor: "#38bdf8",
-      glowColor: "rgba(56, 189, 248, 0.4)",
-    };
+  if (candidates.length === 0) {
+    return { value: "", extraCount: 0 };
   }
 
-  // Screen Vision / Screenshot
-  if (cleanIntent.includes("screen") || cleanIntent.includes("vision")) {
-    return {
-      name: "Screen Vision",
-      category: "Perception",
-      actionVerb: "Analyzing Screen Context...",
-      completedText: "Screen Analyzed",
-      icon: Camera01Icon,
-      accentColor: "#06b6d4",
-      glowColor: "rgba(6, 182, 212, 0.4)",
-    };
-  }
-
-  // Weather Radar
-  if (cleanIntent.includes("weather")) {
-    const loc = paramVal || "Local Area";
-    return {
-      name: "Weather Radar",
-      category: "Atmosphere",
-      actionVerb: `Checking Weather for ${loc}...`,
-      completedText: `Weather Synchronized`,
-      icon: CloudIcon,
-      accentColor: "#f59e0b",
-      glowColor: "rgba(245, 158, 11, 0.4)",
-    };
-  }
-
-  // System Volume
-  if (cleanIntent.includes("volume") || cleanIntent.includes("sound")) {
-    return {
-      name: "System Audio",
-      category: "Hardware",
-      actionVerb: "Adjusting System Volume...",
-      completedText: "Volume Adjusted",
-      icon: VolumeHighIcon,
-      accentColor: "#0ea5e9",
-      glowColor: "rgba(14, 165, 233, 0.4)",
-    };
-  }
-
-  // Display Brightness
-  if (cleanIntent.includes("brightness") || cleanIntent.includes("display")) {
-    return {
-      name: "Display",
-      category: "Hardware",
-      actionVerb: "Adjusting Display Brightness...",
-      completedText: "Brightness Updated",
-      icon: Sun01Icon,
-      accentColor: "#fbbf24",
-      glowColor: "rgba(251, 191, 36, 0.4)",
-    };
-  }
-
-  // Timer & Stopwatch
-  if (
-    cleanIntent.includes("timer") ||
-    cleanIntent.includes("alarm") ||
-    cleanIntent.includes("stopwatch")
-  ) {
-    const isStopwatch = cleanIntent.includes("stopwatch");
-    const isAlarm = cleanIntent.includes("alarm");
-    const label = isStopwatch ? "Stopwatch" : isAlarm ? "Alarm" : "Timer";
-    return {
-      name: `${label} Engine`,
-      category: "Chrono",
-      actionVerb: `Configuring ${label}...`,
-      completedText: `${label} Active`,
-      icon: isStopwatch ? Clock01Icon : Timer01Icon,
-      accentColor: "#14b8a6",
-      glowColor: "rgba(20, 184, 166, 0.4)",
-    };
-  }
-
-  // Application Launcher
-  if (
-    cleanIntent.includes("open") ||
-    cleanIntent.includes("launch")
-  ) {
-    let appName = paramVal || (p.app_name || p.application);
-    appName = appName && appName !== "Application" ? formatIntentName(appName) : "Application";
-
-    return {
-      name: appName,
-      category: "Application",
-      actionVerb: `Launching ${appName}...`,
-      completedText: `${appName} Active`,
-      icon: Rocket01Icon,
-      accentColor: "#8b5cf6",
-      glowColor: "rgba(139, 92, 246, 0.4)",
-    };
-  }
-
-  // Settings & System Controls
-  if (cleanIntent.includes("setting") || cleanIntent.includes("config")) {
-    return {
-      name: "System Settings",
-      category: "Preferences",
-      actionVerb: "Updating System Settings...",
-      completedText: "Settings Applied",
-      icon: SlidersHorizontalIcon,
-      accentColor: "#a855f7",
-      glowColor: "rgba(168, 85, 247, 0.4)",
-    };
-  }
-
-  // Mail & Communication
-  if (cleanIntent.includes("mail") || cleanIntent.includes("message")) {
-    return {
-      name: "Communication",
-      category: "Messaging",
-      actionVerb: "Drafting Communication...",
-      completedText: "Message Prepared",
-      icon: Mail01Icon,
-      accentColor: "#3b82f6",
-      glowColor: "rgba(59, 130, 246, 0.4)",
-    };
-  }
-
-  // Calculator
-  if (cleanIntent.includes("calc") || cleanIntent.includes("math")) {
-    return {
-      name: "Math Engine",
-      category: "Computation",
-      actionVerb: "Computing Expression...",
-      completedText: "Calculation Finished",
-      icon: Calculator01Icon,
-      accentColor: "#10b981",
-      glowColor: "rgba(16, 185, 129, 0.4)",
-    };
-  }
-
-  // Generic fallback
-  const fallbackName = formatIntentName(cleanIntent || "Agentic Action");
+  candidates.sort((a, b) => b.score - a.score);
   return {
-    name: fallbackName,
-    category: "Amigo Automation",
-    actionVerb: paramVal ? `Executing ${fallbackName} (${paramVal})...` : `Executing ${fallbackName}...`,
-    completedText: `${fallbackName} Completed`,
-    icon: FlashIcon,
-    accentColor: "#ec4899",
-    glowColor: "rgba(236, 72, 153, 0.4)",
+    value: candidates[0].value,
+    extraCount: Math.max(0, candidates.length - 1),
   };
+}
+
+/**
+ * Purely visual glyph matcher: scores tokenized intent/param words against imported icon
+ * primitives so any new tool gets a fitting glyph with zero per-tool logic.
+ */
+const ICON_PRIMITIVES: ReadonlyArray<{ icon: any; stems: readonly string[] }> = [
+  { icon: Folder01Icon, stems: ["file", "folder", "dir", "doc", "pdf", "path", "explore", "save", "read"] },
+  { icon: YoutubeIcon, stems: ["youtube", "yt", "video", "watch", "stream"] },
+  { icon: SpotifyIcon, stems: ["spotify", "music", "song", "track", "playlist", "podcast"] },
+  { icon: Search01Icon, stems: ["search", "web", "google", "lookup", "browse", "query", "find", "news"] },
+  { icon: Camera01Icon, stems: ["screen", "vision", "capture", "screenshot", "camera", "image", "ocr"] },
+  { icon: CloudIcon, stems: ["weather", "forecast", "climate", "temp", "rain", "wind"] },
+  { icon: VolumeHighIcon, stems: ["volume", "audio", "sound", "mute", "speaker", "mic"] },
+  { icon: Sun01Icon, stems: ["bright", "display", "monitor", "theme", "light", "dark"] },
+  { icon: Timer01Icon, stems: ["timer", "countdown", "pomodoro"] },
+  { icon: Clock01Icon, stems: ["clock", "alarm", "remind", "schedule", "calendar", "time", "stopwatch"] },
+  { icon: Mail01Icon, stems: ["mail", "email", "inbox", "message", "send", "contact", "whatsapp"] },
+  { icon: Calculator01Icon, stems: ["calc", "math", "compute", "convert", "stock", "price", "quote"] },
+  { icon: SlidersHorizontalIcon, stems: ["setting", "config", "pref", "system", "toggle", "wifi", "bluetooth"] },
+  { icon: Rocket01Icon, stems: ["open", "launch", "start", "run", "app", "execute", "window"] },
+];
+
+function selectSemanticIcon(intent?: string, params?: Record<string, any>) {
+  const tokens = new Set<string>([
+    ...tokenizeIdentifier(intent || ""),
+    ...tokenizeIdentifier(typeof params?.label === "string" ? params.label : ""),
+    ...tokenizeIdentifier(typeof params?.card_type === "string" ? params.card_type : ""),
+  ]);
+
+  let bestIcon = AiBrain01Icon;
+  let bestScore = 0;
+
+  for (const prim of ICON_PRIMITIVES) {
+    let score = 0;
+    for (const tok of tokens) {
+      for (const stem of prim.stems) {
+        if (tok === stem) {
+          score += 3;
+        } else if (tok.startsWith(stem) || stem.startsWith(tok)) {
+          if (Math.min(tok.length, stem.length) >= 3) score += 1.5;
+        }
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIcon = prim.icon;
+    }
+  }
+
+  return bestScore > 0 ? bestIcon : FlashIcon;
+}
+
+/** Generate a deterministic, high-legibility HSL accent from any intent string. */
+function deriveProceduralAccent(intent: string, isDark: boolean): { accent: string; glow: string } {
+  let hash = 2166136261;
+  for (let i = 0; i < intent.length; i++) {
+    hash ^= intent.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const hue = Math.abs(hash) % 360;
+  const sat = isDark ? 82 : 72;
+  const light = isDark ? 64 : 46;
+  return {
+    accent: `hsl(${hue}, ${sat}%, ${light}%)`,
+    glow: `hsla(${hue}, ${sat}%, ${light}%, ${isDark ? 0.36 : 0.24})`,
+  };
+}
+
+function resolveExecutionPhase(
+  isCompleted: boolean,
+  status?: string,
+  statusText?: string
+): ExecutionPhase {
+  const raw = (status || "").toLowerCase().trim();
+  const text = (statusText || "").toLowerCase().trim();
+
+  if (raw === "offline" || text.includes("offline")) return "offline";
+  if (raw === "failed" || raw === "error" || raw === "blocked") return "error";
+  if (raw === "requires_confirmation" || raw === "requires_clarification" || raw === "stopped") {
+    return "warning";
+  }
+  if (raw === "completed" || raw === "success" || raw === "ok") return "success";
+
+  if (!isCompleted) return "running";
+  if (text.includes("error") || text.includes("fail")) return "error";
+  return "success";
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.max(10, Math.round(ms))}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 export interface IntentBridgeHUDProps {
@@ -364,9 +289,10 @@ export interface IntentBridgeHUDProps {
 }
 
 /**
- * IntentBridgeHUD (Customized for Amigo)
- * Ultra-sleek, dynamic agentic action capsule tailored specifically for Amigo.
- * Built with Motion and Hugeicons for smooth, responsive micro-interactions.
+ * IntentBridgeHUD
+ * Data-driven, zero-hardcode agentic execution capsule for Amigo.
+ * Automatically adapts its label, parameters, icon, accent palette, and telemetry
+ * to any tool registered in the backend.
  */
 export const IntentBridgeHUD: React.FC<IntentBridgeHUDProps> = ({
   intent,
@@ -376,285 +302,434 @@ export const IntentBridgeHUD: React.FC<IntentBridgeHUDProps> = ({
   colorTheme = "violet",
   statusText,
   isCompleted = false,
+  status,
   onDismiss,
 }) => {
   const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.violet;
+  const phase = resolveExecutionPhase(isCompleted, status, statusText);
 
-  const isSuccess =
-    isCompleted &&
-    (statusText?.toLowerCase().includes("completed") ||
-      statusText?.toLowerCase().includes("success") ||
-      statusText?.toLowerCase().includes("ready") ||
-      statusText?.toLowerCase().includes("retrieved") ||
-      statusText?.toLowerCase().includes("done") ||
-      statusText?.toLowerCase().includes("finished"));
+  // Derive label & parameter chip dynamically from backend metadata and params
+  const resolvedLabel = useMemo(() => {
+    if (typeof params?.label === "string" && params.label.trim()) {
+      return params.label.trim();
+    }
+    return formatIdentifier(intent || "action");
+  }, [intent, params?.label]);
 
-  const isFailed =
-    statusText?.toLowerCase().includes("fail") ||
-    statusText?.toLowerCase().includes("error");
+  const { value: paramSnippet, extraCount } = useMemo(
+    () => extractBestParam(params, prompt, resolvedLabel),
+    [params, prompt, resolvedLabel]
+  );
 
-  const isOffline =
-    isCompleted &&
-    (statusText?.toLowerCase().includes("offline") ||
-      statusText?.toLowerCase().includes("no internet"));
+  const targetIcon = useMemo(() => selectSemanticIcon(intent, params), [intent, params]);
 
-  const actionInfo = resolveActionInfo(intent, params, prompt);
-  const paramSnippet = extractDynamicParam(params, prompt);
+  const procedural = useMemo(
+    () => (intent ? deriveProceduralAccent(intent.toLowerCase().trim(), isDark) : null),
+    [intent, isDark]
+  );
 
+  const phasePalette = useMemo(() => {
+    if (phase === "success") {
+      return {
+        accent: "#10b981",
+        glow: "rgba(16, 185, 129, 0.32)",
+        ring: "rgba(16, 185, 129, 0.45)",
+      };
+    }
+    if (phase === "error") {
+      return {
+        accent: "#f43f5e",
+        glow: "rgba(244, 63, 94, 0.30)",
+        ring: "rgba(244, 63, 94, 0.45)",
+      };
+    }
+    if (phase === "warning") {
+      return {
+        accent: "#f59e0b",
+        glow: "rgba(245, 158, 11, 0.30)",
+        ring: "rgba(245, 158, 11, 0.45)",
+      };
+    }
+    if (phase === "offline") {
+      return {
+        accent: "#94a3b8",
+        glow: "rgba(148, 163, 184, 0.22)",
+        ring: "rgba(148, 163, 184, 0.35)",
+      };
+    }
+    return {
+      accent: procedural?.accent || theme.primary,
+      glow: procedural?.glow || theme.glow,
+      ring: `${theme.primary}66`,
+    };
+  }, [phase, procedural, theme.primary, theme.glow]);
+
+  // Live elapsed timer while running, settling to backend duration_ms if present
+  const startedAtRef = useRef<number>(performance.now());
+  const [elapsedMs, setElapsedMs] = useState<number>(0);
+
+  useEffect(() => {
+    startedAtRef.current = performance.now();
+    setElapsedMs(0);
+  }, [intent, prompt]);
+
+  useEffect(() => {
+    if (isCompleted) {
+      if (typeof params?.duration_ms === "number" && params.duration_ms > 0) {
+        setElapsedMs(params.duration_ms);
+      } else {
+        setElapsedMs(performance.now() - startedAtRef.current);
+      }
+      return;
+    }
+    const id = window.setInterval(() => {
+      setElapsedMs(performance.now() - startedAtRef.current);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [isCompleted, params?.duration_ms]);
+
+  // Hover-pausing auto-dismiss with synchronized hairline countdown
+  const [isHovered, setIsHovered] = useState(false);
+  const [countdownFraction, setCountdownFraction] = useState(1);
+  const remainingMsRef = useRef(AUTO_DISMISS_MS);
   const onDismissRef = useRef(onDismiss);
+
   useEffect(() => {
     onDismissRef.current = onDismiss;
   }, [onDismiss]);
 
-  // Smooth auto-dismiss after completion
   useEffect(() => {
-    if (isCompleted) {
-      const timer = setTimeout(() => {
-        onDismissRef.current?.();
-      }, 7000);
-      return () => clearTimeout(timer);
+    if (!isCompleted) {
+      remainingMsRef.current = AUTO_DISMISS_MS;
+      setCountdownFraction(1);
+      return;
     }
-  }, [isCompleted]);
+    if (isHovered || !onDismissRef.current) return;
 
-  // Primary active display state
-  const stateLabel = isSuccess
-    ? actionInfo.completedText
-    : isOffline
-    ? `${actionInfo.name} (Offline)`
-    : isFailed
-    ? "Execution Interrupted"
-    : isCompleted
-    ? actionInfo.completedText
-    : actionInfo.actionVerb;
+    const resumeTime = performance.now();
+    const waitMs = Math.max(50, remainingMsRef.current);
+    setCountdownFraction(waitMs / AUTO_DISMISS_MS);
+
+    const timer = window.setTimeout(() => {
+      remainingMsRef.current = 0;
+      onDismissRef.current?.();
+    }, waitMs);
+
+    return () => {
+      window.clearTimeout(timer);
+      const spent = performance.now() - resumeTime;
+      remainingMsRef.current = Math.max(0, remainingMsRef.current - spent);
+      setCountdownFraction(remainingMsRef.current / AUTO_DISMISS_MS);
+    };
+  }, [isCompleted, isHovered]);
+
+  const telemetryLine = useMemo(() => {
+    if (statusText && statusText.trim()) return statusText.trim();
+    if (phase === "success") return "Completed";
+    if (phase === "error") return "Execution failed";
+    if (phase === "warning") return "Needs attention";
+    if (phase === "offline") return "Offline";
+    return "Running…";
+  }, [statusText, phase]);
+
+  const conduitColor = phase === "running" ? theme.primary : phasePalette.accent;
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 12, scale: 0.95 }}
+      layout
+      initial={{ opacity: 0, y: 14, scale: 0.94 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, y: 8, scale: 0.95 }}
-      transition={{ type: "spring", stiffness: 400, damping: 28 }}
+      transition={{ type: "spring", stiffness: 420, damping: 30 }}
       whileHover={{ scale: 1.015 }}
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
       className="relative pointer-events-auto select-none will-change-transform"
     >
-      {/* Ambient Radial Backlight Glow (compositor-only, no extra blur filter) */}
+      {/* Ambient radial halo */}
       <div
-        className="absolute -inset-3 rounded-full opacity-45 pointer-events-none transition-opacity duration-500"
+        aria-hidden="true"
+        className="absolute -inset-3 rounded-full pointer-events-none transition-all duration-500"
         style={{
-          background: isSuccess
-            ? "radial-gradient(ellipse at center, rgba(16, 185, 129, 0.28) 0%, transparent 70%)"
-            : isFailed
-            ? "radial-gradient(ellipse at center, rgba(245, 158, 11, 0.28) 0%, transparent 70%)"
-            : `radial-gradient(ellipse at center, ${theme.glow} 0%, transparent 70%)`,
+          opacity: phase === "running" ? 0.55 : 0.35,
+          background: `radial-gradient(ellipse at center, ${phasePalette.glow} 0%, transparent 70%)`,
         }}
       />
 
-      {/* Main Glass HUD Capsule */}
+      {/* Main Frosted Glass Capsule */}
       <div
-        className={`relative flex items-center gap-2.5 sm:gap-3 px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-full border backdrop-blur-md shadow-2xl transition-colors duration-300 ${
+        className={`relative overflow-hidden flex items-center gap-2.5 sm:gap-3 px-3 py-2 sm:px-4 sm:py-2.5 rounded-full border backdrop-blur-xl shadow-2xl transition-colors duration-300 ${
           isDark
-            ? "bg-slate-950/88 border-white/12 text-slate-100 shadow-black/60"
-            : "bg-white/90 border-slate-200/90 text-slate-800 shadow-slate-300/40"
+            ? "bg-[#090b12]/88 border-white/[0.11] text-slate-100 shadow-black/70"
+            : "bg-white/92 border-slate-200/90 text-slate-800 shadow-slate-300/50"
         }`}
       >
-        {/* Top-rim highlight shimmer */}
-        <div className="absolute inset-x-6 top-0 h-px bg-gradient-to-r from-transparent via-white/25 to-transparent pointer-events-none" />
+        {/* Top specular highlight */}
+        <div
+          aria-hidden="true"
+          className="absolute inset-x-7 top-0 h-px pointer-events-none"
+          style={{
+            background: isDark
+              ? "linear-gradient(90deg, transparent, rgba(255,255,255,0.28), transparent)"
+              : "linear-gradient(90deg, transparent, rgba(255,255,255,0.9), transparent)",
+          }}
+        />
 
-        {/* 1. Amigo Neural Core Indicator */}
-        <div className="relative flex items-center justify-center flex-shrink-0">
+        {/* Subtle traveling sheen while running */}
+        {phase === "running" && (
           <motion.div
-            animate={
-              !isCompleted
-                ? {
-                    scale: [1, 1.15, 1],
-                    opacity: [0.6, 0.9, 0.6],
-                  }
-                : { scale: 1, opacity: 0.6 }
-            }
-            transition={{
-              repeat: isCompleted ? 0 : Infinity,
-              duration: 2.2,
-              ease: "easeInOut",
-            }}
-            className="absolute -inset-1 rounded-full blur-sm"
+            aria-hidden="true"
+            initial={{ x: "-100%" }}
+            animate={{ x: "200%" }}
+            transition={{ repeat: Infinity, duration: 2.4, ease: "linear" }}
+            className="pointer-events-none absolute inset-y-0 w-1/2 opacity-20"
             style={{
-              background: isSuccess ? "#10b981" : theme.primary,
+              background: `linear-gradient(90deg, transparent, ${theme.primary}55, transparent)`,
             }}
           />
-          <div
-            className="relative w-8 h-8 rounded-full flex items-center justify-center shadow-md ring-1 ring-white/20"
-            style={{
-              background: theme.gradient,
+        )}
+
+        {/* 1. Amigo Neural Core Node */}
+        <div className="relative flex items-center justify-center shrink-0">
+          <motion.div
+            animate={
+              phase === "running"
+                ? { scale: [1, 1.24, 1], opacity: [0.45, 0.85, 0.45] }
+                : { scale: 1, opacity: 0.35 }
+            }
+            transition={{
+              repeat: phase === "running" ? Infinity : 0,
+              duration: 2,
+              ease: "easeInOut",
             }}
+            className="absolute -inset-1 rounded-full blur-sm pointer-events-none"
+            style={{ background: phase === "running" ? theme.primary : phasePalette.accent }}
+          />
+          <div
+            className="relative w-8 h-8 rounded-full flex items-center justify-center shadow-md ring-1 ring-white/25"
+            style={{ background: theme.gradient }}
           >
             <HugeiconsIcon
-              icon={isCompleted ? SparklesIcon : AiSparklesIcon}
+              icon={phase === "running" ? AiSparklesIcon : SparklesIcon}
               size={15}
-              strokeWidth={1.8}
+              strokeWidth={1.85}
               className="text-white drop-shadow"
             />
           </div>
         </div>
 
-        {/* 2. Fluid Neural Energy Conduit (GPU Accelerated SVG Laser) */}
-        <div className="relative flex items-center justify-center w-10 sm:w-14 h-5 select-none pointer-events-none flex-shrink-0">
-          <svg width="100%" height="4" className="absolute overflow-visible">
-            {/* Background Track */}
-            <line 
-              x1="0" y1="2" x2="100%" y2="2" 
-              stroke={isDark ? "rgba(255,255,255,0.15)" : "rgba(0,0,0,0.1)"} 
-              strokeWidth="2" 
-              strokeLinecap="round" 
-            />
-            
-            {/* Animated Laser Beam */}
-            <line 
-              x1="0" y1="2" x2="100%" y2="2" 
-              stroke={isSuccess ? "#10b981" : isFailed ? "#f59e0b" : theme.primary}
-              strokeWidth="2.5" 
-              strokeLinecap="round"
-              className={!isCompleted ? "laser-beam-stream" : ""}
-              style={{
-                transition: "stroke 0.4s ease",
-                opacity: isCompleted ? 0.3 : 1
-              }}
-            />
-          </svg>
+        {/* 2. Optical Energy Conduit */}
+        <div
+          aria-hidden="true"
+          className="relative flex items-center justify-center w-9 sm:w-12 h-5 shrink-0"
+        >
+          {/* Base rail */}
+          <div
+            className={`relative w-full h-[2.5px] rounded-full overflow-hidden ${
+              isDark ? "bg-white/12" : "bg-slate-900/10"
+            }`}
+          >
+            {phase === "running" ? (
+              <motion.div
+                initial={{ x: "-100%" }}
+                animate={{ x: "180%" }}
+                transition={{ repeat: Infinity, duration: 1.15, ease: "easeInOut" }}
+                className="h-full w-3/5 rounded-full"
+                style={{
+                  background: `linear-gradient(90deg, transparent, ${conduitColor}, transparent)`,
+                }}
+              />
+            ) : (
+              <motion.div
+                initial={{ scaleX: 0 }}
+                animate={{ scaleX: 1 }}
+                transition={{ duration: 0.35, ease: "easeOut" }}
+                className="h-full w-full origin-left rounded-full opacity-55"
+                style={{ backgroundColor: conduitColor }}
+              />
+            )}
+          </div>
 
-          {/* Micro dispatch chevron */}
+          {/* Center directional node */}
           <motion.div
             animate={
-              !isCompleted
-                ? { x: [-3, 3, -3], opacity: [0.5, 1, 0.5] }
-                : { x: 0, opacity: 0.4 }
+              phase === "running"
+                ? { x: [-2.5, 2.5, -2.5], opacity: [0.65, 1, 0.65] }
+                : { x: 0, opacity: 0.7 }
             }
             transition={{
-              repeat: isCompleted ? 0 : Infinity,
-              duration: 1.2,
+              repeat: phase === "running" ? Infinity : 0,
+              duration: 1.15,
               ease: "easeInOut",
             }}
-            className="absolute flex items-center justify-center z-10"
+            className={`absolute flex items-center justify-center p-0.5 rounded-full shadow-sm ring-1 ${
+              isDark
+                ? "bg-[#0d101a] ring-white/10"
+                : "bg-white ring-slate-200"
+            }`}
           >
-            <div className={`p-0.5 rounded-full shadow-sm ${isDark ? "bg-slate-900" : "bg-white"}`}>
-              <HugeiconsIcon
-                icon={ArrowRight01Icon}
-                size={11}
-                strokeWidth={2.5}
-                className={isDark ? "text-white" : "text-slate-800"}
-              />
-            </div>
+            <HugeiconsIcon
+              icon={ArrowRight01Icon}
+              size={10}
+              strokeWidth={2.5}
+              style={{ color: conduitColor }}
+            />
           </motion.div>
         </div>
 
-        {/* 3. Target Module Badge */}
-        <div className="relative flex items-center justify-center flex-shrink-0">
+        {/* 3. Dynamic Target Module Badge */}
+        <div className="relative flex items-center justify-center shrink-0">
           <div
             className={`relative w-8 h-8 rounded-full flex items-center justify-center border transition-all duration-300 ${
-              isDark
-                ? "bg-slate-900/90 border-white/10"
-                : "bg-slate-100 border-slate-200"
+              isDark ? "bg-white/[0.04]" : "bg-slate-50"
             }`}
             style={{
-              borderColor: isSuccess
-                ? "#10b981"
-                : isFailed
-                ? "#f59e0b"
-                : actionInfo.accentColor + "55",
-              boxShadow: isSuccess
-                ? "0 0 12px rgba(16, 185, 129, 0.35)"
-                : isFailed
-                ? "0 0 12px rgba(245, 158, 11, 0.35)"
-                : `0 0 12px ${actionInfo.glowColor}`,
+              borderColor: phasePalette.ring,
+              boxShadow: `0 0 14px ${phasePalette.glow}`,
             }}
           >
             <HugeiconsIcon
-              icon={actionInfo.icon}
+              icon={targetIcon}
               size={16}
-              strokeWidth={1.75}
-              style={{
-                color: isSuccess
-                  ? "#10b981"
-                  : isFailed
-                  ? "#f59e0b"
-                  : actionInfo.accentColor,
-              }}
+              strokeWidth={1.8}
+              style={{ color: phasePalette.accent }}
             />
           </div>
         </div>
 
-        {/* 4. Action Context & Telemetry Details */}
-        <div className="flex flex-col min-w-0 pr-1 max-w-[140px] sm:max-w-[220px]">
-          {/* Top row: Target Name + Parameter chip */}
-          <div className="flex items-center gap-1.5 truncate">
+        {/* 4. Dynamic Context & Live Telemetry */}
+        <div className="flex flex-col min-w-0 pr-0.5 max-w-[160px] sm:max-w-[260px]">
+          {/* Top row: Label + Dynamic Parameter Chip */}
+          <div className="flex items-center gap-1.5 min-w-0">
             <span
-              className={`text-[11px] font-semibold tracking-tight truncate ${
+              className={`text-[11.5px] font-semibold tracking-tight truncate ${
                 isDark ? "text-white" : "text-slate-900"
               }`}
             >
-              {actionInfo.name}
+              {resolvedLabel}
             </span>
 
             {paramSnippet && (
               <span
-                className={`text-[9.5px] font-medium px-1.5 py-0.2 rounded-full border truncate hidden sm:inline-block ${
+                title={paramSnippet}
+                className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full border truncate max-w-[110px] sm:max-w-[140px] hidden sm:inline-block leading-none ${
                   isDark
-                    ? "bg-white/5 border-white/10 text-slate-300"
-                    : "bg-slate-100 border-slate-200 text-slate-600"
+                    ? "bg-white/[0.06] border-white/[0.1] text-slate-300"
+                    : "bg-slate-100 border-slate-200/90 text-slate-600"
                 }`}
               >
                 {paramSnippet}
+                {extraCount > 0 ? ` +${extraCount}` : ""}
               </span>
             )}
           </div>
 
-          {/* Bottom row: Live Status Telemetry */}
-          <div className="flex items-center gap-1.5 mt-0.5">
-            {isSuccess ? (
-              <HugeiconsIcon
-                icon={CheckmarkCircle02Icon}
-                size={11}
-                strokeWidth={2.2}
-                className="text-emerald-400 flex-shrink-0"
-              />
-            ) : isFailed ? (
-              <HugeiconsIcon
-                icon={AlertCircleIcon}
-                size={11}
-                strokeWidth={2.2}
-                className="text-amber-400 flex-shrink-0"
-              />
-            ) : isOffline ? (
-              <span className="w-1.5 h-1.5 rounded-full bg-slate-400 flex-shrink-0" />
-            ) : (
-              <span
-                className="w-1.5 h-1.5 rounded-full animate-ping flex-shrink-0"
-                style={{ backgroundColor: theme.primary }}
-              />
-            )}
+          {/* Bottom row: Phase Icon + Telemetry + Elapsed Time */}
+          <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.span
+                key={phase}
+                initial={{ scale: 0.7, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.7, opacity: 0 }}
+                transition={{ duration: 0.16 }}
+                className="flex items-center justify-center shrink-0"
+              >
+                {phase === "success" ? (
+                  <HugeiconsIcon
+                    icon={CheckmarkCircle02Icon}
+                    size={11}
+                    strokeWidth={2.3}
+                    className="text-emerald-400"
+                  />
+                ) : phase === "error" ? (
+                  <HugeiconsIcon
+                    icon={AlertCircleIcon}
+                    size={11}
+                    strokeWidth={2.3}
+                    className="text-rose-400"
+                  />
+                ) : phase === "warning" ? (
+                  <HugeiconsIcon
+                    icon={AlertCircleIcon}
+                    size={11}
+                    strokeWidth={2.3}
+                    className="text-amber-400"
+                  />
+                ) : phase === "offline" ? (
+                  <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                ) : (
+                  <span className="relative flex h-2 w-2">
+                    <span
+                      className="animate-ping absolute inline-flex h-full w-full rounded-full opacity-75"
+                      style={{ backgroundColor: phasePalette.accent }}
+                    />
+                    <span
+                      className="relative inline-flex rounded-full h-2 w-2"
+                      style={{ backgroundColor: phasePalette.accent }}
+                    />
+                  </span>
+                )}
+              </motion.span>
+            </AnimatePresence>
 
-            <span
-              className={`text-[10px] font-medium truncate ${
-                isDark ? "text-slate-300/85" : "text-slate-600"
-              }`}
-            >
-              {statusText || stateLabel}
-            </span>
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.span
+                key={telemetryLine}
+                initial={{ opacity: 0, y: 3 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -3 }}
+                transition={{ duration: 0.16 }}
+                className={`text-[10.5px] font-medium truncate ${
+                  isDark ? "text-slate-300/85" : "text-slate-600"
+                }`}
+              >
+                {telemetryLine}
+              </motion.span>
+            </AnimatePresence>
+
+            {elapsedMs > 0 && (
+              <span
+                className={`text-[9.5px] font-mono tabular-nums shrink-0 ${
+                  isDark ? "text-slate-500" : "text-slate-400"
+                }`}
+              >
+                {formatDuration(elapsedMs)}
+              </span>
+            )}
           </div>
         </div>
 
-        {/* 5. Quick Dismiss Control */}
+        {/* 5. Dismiss Button */}
         {onDismiss && (
           <button
             type="button"
             onClick={onDismiss}
             aria-label="Dismiss action notification"
-            className={`p-1 rounded-full transition-all flex-shrink-0 ${
+            className={`p-1 rounded-full transition-colors shrink-0 ${
               isDark
                 ? "text-slate-400 hover:text-white hover:bg-white/10"
-                : "text-slate-500 hover:text-slate-800 hover:bg-slate-200"
+                : "text-slate-500 hover:text-slate-800 hover:bg-slate-200/80"
             }`}
           >
-            <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={2} />
+            <HugeiconsIcon icon={Cancel01Icon} size={13} strokeWidth={2.1} />
           </button>
+        )}
+
+        {/* Auto-dismiss progress hairline (pauses smoothly on hover) */}
+        {isCompleted && onDismiss && (
+          <motion.div
+            key={isHovered ? "paused" : "counting"}
+            aria-hidden="true"
+            initial={{ scaleX: countdownFraction }}
+            animate={{ scaleX: isHovered ? countdownFraction : 0 }}
+            transition={{
+              duration: isHovered ? 0 : Math.max(0.05, remainingMsRef.current / 1000),
+              ease: "linear",
+            }}
+            className="absolute bottom-0 inset-x-4 h-[1.5px] origin-left rounded-full opacity-60 pointer-events-none"
+            style={{ backgroundColor: phasePalette.accent }}
+          />
         )}
       </div>
     </motion.div>
