@@ -1,21 +1,26 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
-import { motion } from "motion/react";
+import React, {
+  useState,
+  useEffect,
+  useRef,
+  useMemo,
+  useCallback,
+} from "react";
+import { motion, AnimatePresence, useReducedMotion } from "motion/react";
 import {
   Sparkles,
   Mic,
   Square,
   Loader2,
-  Copy,
-  Check,
   Volume2,
   VolumeX,
-  RotateCcw,
   Paperclip,
   X,
   FileText,
   Image as ImageIcon,
   ArrowDown,
   Trash2,
+  AlertCircle,
+  Check,
 } from "lucide-react";
 import { StreamingResponse } from "@/components/ui/streaming-response";
 import { PromptBox, type PromptEffort } from "@/components/ui/prompt-box";
@@ -28,7 +33,11 @@ import {
 } from "../types";
 import { COLOR_THEMES, ColorThemeDefinition } from "../data/presets";
 import { speakText, sfx } from "../utils/audio";
-import { uploadFileToBackend, transcribeAudio, executeBackendAction } from "../services/assistantApi";
+import {
+  uploadFileToBackend,
+  transcribeAudio,
+  executeBackendAction,
+} from "../services/assistantApi";
 import { ActionCardDeck } from "./ActionCardDeck";
 import {
   DataVisualizationCard,
@@ -43,22 +52,79 @@ interface ChatTurnItemProps {
   entry: HistoryEntry;
   isLatest: boolean;
   isLoading: boolean;
-  speakingId: string | null;
-  retryingId: string | null;
+  /** Prefer per-turn boolean to avoid re-rendering every turn on speech toggle */
+  isSpeaking?: boolean;
+  isRetrying?: boolean;
+  /** Backward-compatible optional props */
+  speakingId?: string | null;
+  retryingId?: string | null;
   isDark: boolean;
   theme: ColorTheme | ColorThemeDefinition;
+  colorTheme?: ColorTheme;
   onToggleSpeak: (id: string, text: string) => void;
   onRetry: (prompt: string, entryId: string) => void;
 }
 
-export function normalizeMarkdown(raw: string): string {
-  if (!raw) return "";
-  let s = raw.replace(/\r\n/g, "\n");
-  s = s.replace(/([^\n])\n(\s*(?:[-*+]|\d+\.)\s+)/g, "$1\n\n$2");
-  s = s.replace(/([^\n])\n(#{1,6}\s)/g, "$1\n\n$2");
-  return s.trim();
+const PROMPT_EFFORTS: PromptEffort[] = [
+  { id: "quick", label: "Quick" },
+  { id: "think", label: "Reason", color: "#38bdf8" },
+  { id: "deep", label: "Deep Research", color: "#818cf8" },
+];
+
+const DEFAULT_SUGGESTIONS = [
+  "Compare two options in a table",
+  "Summarize an attached file",
+  "Check today's weather",
+  "Draft a structured study plan",
+];
+
+function withAlpha(color: string, alpha: number): string {
+  const clamped = Math.max(0, Math.min(1, alpha));
+  const trimmed = (color || "#38bdf8").trim();
+  if (trimmed.startsWith("#")) {
+    let hex = trimmed.slice(1);
+    if (hex.length === 3) hex = hex.split("").map((c) => c + c).join("");
+    if (hex.length >= 6) {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      if ([r, g, b].every(Number.isFinite)) {
+        return `rgba(${r}, ${g}, ${b}, ${clamped})`;
+      }
+    }
+  }
+  return `color-mix(in srgb, ${trimmed} ${Math.round(clamped * 100)}%, transparent)`;
 }
 
+function formatFileSize(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Normalizes markdown line spacing while preserving fenced code blocks intact.
+ */
+export function normalizeMarkdown(raw: string): string {
+  if (!raw) return "";
+  const unified = raw.replace(/\r\n/g, "\n");
+  const parts = unified.split(/(```[\s\S]*?```)/g);
+  return parts
+    .map((part) => {
+      if (part.startsWith("```")) return part;
+      let s = part.replace(/([^\n])\n(\s*(?:[-*+]|\d+\.)\s+)/g, "$1\n\n$2");
+      s = s.replace(/([^\n])\n(#{1,6}\s)/g, "$1\n\n$2");
+      return s;
+    })
+    .join("")
+    .trim();
+}
+
+/**
+ * Extracts GFM pipe tables into structured visualization segments while
+ * ignoring pipes inside fenced code blocks.
+ */
 export function extractTables(markdown: string): {
   segments: ChatContentSegment[];
   hasTable: boolean;
@@ -70,6 +136,7 @@ export function extractTables(markdown: string): {
   let currentTextLines: string[] = [];
   let tableLines: string[] = [];
   let inTable = false;
+  let inFence = false;
 
   const flushText = () => {
     const txt = currentTextLines.join("\n").trim();
@@ -82,11 +149,12 @@ export function extractTables(markdown: string): {
     return trimmed.split("|").map((c) => c.trim());
   };
 
+  const isDivider = (ln: string) =>
+    /^\s*\|?\s*:?-{2,}:?\s*\|\s*:?-{2,}:?[\s\-:|]*$/.test(ln);
+
   const flushTable = () => {
     if (tableLines.length >= 2) {
-      const sepIdx = tableLines.findIndex((ln) =>
-        /^\s*\|?[\s\-:|]{3,}\|[\s\-:|]*$/.test(ln)
-      );
+      const sepIdx = tableLines.findIndex(isDivider);
       if (sepIdx >= 1 && sepIdx < tableLines.length - 1) {
         const headers = parsePipeRow(tableLines[sepIdx - 1]);
         const rows = tableLines
@@ -97,7 +165,7 @@ export function extractTables(markdown: string): {
           const pre = tableLines.slice(0, sepIdx - 1).join("\n").trim();
           if (pre) currentTextLines.push(pre);
           flushText();
-          const rawMarkdown = tableLines.join("\n");
+          const rawMarkdown = tableLines.slice(sepIdx - 1).join("\n");
           segments.push({ type: "table", table: { headers, rows, rawMarkdown } });
           tableLines = [];
           inTable = false;
@@ -114,13 +182,26 @@ export function extractTables(markdown: string): {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const isPipeLine =
-      line.trim().startsWith("|") ||
-      (line.includes("|") && line.trim().endsWith("|")) ||
-      line.split("|").length >= 3;
-    const isDividerLine = /^\s*\|?[\s\-:|]{3,}\|[\s\-:|]*$/.test(line);
+    const trimmed = line.trim();
 
-    if (isPipeLine || isDividerLine) {
+    if (/^```/.test(trimmed)) {
+      if (inTable) flushTable();
+      inFence = !inFence;
+      currentTextLines.push(line);
+      continue;
+    }
+
+    if (inFence) {
+      currentTextLines.push(line);
+      continue;
+    }
+
+    const isPipeLine =
+      trimmed.startsWith("|") ||
+      (line.includes("|") && trimmed.endsWith("|")) ||
+      (line.split("|").length >= 3 && !trimmed.includes("||"));
+
+    if (isPipeLine || isDivider(line)) {
       if (!inTable) {
         flushText();
         inTable = true;
@@ -142,168 +223,205 @@ export function extractTables(markdown: string): {
   };
 }
 
-export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(({
-  entry,
-  isLatest,
-  isLoading,
-  speakingId,
-  retryingId,
-  isDark,
-  theme,
-  onToggleSpeak,
-  onRetry,
-}) => {
-  const [copiedTurn, setCopiedTurn] = useState(false);
+export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
+  ({
+    entry,
+    isLatest,
+    isSpeaking: isSpeakingProp,
+    isRetrying: isRetryingProp,
+    speakingId,
+    retryingId,
+    isDark,
+    theme,
+    colorTheme,
+    onToggleSpeak,
+    onRetry,
+  }) => {
+    const rawReply =
+      entry.response?.executionSummary?.details ||
+      entry.response?.speechReply ||
+      "";
+    const isError =
+      entry.status === "error" ||
+      entry.response?.executionSummary?.status === "error";
+    const isSpeaking =
+      isSpeakingProp !== undefined ? isSpeakingProp : speakingId === entry.id;
+    const isRetrying =
+      isRetryingProp !== undefined ? isRetryingProp : retryingId === entry.id;
 
-  const rawReply =
-    entry.response?.executionSummary?.details ||
-    entry.response?.speechReply ||
-    "";
-  const isError =
-    entry.status === "error" || entry.response?.executionSummary?.status === "error";
-  const isSpeaking = speakingId === entry.id;
-  const isRetrying = retryingId === entry.id;
+    const { segments, hasTable } = useMemo(
+      () => extractTables(rawReply),
+      [rawReply]
+    );
+    const normalizedText = useMemo(
+      () => (hasTable ? "" : normalizeMarkdown(rawReply)),
+      [rawReply, hasTable]
+    );
 
-  const { segments, hasTable } = useMemo(() => extractTables(rawReply), [rawReply]);
-  const normalizedText = useMemo(() => normalizeMarkdown(rawReply), [rawReply]);
+    const themeAccent =
+      typeof theme === "string"
+        ? COLOR_THEMES[theme]?.accent || "#38bdf8"
+        : theme.accent || theme.primary || "#38bdf8";
 
-  const themeAccent =
-    typeof theme === "string" ? "#38bdf8" : theme.accent || theme.primary || "#38bdf8";
-  const themeNameForCard: ColorTheme =
-    typeof theme === "string" ? (theme as ColorTheme) : "violet";
+    const themeNameForCard: ColorTheme =
+      colorTheme ??
+      (typeof theme === "string" ? (theme as ColorTheme) : "beams");
 
-  const handleCopyTurn = () => {
-    if (!rawReply) return;
-    navigator.clipboard?.writeText(rawReply).catch(() => {});
-    setCopiedTurn(true);
-    sfx.playClick?.();
-    setTimeout(() => setCopiedTurn(false), 1800);
-  };
+    const handleRetryClick = useCallback(() => {
+      sfx.playClick?.();
+      onRetry(entry.prompt, entry.id);
+    }, [entry.prompt, entry.id, onRetry]);
 
-  return (
-    <div className="group space-y-4">
-      {/* User Turn */}
-      {entry.prompt && (
-        <div className="flex justify-end">
-          <div
-            className={`max-w-[82%] sm:max-w-[75%] rounded-2xl px-4 py-2.5 text-[14.5px] leading-relaxed break-words border ${
-              isDark
-                ? "bg-white/[0.07] border-white/[0.08] text-slate-100"
-                : "bg-slate-100 border-slate-200/70 text-slate-900"
-            }`}
-          >
-            {entry.prompt}
-          </div>
-        </div>
-      )}
+    const handleCopyClick = useCallback(() => {
+      sfx.playClick?.();
+    }, []);
 
-      {/* Assistant Turn */}
-      {rawReply ? (
-        <div className="flex items-start gap-3">
-          <div
-            className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
-              isDark ? "bg-white/[0.08] text-slate-200" : "bg-slate-100 text-slate-700"
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5" style={{ color: themeAccent }} />
-          </div>
+    const handleExecuteAction = useCallback(async (card: any) => {
+      await executeBackendAction(card);
+      sfx.playSuccess?.();
+    }, []);
 
-          <div className="min-w-0 flex-1 space-y-2">
-            {isError ? (
-              <div
-                className={`rounded-xl px-4 py-3 text-sm border ${
-                  isDark
-                    ? "bg-rose-500/10 border-rose-500/20 text-rose-200"
-                    : "bg-rose-50 border-rose-200 text-rose-800"
-                }`}
-              >
-                {rawReply}
-              </div>
-            ) : hasTable ? (
-              <div className="space-y-3">
-                {segments.map((seg, sIdx) =>
-                  seg.type === "table" ? (
-                    <DataVisualizationCard
-                      key={`table-${sIdx}`}
-                      tableData={seg.table}
-                      colorTheme={themeNameForCard}
-                      isDark={isDark}
-                    />
-                  ) : (
-                    <StreamingResponse
-                      key={`text-${sIdx}`}
-                      text={seg.text}
-                      status="done"
-                      ink={themeAccent}
-                      onRetry={() => {
-                        sfx.playClick?.();
-                        onRetry(entry.prompt, entry.id);
-                      }}
-                      onCopy={() => sfx.playClick?.()}
-                    />
-                  )
-                )}
-              </div>
-            ) : (
-              <StreamingResponse
-                text={normalizedText}
-                status="done"
-                ink={themeAccent}
-                onRetry={() => {
-                  sfx.playClick?.();
-                  onRetry(entry.prompt, entry.id);
-                }}
-                onCopy={() => sfx.playClick?.()}
-              />
-            )}
+    const handleSpeakClick = useCallback(() => {
+      sfx.playClick?.();
+      onToggleSpeak(entry.id, rawReply);
+    }, [entry.id, rawReply, onToggleSpeak]);
 
-            {entry.response?.actionCards && entry.response.actionCards.length > 0 && (
-              <div className="pt-1">
-                <ActionCardDeck
-                  cards={entry.response.actionCards}
-                  colorTheme={themeNameForCard}
-                  isDark={isDark}
-                  compact
-                  onExecuteAction={async (card) => {
-                    await executeBackendAction(card);
-                    sfx.playSuccess?.();
-                  }}
-                />
-              </div>
-            )}
-
-            {/* Read-aloud toggle (Copy & Regenerate are already in StreamingResponse) */}
-            <div className="flex items-center gap-1 opacity-60 group-hover:opacity-100 transition-opacity">
-              <button
-                type="button"
-                onClick={() => onToggleSpeak(entry.id, rawReply)}
-                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] transition-colors ${
-                  isDark
-                    ? "text-slate-400 hover:text-slate-100 hover:bg-white/[0.06]"
-                    : "text-slate-500 hover:text-slate-900 hover:bg-slate-100"
-                }`}
-                title={isSpeaking ? "Stop speaking" : "Read aloud"}
-              >
-                {isSpeaking ? (
-                  <>
-                    <VolumeX className="w-3.5 h-3.5 text-rose-400" />
-                    <span>Stop</span>
-                  </>
-                ) : (
-                  <>
-                    <Volume2 className="w-3.5 h-3.5" />
-                    <span>Listen</span>
-                  </>
-                )}
-              </button>
+    return (
+      <div
+        className="group space-y-4"
+        style={
+          isLatest
+            ? undefined
+            : { contentVisibility: "auto", containIntrinsicSize: "auto 140px" }
+        }
+      >
+        {/* User Turn */}
+        {entry.prompt && (
+          <div className="flex justify-end">
+            <div
+              className={`max-w-[84%] sm:max-w-[76%] rounded-2xl rounded-tr-md px-4 py-2.5 text-[14.5px] leading-relaxed break-words border shadow-xs ${
+                isDark
+                  ? "bg-gradient-to-br from-white/[0.09] to-white/[0.05] border-white/[0.1] text-slate-100"
+                  : "bg-slate-100/95 border-slate-200/80 text-slate-900"
+              }`}
+            >
+              {entry.prompt}
             </div>
           </div>
-        </div>
-      ) : null}
-    </div>
-  );
-});
+        )}
 
+        {/* Assistant Turn */}
+        {rawReply ? (
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 border ${
+                isDark
+                  ? "bg-white/[0.07] border-white/[0.1] text-slate-200"
+                  : "bg-white border-slate-200/90 text-slate-700 shadow-xs"
+              }`}
+              style={{
+                boxShadow: `0 0 14px ${withAlpha(themeAccent, isDark ? 0.22 : 0.14)}`,
+              }}
+            >
+              <Sparkles
+                className={`w-3.5 h-3.5 ${isRetrying ? "animate-spin" : ""}`}
+                style={{ color: themeAccent }}
+              />
+            </div>
+
+            <div className="min-w-0 flex-1 space-y-2.5">
+              {isError ? (
+                <div
+                  className={`rounded-xl px-4 py-3 text-sm border flex items-start gap-2.5 ${
+                    isDark
+                      ? "bg-rose-500/10 border-rose-500/25 text-rose-200"
+                      : "bg-rose-50 border-rose-200 text-rose-800"
+                  }`}
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                  <span className="min-w-0 break-words">{rawReply}</span>
+                </div>
+              ) : hasTable ? (
+                <div className="space-y-3">
+                  {segments.map((seg, sIdx) =>
+                    seg.type === "table" ? (
+                      <DataVisualizationCard
+                        key={`table-${sIdx}`}
+                        tableData={seg.table}
+                        colorTheme={themeNameForCard}
+                        isDark={isDark}
+                      />
+                    ) : (
+                      <StreamingResponse
+                        key={`text-${sIdx}`}
+                        text={seg.text}
+                        status="done"
+                        ink={themeAccent}
+                        onRetry={handleRetryClick}
+                        onCopy={handleCopyClick}
+                      />
+                    )
+                  )}
+                </div>
+              ) : (
+                <StreamingResponse
+                  text={normalizedText}
+                  status="done"
+                  ink={themeAccent}
+                  onRetry={handleRetryClick}
+                  onCopy={handleCopyClick}
+                />
+              )}
+
+              {entry.response?.actionCards &&
+                entry.response.actionCards.length > 0 && (
+                  <div className="pt-1">
+                    <ActionCardDeck
+                      cards={entry.response.actionCards}
+                      colorTheme={themeNameForCard}
+                      isDark={isDark}
+                      compact
+                      onExecuteAction={handleExecuteAction}
+                    />
+                  </div>
+                )}
+
+              {/* Read-aloud toggle */}
+              <div className="flex items-center gap-1 opacity-65 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                <button
+                  type="button"
+                  onClick={handleSpeakClick}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                    isSpeaking
+                      ? isDark
+                        ? "bg-rose-500/15 text-rose-300"
+                        : "bg-rose-50 text-rose-600"
+                      : isDark
+                        ? "text-slate-400 hover:text-slate-100 hover:bg-white/[0.06]"
+                        : "text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+                  }`}
+                  title={isSpeaking ? "Stop speaking" : "Read aloud"}
+                >
+                  {isSpeaking ? (
+                    <>
+                      <VolumeX className="w-3.5 h-3.5" />
+                      <span>Stop</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>Listen</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+);
 ChatTurnItem.displayName = "ChatTurnItem";
 
 interface ChatWorkspaceProps {
@@ -320,9 +438,13 @@ interface ChatWorkspaceProps {
   liveIntent?: string;
   liveParams?: Record<string, any> | null;
   activePrompt?: string;
+  suggestedPrompts?: string[];
 }
 
-export function getTimeGreeting(userName?: string): { headline: string; subtitle: string } {
+export function getTimeGreeting(userName?: string): {
+  headline: string;
+  subtitle: string;
+} {
   const hour = new Date().getHours();
   let salutation = "Good morning";
   if (hour >= 12 && hour < 17) salutation = "Good afternoon";
@@ -334,542 +456,870 @@ export function getTimeGreeting(userName?: string): { headline: string; subtitle
   };
 }
 
-export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
-  history,
-  onProcessCommand,
-  onClearHistory,
-  isLoading,
-  isDark,
-  colorTheme = "beams",
-  backendConfig,
-  userName = "",
-  assistantState,
-  liveParams,
-}) => {
-  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
-  const themeAccent = theme.accent || theme.primary || "#38bdf8";
+export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
+  ({
+    history,
+    onProcessCommand,
+    onClearHistory,
+    isLoading,
+    isDark,
+    colorTheme = "beams",
+    backendConfig,
+    userName = "",
+    assistantState,
+    liveParams,
+    suggestedPrompts,
+  }) => {
+    const prefersReducedMotion = useReducedMotion();
+    const theme =
+      COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+    const themeAccent = theme.accent || theme.primary || "#38bdf8";
 
-  const [inputText, setInputText] = useState("");
-  const [attachment, setAttachment] = useState<AttachmentItem | null>(null);
-  const [isUploading, setIsUploading] = useState(false);
-  const [speakingId, setSpeakingId] = useState<string | null>(null);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [pendingPrompt, setPendingPrompt] = useState<string>("");
-  const [showScrollBottom, setShowScrollBottom] = useState(false);
+    const [inputText, setInputText] = useState("");
+    const [attachment, setAttachment] = useState<AttachmentItem | null>(null);
+    const [isUploading, setIsUploading] = useState(false);
+    const [speakingId, setSpeakingId] = useState<string | null>(null);
+    const [retryingId, setRetryingId] = useState<string | null>(null);
+    const [pendingPrompt, setPendingPrompt] = useState<string>("");
+    const [showScrollBottom, setShowScrollBottom] = useState(false);
+    const [confirmClear, setConfirmClear] = useState(false);
+    const [isDraggingOver, setIsDraggingOver] = useState(false);
 
-  // Faster-Whisper multilingual mic recording state
-  const [isListening, setIsListening] = useState(false);
-  const [isTranscribing, setIsTranscribing] = useState(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioChunksRef = useRef<BlobPart[]>([]);
-  const discardRecordingRef = useRef(false);
+    // Faster-Whisper multilingual mic recording state
+    const [isListening, setIsListening] = useState(false);
+    const [isTranscribing, setIsTranscribing] = useState(false);
 
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const prevHistoryLenRef = useRef(history.length);
+    const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+    const mediaStreamRef = useRef<MediaStream | null>(null);
+    const audioChunksRef = useRef<BlobPart[]>([]);
+    const discardRecordingRef = useRef(false);
+    const mountedRef = useRef(true);
+    const uploadIdRef = useRef<string | null>(null);
+    const attachmentRef = useRef<AttachmentItem | null>(null);
+    const confirmTimerRef = useRef<number | null>(null);
 
-  // History comes newest-first from App.tsx; reverse for chronological chat thread
-  const messages = useMemo(() => [...history].reverse(), [history]);
+    const scrollContainerRef = useRef<HTMLDivElement>(null);
+    const messagesEndRef = useRef<HTMLDivElement>(null);
+    const fileInputRef = useRef<HTMLInputElement>(null);
+    const scrollRafRef = useRef<number | null>(null);
+    const isNearBottomRef = useRef(true);
+    const dragDepthRef = useRef(0);
+    const prevHistoryLenRef = useRef(history.length);
 
-  // Clear pendingPrompt once backend finishes or a new turn arrives
-  useEffect(() => {
-    if (!isLoading || history.length > prevHistoryLenRef.current) {
-      setPendingPrompt("");
-      setRetryingId(null);
-    }
-    prevHistoryLenRef.current = history.length;
-  }, [isLoading, history.length]);
+    useEffect(() => {
+      attachmentRef.current = attachment;
+    }, [attachment]);
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
-    messagesEndRef.current?.scrollIntoView({ behavior, block: "end" });
-  }, []);
+    // History comes newest-first from App.tsx; reverse for chronological chat thread
+    const messages = useMemo(() => [...history].reverse(), [history]);
 
-  useEffect(() => {
-    if (messages.length === 0) {
-      setShowScrollBottom(false);
-    }
-    scrollToBottom(messages.length <= 1 ? "auto" : "smooth");
-  }, [messages.length, pendingPrompt, isLoading, scrollToBottom]);
-
-  const handleScroll = useCallback(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShowScrollBottom(distFromBottom > 180);
-  }, []);
-
-  // Clean up any active microphone stream on unmount
-  const stopMicResources = useCallback(() => {
-    try {
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-        mediaRecorderRef.current.stop();
+    // Clear pendingPrompt once backend finishes or a new turn arrives
+    useEffect(() => {
+      if (!isLoading || history.length > prevHistoryLenRef.current) {
+        setPendingPrompt("");
+        setRetryingId(null);
       }
-    } catch {}
-    mediaRecorderRef.current = null;
-    try {
-      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
-    } catch {}
-    mediaStreamRef.current = null;
-  }, []);
+      prevHistoryLenRef.current = history.length;
+    }, [isLoading, history.length]);
 
-  useEffect(() => {
-    return () => {
-      discardRecordingRef.current = true;
-      stopMicResources();
-    };
-  }, [stopMicResources]);
+    const scrollToBottom = useCallback(
+      (behavior: ScrollBehavior = "smooth") => {
+        messagesEndRef.current?.scrollIntoView({
+          behavior: prefersReducedMotion ? "auto" : behavior,
+          block: "end",
+        });
+      },
+      [prefersReducedMotion]
+    );
 
-  const handleToggleMic = async () => {
-    sfx.playClick?.();
-    if (isListening) {
-      discardRecordingRef.current = false;
-      setIsListening(false);
+    // Auto-scroll only when already near bottom or when a fresh prompt is submitted
+    useEffect(() => {
+      if (messages.length === 0) {
+        setShowScrollBottom(false);
+        isNearBottomRef.current = true;
+        return;
+      }
+      if (isNearBottomRef.current || Boolean(pendingPrompt)) {
+        scrollToBottom(messages.length <= 1 ? "auto" : "smooth");
+      }
+    }, [messages.length, pendingPrompt, isLoading, scrollToBottom]);
+
+    const handleScroll = useCallback(() => {
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        const el = scrollContainerRef.current;
+        if (!el) return;
+        const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        isNearBottomRef.current = distFromBottom < 120;
+        const shouldShow = distFromBottom > 200;
+        setShowScrollBottom((prev) => (prev === shouldShow ? prev : shouldShow));
+      });
+    }, []);
+
+    // Keep speakingId synchronized if browser speech synthesis finishes naturally
+    useEffect(() => {
+      if (!speakingId || typeof window === "undefined" || !window.speechSynthesis) {
+        return;
+      }
+      const id = window.setInterval(() => {
+        if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+          setSpeakingId(null);
+        }
+      }, 600);
+      return () => window.clearInterval(id);
+    }, [speakingId]);
+
+    const stopMicResources = useCallback(() => {
       try {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        if (
+          mediaRecorderRef.current &&
+          mediaRecorderRef.current.state !== "inactive"
+        ) {
           mediaRecorderRef.current.stop();
         }
       } catch {}
-      return;
-    }
-
-    if (!navigator.mediaDevices?.getUserMedia) return;
-
-    try {
-      discardRecordingRef.current = false;
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-      audioChunksRef.current = [];
-
-      let recorder: MediaRecorder;
+      mediaRecorderRef.current = null;
       try {
-        recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
-      } catch {
-        recorder = new MediaRecorder(stream);
+        mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      } catch {}
+      mediaStreamRef.current = null;
+    }, []);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        discardRecordingRef.current = true;
+        stopMicResources();
+        if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
+        if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+        if (attachmentRef.current?.previewUrl) {
+          try {
+            URL.revokeObjectURL(attachmentRef.current.previewUrl);
+          } catch {}
+        }
+        try {
+          window.speechSynthesis?.cancel();
+        } catch {}
+      };
+    }, [stopMicResources]);
+
+    const clearLocalAttachment = useCallback((revokePreview = true) => {
+      uploadIdRef.current = null;
+      if (revokePreview && attachmentRef.current?.previewUrl) {
+        try {
+          URL.revokeObjectURL(attachmentRef.current.previewUrl);
+        } catch {}
+      }
+      setAttachment(null);
+      setIsUploading(false);
+    }, []);
+
+    const processSelectedFile = useCallback(async (file: File) => {
+      if (!file) return;
+      sfx.playClick?.();
+
+      if (attachmentRef.current?.previewUrl) {
+        try {
+          URL.revokeObjectURL(attachmentRef.current.previewUrl);
+        } catch {}
       }
 
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          audioChunksRef.current.push(ev.data);
-        }
-      };
-
-      recorder.onstop = async () => {
+      const id = `attach-${Date.now()}`;
+      uploadIdRef.current = id;
+      const isImg = file.type.startsWith("image/");
+      let previewUrl: string | undefined;
+      if (isImg) {
         try {
-          mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+          previewUrl = URL.createObjectURL(file);
         } catch {}
-        mediaStreamRef.current = null;
-        mediaRecorderRef.current = null;
+      }
 
-        if (discardRecordingRef.current) return;
-
-        const blob = new Blob(audioChunksRef.current, {
-          type: recorder.mimeType || "audio/webm",
-        });
-        if (blob.size === 0) return;
-
-        setIsTranscribing(true);
-        try {
-          const transcript = await transcribeAudio(
-            blob,
-            backendConfig?.transcriptionUrl,
-            backendConfig?.apiKey
-          );
-          const clean = (transcript || "").trim();
-          if (clean) {
-            setInputText((prev) => (prev ? `${prev.trim()} ${clean}` : clean));
-          }
-        } catch (err) {
-          console.warn("Chat dictation transcription failed:", err);
-        } finally {
-          setIsTranscribing(false);
-        }
+      const item: AttachmentItem = {
+        id,
+        file,
+        filename: file.name,
+        fileType: isImg
+          ? "image"
+          : file.name.toLowerCase().endsWith(".pdf")
+            ? "pdf"
+            : "document",
+        size: file.size,
+        previewUrl,
+        uploadStatus: "uploading",
       };
 
-      mediaRecorderRef.current = recorder;
-      recorder.start(250);
-      setIsListening(true);
-    } catch (err) {
-      console.warn("Microphone access denied:", err);
-      stopMicResources();
-      setIsListening(false);
-    }
-  };
+      setIsUploading(true);
+      setAttachment(item);
 
-  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-
-    sfx.playClick?.();
-    setIsUploading(true);
-    const item: AttachmentItem = {
-      id: `attach-${Date.now()}`,
-      file,
-      filename: file.name,
-      fileType: file.type.startsWith("image/")
-        ? "image"
-        : file.name.endsWith(".pdf")
-        ? "pdf"
-        : "document",
-      size: file.size,
-      uploadStatus: "uploading",
-    };
-    setAttachment(item);
-
-    try {
-      const res = await uploadFileToBackend(file);
-      if (res.success) {
+      try {
+        const res = await uploadFileToBackend(file);
+        if (!mountedRef.current || uploadIdRef.current !== id) return;
+        if (res.success) {
+          setAttachment((prev) =>
+            prev && prev.id === id
+              ? {
+                  ...prev,
+                  uploadStatus: "success",
+                  filepath: res.filepath,
+                  extractedPreview: res.extractedPreview,
+                  fileType: res.fileType || prev.fileType,
+                }
+              : prev
+          );
+        } else {
+          setAttachment((prev) =>
+            prev && prev.id === id
+              ? { ...prev, uploadStatus: "error", error: res.error || "Upload failed" }
+              : prev
+          );
+        }
+      } catch (err: any) {
+        if (!mountedRef.current || uploadIdRef.current !== id) return;
         setAttachment((prev) =>
-          prev
+          prev && prev.id === id
             ? {
                 ...prev,
-                uploadStatus: "success",
-                filepath: res.filepath,
-                extractedPreview: res.extractedPreview,
-                fileType: res.fileType || prev.fileType,
+                uploadStatus: "error",
+                error: err?.message || "Upload failed",
               }
-            : null
+            : prev
         );
-      } else {
-        setAttachment((prev) =>
-          prev ? { ...prev, uploadStatus: "error", error: res.error } : null
-        );
+      } finally {
+        if (mountedRef.current && uploadIdRef.current === id) {
+          setIsUploading(false);
+        }
       }
-    } catch {
-      setAttachment((prev) => (prev ? { ...prev, uploadStatus: "error" } : null));
-    } finally {
-      setIsUploading(false);
-    }
-  };
+    }, []);
 
-  const handleSend = useCallback(
-    (overrideText?: string, overrideEffort?: PromptEffort) => {
-      const raw = (overrideText ?? inputText).trim();
-      if (!raw && !attachment) return;
-      if (isLoading || isUploading) return;
+    const handleFileSelect = useCallback(
+      (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        e.target.value = "";
+        if (file) processSelectedFile(file);
+      },
+      [processSelectedFile]
+    );
 
-      const activeEffId = overrideEffort?.id ?? "quick";
-      let finalPrompt = raw || `Analyze attached file: ${attachment?.filename}`;
-      if (activeEffId === "think") finalPrompt = `[Reason deeply] ${finalPrompt}`;
-      else if (activeEffId === "deep") finalPrompt = `[Deep Research] ${finalPrompt}`;
-
+    const handleToggleMic = useCallback(async () => {
       sfx.playClick?.();
-      setPendingPrompt(raw || attachment?.filename || "Processing...");
-      setInputText("");
-      const sentAtt = attachment ?? undefined;
-      setAttachment(null);
-      onProcessCommand(finalPrompt, sentAtt);
-    },
-    [inputText, attachment, isLoading, isUploading, onProcessCommand]
-  );
-
-  const handleToggleSpeak = useCallback((id: string, text: string) => {
-    if (speakingId === id) {
-      try {
-        window.speechSynthesis?.cancel();
-      } catch {}
-      setSpeakingId(null);
-      return;
-    }
-    setSpeakingId(id);
-    speakText(text);
-  }, [speakingId]);
-
-  const handleRetry = useCallback(
-    (prompt: string, entryId: string) => {
-      if (!prompt || isLoading) return;
-      setRetryingId(entryId);
-      setPendingPrompt(prompt);
-      onProcessCommand(prompt);
-    },
-    [isLoading, onProcessCommand]
-  );
-
-  const greeting = useMemo(() => getTimeGreeting(userName), [userName]);
-
-  const aiStatusState: AiStatusState =
-    assistantState === "working" ? "analyzing" : "thinking";
-  const aiStatusLabel = liveParams?.label ? String(liveParams.label) : undefined;
-  const aiStatusDetail = liveParams?.detail ? String(liveParams.detail) : undefined;
-
-  return (
-    <div
-      className={`relative flex-1 w-full min-h-0 flex flex-col ${
-        isDark ? "bg-[#050507] text-slate-100" : "bg-white text-slate-900"
-      }`}
-      style={
-        isDark
-          ? {
-              backgroundImage: `radial-gradient(ellipse 70% 45% at 50% 0%, ${themeAccent}16 0%, transparent 70%)`,
-            }
-          : undefined
+      if (isListening) {
+        discardRecordingRef.current = false;
+        setIsListening(false);
+        try {
+          if (
+            mediaRecorderRef.current &&
+            mediaRecorderRef.current.state !== "inactive"
+          ) {
+            mediaRecorderRef.current.stop();
+          }
+        } catch {}
+        return;
       }
-    >
-      {/* Hidden File Input */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        onChange={handleFileSelect}
-        className="hidden"
-        accept=".pdf,.txt,.md,.csv,.json,.docx,.xlsx,.pptx,.py,.ts,.tsx,.js,.png,.jpg,.jpeg,.webp"
-      />
 
-      {/* Scrollable Thread */}
+      if (!navigator.mediaDevices?.getUserMedia) return;
+
+      try {
+        discardRecordingRef.current = false;
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!mountedRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        mediaStreamRef.current = stream;
+        audioChunksRef.current = [];
+
+        let recorder: MediaRecorder;
+        try {
+          recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
+        } catch {
+          recorder = new MediaRecorder(stream);
+        }
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            audioChunksRef.current.push(ev.data);
+          }
+        };
+
+        recorder.onstop = async () => {
+          try {
+            mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+          } catch {}
+          mediaStreamRef.current = null;
+          mediaRecorderRef.current = null;
+
+          if (discardRecordingRef.current || !mountedRef.current) return;
+
+          const blob = new Blob(audioChunksRef.current, {
+            type: recorder.mimeType || "audio/webm",
+          });
+          if (blob.size === 0) return;
+
+          setIsTranscribing(true);
+          try {
+            const transcript = await transcribeAudio(
+              blob,
+              backendConfig?.transcriptionUrl,
+              backendConfig?.apiKey
+            );
+            const clean = (transcript || "").trim();
+            if (clean && mountedRef.current) {
+              setInputText((prev) => (prev ? `${prev.trim()} ${clean}` : clean));
+            }
+          } catch (err) {
+            console.warn("Chat dictation transcription failed:", err);
+          } finally {
+            if (mountedRef.current) setIsTranscribing(false);
+          }
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start(250);
+        setIsListening(true);
+      } catch (err) {
+        console.warn("Microphone access denied:", err);
+        stopMicResources();
+        if (mountedRef.current) setIsListening(false);
+      }
+    }, [isListening, backendConfig, stopMicResources]);
+
+    const handleSend = useCallback(
+      (overrideText?: string, overrideEffort?: PromptEffort) => {
+        const raw = (overrideText ?? inputText).trim();
+        const activeAtt = attachmentRef.current;
+        if (!raw && !activeAtt) return;
+        if (isLoading || isUploading || activeAtt?.uploadStatus === "error") return;
+
+        const activeEffId = overrideEffort?.id ?? "quick";
+        let finalPrompt = raw || `Analyze attached file: ${activeAtt?.filename}`;
+        if (activeEffId === "think") finalPrompt = `[Reason deeply] ${finalPrompt}`;
+        else if (activeEffId === "deep")
+          finalPrompt = `[Deep Research] ${finalPrompt}`;
+
+        sfx.playClick?.();
+        isNearBottomRef.current = true;
+        setPendingPrompt(raw || activeAtt?.filename || "Processing...");
+        setInputText("");
+        const sentAtt = activeAtt ?? undefined;
+        // Hand off attachment without revoking its preview URL
+        clearLocalAttachment(false);
+        onProcessCommand(finalPrompt, sentAtt);
+      },
+      [inputText, isLoading, isUploading, clearLocalAttachment, onProcessCommand]
+    );
+
+    const handleToggleSpeak = useCallback(
+      (id: string, text: string) => {
+        if (speakingId === id) {
+          try {
+            window.speechSynthesis?.cancel();
+          } catch {}
+          setSpeakingId(null);
+          return;
+        }
+        try {
+          window.speechSynthesis?.cancel();
+        } catch {}
+        setSpeakingId(id);
+        speakText(text);
+      },
+      [speakingId]
+    );
+
+    const handleRetry = useCallback(
+      (prompt: string, entryId: string) => {
+        if (!prompt || isLoading) return;
+        isNearBottomRef.current = true;
+        setRetryingId(entryId);
+        setPendingPrompt(prompt);
+        onProcessCommand(prompt);
+      },
+      [isLoading, onProcessCommand]
+    );
+
+    const handleClearClick = useCallback(() => {
+      sfx.playClick?.();
+      if (!confirmClear) {
+        setConfirmClear(true);
+        if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = window.setTimeout(() => setConfirmClear(false), 3200);
+        return;
+      }
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+      setConfirmClear(false);
+      onClearHistory();
+    }, [confirmClear, onClearHistory]);
+
+    const handleDragEnter = useCallback((e: React.DragEvent) => {
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      if (e.dataTransfer?.types?.includes("Files")) {
+        setIsDraggingOver(true);
+      }
+    }, []);
+
+    const handleDragOver = useCallback((e: React.DragEvent) => {
+      e.preventDefault();
+    }, []);
+
+    const handleDragLeave = useCallback((e: React.DragEvent) => {
+      e.preventDefault();
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) setIsDraggingOver(false);
+    }, []);
+
+    const handleDrop = useCallback(
+      (e: React.DragEvent) => {
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setIsDraggingOver(false);
+        const file = e.dataTransfer?.files?.[0];
+        if (file) processSelectedFile(file);
+      },
+      [processSelectedFile]
+    );
+
+    const handlePaste = useCallback(
+      (e: React.ClipboardEvent) => {
+        const files = e.clipboardData?.files;
+        if (files && files.length > 0) {
+          const file = files[0];
+          if (file && file.size > 0) {
+            e.preventDefault();
+            processSelectedFile(file);
+          }
+        }
+      },
+      [processSelectedFile]
+    );
+
+    const greeting = useMemo(() => getTimeGreeting(userName), [userName]);
+    const suggestions =
+      suggestedPrompts && suggestedPrompts.length > 0
+        ? suggestedPrompts
+        : DEFAULT_SUGGESTIONS;
+
+    const aiStatusState: AiStatusState =
+      assistantState === "working" ? "analyzing" : "thinking";
+    const aiStatusLabel = liveParams?.label ? String(liveParams.label) : undefined;
+    const aiStatusDetail = liveParams?.detail ? String(liveParams.detail) : undefined;
+
+    return (
       <div
-        ref={scrollContainerRef}
-        onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6"
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        onPaste={handlePaste}
+        className={`relative flex-1 w-full min-h-0 flex flex-col ${
+          isDark ? "bg-[#050507] text-slate-100" : "bg-white text-slate-900"
+        }`}
+        style={
+          isDark
+            ? {
+                backgroundImage: `radial-gradient(ellipse 72% 42% at 50% 0%, ${withAlpha(
+                  themeAccent,
+                  0.1
+                )} 0%, transparent 72%)`,
+              }
+            : {
+                backgroundImage: `radial-gradient(ellipse 72% 38% at 50% 0%, ${withAlpha(
+                  themeAccent,
+                  0.06
+                )} 0%, transparent 72%)`,
+              }
+        }
       >
-        <div className="max-w-3xl mx-auto space-y-6 pb-6">
-          {messages.length > 0 && (
-            <div className="flex justify-end">
-              <button
-                type="button"
-                onClick={onClearHistory}
-                className={`text-[11px] flex items-center gap-1.5 px-2.5 py-1 rounded-lg transition-colors ${
-                  isDark
-                    ? "text-slate-500 hover:text-slate-200 hover:bg-white/[0.06]"
-                    : "text-slate-400 hover:text-slate-800 hover:bg-slate-100"
-                }`}
-              >
-                <Trash2 className="w-3 h-3" />
-                <span>Clear chat</span>
-              </button>
-            </div>
-          )}
-
-          {/* Interactive Empty State */}
-          {messages.length === 0 && !isLoading && !pendingPrompt && (
+        {/* Drag-and-drop overlay */}
+        <AnimatePresence>
+          {isDraggingOver && (
             <motion.div
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-              className="py-14 flex flex-col items-center justify-center text-center space-y-5"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.14 }}
+              className="pointer-events-none absolute inset-3 z-40 rounded-2xl border-2 border-dashed flex items-center justify-center backdrop-blur-xs"
+              style={{
+                borderColor: withAlpha(themeAccent, 0.75),
+                backgroundColor: isDark
+                  ? "rgba(5, 5, 7, 0.65)"
+                  : "rgba(255, 255, 255, 0.72)",
+              }}
             >
-              <div className="relative">
-                <div
-                  className="absolute -inset-3 rounded-full opacity-50 pointer-events-none"
-                  style={{
-                    background: `radial-gradient(circle, ${themeAccent}35 0%, transparent 70%)`,
-                  }}
-                />
-                <div
-                  className={`relative w-14 h-14 rounded-2xl flex items-center justify-center border shadow-lg ${
-                    isDark
-                      ? "bg-white/[0.06] border-white/[0.12]"
-                      : "bg-slate-50 border-slate-200/80"
-                  }`}
-                >
-                  <Sparkles className="w-6 h-6" style={{ color: themeAccent }} />
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight">
-                  {greeting.headline}
-                </h2>
-                <p className={`text-sm ${isDark ? "text-slate-400" : "text-slate-500"}`}>
-                  {greeting.subtitle}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center justify-center gap-2 max-w-lg pt-1">
-                {[
-                  "Compare NVDA vs AMD stock",
-                  "Summarize my notes",
-                  "What's the weather today?",
-                  "Build a weekly study plan table",
-                ].map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    onClick={() => handleSend(suggestion)}
-                    className={`px-3.5 py-1.5 rounded-full text-xs font-medium border transition-all cursor-pointer active:scale-95 ${
-                      isDark
-                        ? "bg-white/[0.04] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.09] hover:border-white/[0.2]"
-                        : "bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-white hover:border-slate-300 shadow-xs"
-                    }`}
-                  >
-                    {suggestion}
-                  </button>
-                ))}
+              <div className="flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold shadow-lg border bg-black/80 text-white border-white/15">
+                <Paperclip className="w-3.5 h-3.5" style={{ color: themeAccent }} />
+                <span>Drop file or image to attach</span>
               </div>
             </motion.div>
           )}
+        </AnimatePresence>
 
-          {/* Thread Messages */}
-          {messages.map((entry, idx) => (
-            <ChatTurnItem
-              key={entry.id}
-              entry={entry}
-              isLatest={idx === messages.length - 1}
-              isLoading={isLoading}
-              speakingId={speakingId}
-              retryingId={retryingId}
-              isDark={isDark}
-              theme={theme}
-              onToggleSpeak={handleToggleSpeak}
-              onRetry={handleRetry}
-            />
-          ))}
+        {/* Hidden File Input */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          onChange={handleFileSelect}
+          className="hidden"
+          accept=".pdf,.txt,.md,.csv,.json,.docx,.xlsx,.pptx,.py,.ts,.tsx,.js,.png,.jpg,.jpeg,.webp"
+        />
 
-          {/* Optimistic Pending Turn */}
-          {(pendingPrompt || isLoading) && (
-            <div className="space-y-4">
-              {pendingPrompt && (
-                <div className="flex justify-end">
+        {/* Scrollable Thread */}
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6"
+        >
+          <div className="max-w-3xl mx-auto space-y-6 pb-8">
+            {messages.length > 0 && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleClearClick}
+                  className={`text-[11px] font-medium flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                    confirmClear
+                      ? "bg-rose-500/15 border-rose-500/35 text-rose-400 hover:bg-rose-500/25"
+                      : isDark
+                        ? "border-transparent text-slate-500 hover:text-slate-200 hover:bg-white/[0.06]"
+                        : "border-transparent text-slate-400 hover:text-slate-800 hover:bg-slate-100"
+                  }`}
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>{confirmClear ? "Confirm clear?" : "Clear chat"}</span>
+                </button>
+              </div>
+            )}
+
+            {/* Empty State */}
+            {messages.length === 0 && !isLoading && !pendingPrompt && (
+              <motion.div
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+                className="py-14 flex flex-col items-center justify-center text-center space-y-5"
+              >
+                <div className="relative">
                   <div
-                    className={`max-w-[82%] sm:max-w-[75%] rounded-2xl px-4 py-2.5 text-[14.5px] leading-relaxed border ${
-                      isDark ? "bg-white/[0.07] border-white/[0.08] text-slate-100" : "bg-slate-100 border-slate-200/70 text-slate-900"
+                    className="absolute -inset-4 rounded-full opacity-55 pointer-events-none blur-md"
+                    style={{
+                      background: `radial-gradient(circle, ${withAlpha(
+                        themeAccent,
+                        0.32
+                      )} 0%, transparent 70%)`,
+                    }}
+                  />
+                  <div
+                    className={`relative w-14 h-14 rounded-2xl flex items-center justify-center border shadow-lg ${
+                      isDark
+                        ? "bg-white/[0.06] border-white/[0.12]"
+                        : "bg-white border-slate-200/90"
                     }`}
                   >
-                    {pendingPrompt}
+                    <Sparkles className="w-6 h-6" style={{ color: themeAccent }} />
                   </div>
                 </div>
-              )}
-
-              <div className="flex items-center gap-3">
-                <div
-                  className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
-                    isDark ? "bg-white/[0.08]" : "bg-slate-100"
-                  }`}
-                >
-                  <Sparkles className="w-3.5 h-3.5" style={{ color: themeAccent }} />
+                <div className="space-y-1.5">
+                  <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight">
+                    {greeting.headline}
+                  </h2>
+                  <p
+                    className={`text-sm ${
+                      isDark ? "text-slate-400" : "text-slate-500"
+                    }`}
+                  >
+                    {greeting.subtitle}
+                  </p>
                 </div>
-                <AiStatus
-                  state={aiStatusState}
-                  label={aiStatusLabel}
-                  detail={aiStatusDetail}
-                  timer
-                  shimmer
-                  className={isDark ? "text-slate-300" : "text-slate-600"}
-                />
+                <div className="flex flex-wrap items-center justify-center gap-2 max-w-lg pt-1">
+                  {suggestions.map((suggestion) => (
+                    <button
+                      key={suggestion}
+                      type="button"
+                      onClick={() => handleSend(suggestion)}
+                      className={`px-3.5 py-1.5 rounded-full text-xs font-medium border transition-all cursor-pointer active:scale-95 ${
+                        isDark
+                          ? "bg-white/[0.04] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.09] hover:border-white/[0.2]"
+                          : "bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-white hover:border-slate-300 shadow-xs"
+                      }`}
+                    >
+                      {suggestion}
+                    </button>
+                  ))}
+                </div>
+              </motion.div>
+            )}
+
+            {/* Thread Messages */}
+            {messages.map((entry, idx) => (
+              <ChatTurnItem
+                key={entry.id}
+                entry={entry}
+                isLatest={idx === messages.length - 1}
+                isLoading={isLoading}
+                isSpeaking={speakingId === entry.id}
+                isRetrying={retryingId === entry.id}
+                isDark={isDark}
+                theme={theme}
+                colorTheme={colorTheme}
+                onToggleSpeak={handleToggleSpeak}
+                onRetry={handleRetry}
+              />
+            ))}
+
+            {/* Optimistic Pending Turn */}
+            {(pendingPrompt || isLoading) && (
+              <div className="space-y-4">
+                {pendingPrompt && (
+                  <div className="flex justify-end">
+                    <div
+                      className={`max-w-[84%] sm:max-w-[76%] rounded-2xl rounded-tr-md px-4 py-2.5 text-[14.5px] leading-relaxed border ${
+                        isDark
+                          ? "bg-white/[0.07] border-white/[0.09] text-slate-100"
+                          : "bg-slate-100 border-slate-200/75 text-slate-900"
+                      }`}
+                    >
+                      {pendingPrompt}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-3">
+                  <div
+                    className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 border ${
+                      isDark
+                        ? "bg-white/[0.08] border-white/[0.1]"
+                        : "bg-white border-slate-200"
+                    }`}
+                  >
+                    <Sparkles
+                      className="w-3.5 h-3.5 animate-pulse"
+                      style={{ color: themeAccent }}
+                    />
+                  </div>
+                  <AiStatus
+                    state={aiStatusState}
+                    label={aiStatusLabel}
+                    detail={aiStatusDetail}
+                    timer
+                    shimmer
+                    className={isDark ? "text-slate-300" : "text-slate-600"}
+                  />
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-          <div ref={messagesEndRef} />
+            <div ref={messagesEndRef} />
+          </div>
         </div>
-      </div>
 
-      {/* Scroll to Bottom Button */}
-      {showScrollBottom && messages.length > 0 && (
-        <div className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20">
-          <button
-            type="button"
-            onClick={() => scrollToBottom("smooth")}
-            className={`w-8 h-8 rounded-full shadow-lg border flex items-center justify-center transition-colors ${
-              isDark
-                ? "bg-[#2f2f2f] border-white/10 text-slate-200 hover:bg-[#3a3a3a]"
-                : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-            }`}
-            title="Scroll to bottom"
-          >
-            <ArrowDown className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
-      {/* Minimalist Bottom Composer */}
-      <div className="shrink-0 px-4 sm:px-6 pb-4 pt-2">
-        <div className="max-w-3xl mx-auto space-y-2">
-          {attachment && (
-            <div
-              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border text-xs ${
-                isDark
-                  ? "bg-[#2f2f2f] border-white/10 text-slate-200"
-                  : "bg-slate-100 border-slate-200 text-slate-800"
-              }`}
+        {/* Floating Scroll to Bottom Button */}
+        <AnimatePresence>
+          {showScrollBottom && messages.length > 0 && (
+            <motion.div
+              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.9 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.9 }}
+              transition={{ duration: 0.16 }}
+              className="absolute bottom-28 left-1/2 -translate-x-1/2 z-20"
             >
-              {attachment.fileType === "image" ? (
-                <ImageIcon className="w-3.5 h-3.5 shrink-0" style={{ color: themeAccent }} />
-              ) : (
-                <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: themeAccent }} />
-              )}
-              <span className="truncate max-w-[200px]">{attachment.filename}</span>
-              {attachment.uploadStatus === "uploading" && (
-                <Loader2 className="w-3 h-3 animate-spin opacity-70" />
-              )}
               <button
                 type="button"
-                onClick={() => setAttachment(null)}
-                className="opacity-60 hover:opacity-100"
-                title="Remove attachment"
+                onClick={() => {
+                  isNearBottomRef.current = true;
+                  scrollToBottom("smooth");
+                }}
+                aria-label="Scroll to latest message"
+                className={`w-9 h-9 rounded-full shadow-lg border backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer ${
+                  isDark
+                    ? "bg-[#1c1c22]/90 border-white/15 text-slate-200 hover:bg-[#2a2a33]"
+                    : "bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50"
+                }`}
+                title="Scroll to bottom"
               >
-                <X className="w-3.5 h-3.5" />
+                <ArrowDown className="w-4 h-4" />
               </button>
-            </div>
+            </motion.div>
           )}
+        </AnimatePresence>
 
-          <PromptBox
-            value={inputText}
-            onValueChange={setInputText}
-            onSubmit={(val, eff) => handleSend(val, eff)}
-            status={isLoading ? "streaming" : "idle"}
-            placeholder={
-              attachment
-                ? `Ask Amigo about ${attachment.filename}...`
-                : "Message Amigo..."
-            }
-            efforts={[
-              { id: "quick", label: "Quick" },
-              { id: "think", label: "Reason", color: "#38bdf8" },
-              { id: "deep", label: "Deep Research", color: "#818cf8" },
-            ]}
-            hint="Enter to send"
-            disabled={isLoading}
-            className={`w-full border transition-colors shadow-2xl ${
-              isDark
-                ? "bg-[#0e0e12] border-white/[0.11] text-white"
-                : "bg-slate-50 border-slate-200 text-slate-900"
-            }`}
-            actions={
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
-                    isDark
-                      ? "text-slate-300 hover:text-white hover:bg-white/10"
-                      : "text-slate-600 hover:text-black hover:bg-black/5"
-                  }`}
-                  title="Attach file or image"
+        {/* Bottom Composer */}
+        <div
+          className={`shrink-0 px-4 sm:px-6 pb-4 pt-2 border-t ${
+            isDark
+              ? "border-white/[0.05] bg-gradient-to-t from-[#050507] via-[#050507]/95 to-transparent"
+              : "border-slate-100 bg-gradient-to-t from-white via-white/95 to-transparent"
+          }`}
+        >
+          <div className="max-w-3xl mx-auto space-y-2">
+            {/* Attachment / Dictation Status Row */}
+            <AnimatePresence>
+              {(attachment || isListening || isTranscribing) && (
+                <motion.div
+                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+                  transition={{ duration: 0.15 }}
+                  className="flex flex-wrap items-center gap-2"
                 >
-                  <Paperclip className="w-4 h-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleMic}
-                  disabled={isTranscribing}
-                  className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
-                    isListening
-                      ? "bg-rose-500 text-white"
-                      : isDark
-                      ? "text-slate-300 hover:text-white hover:bg-white/10"
-                      : "text-slate-600 hover:text-black hover:bg-black/5"
-                  }`}
-                  title={
-                    isTranscribing
-                      ? "Transcribing with Faster-Whisper..."
-                      : isListening
-                      ? "Stop recording"
-                      : "Voice dictation (Faster-Whisper)"
-                  }
-                >
-                  {isTranscribing ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : isListening ? (
-                    <Square className="w-3.5 h-3.5 fill-white" />
-                  ) : (
-                    <Mic className="w-4 h-4" />
+                  {attachment && (
+                    <div
+                      className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-xs ${
+                        attachment.uploadStatus === "error"
+                          ? isDark
+                            ? "bg-rose-950/50 border-rose-500/35 text-rose-200"
+                            : "bg-rose-50 border-rose-200 text-rose-700"
+                          : isDark
+                            ? "bg-white/[0.06] border-white/12 text-slate-200"
+                            : "bg-slate-100 border-slate-200 text-slate-800"
+                      }`}
+                    >
+                      {attachment.fileType === "image" && attachment.previewUrl ? (
+                        <img
+                          src={attachment.previewUrl}
+                          alt={attachment.filename}
+                          className="w-5 h-5 rounded object-cover shrink-0"
+                        />
+                      ) : attachment.fileType === "image" ? (
+                        <ImageIcon
+                          className="w-3.5 h-3.5 shrink-0"
+                          style={{ color: themeAccent }}
+                        />
+                      ) : (
+                        <FileText
+                          className="w-3.5 h-3.5 shrink-0"
+                          style={{ color: themeAccent }}
+                        />
+                      )}
+                      <span className="truncate max-w-[190px] font-medium">
+                        {attachment.filename}
+                      </span>
+                      {attachment.size ? (
+                        <span className="text-[10.5px] opacity-60 tabular-nums">
+                          {formatFileSize(attachment.size)}
+                        </span>
+                      ) : null}
+                      {attachment.uploadStatus === "uploading" && (
+                        <Loader2 className="w-3 h-3 animate-spin opacity-80" />
+                      )}
+                      {attachment.uploadStatus === "success" && (
+                        <Check className="w-3 h-3 text-emerald-400" />
+                      )}
+                      {attachment.uploadStatus === "error" && (
+                        <AlertCircle className="w-3 h-3 text-rose-400" />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => clearLocalAttachment(true)}
+                        className="opacity-65 hover:opacity-100 cursor-pointer"
+                        aria-label="Remove attachment"
+                        title="Remove attachment"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   )}
-                </button>
-              </div>
-            }
-          />
+
+                  {(isListening || isTranscribing) && (
+                    <div
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium ${
+                        isListening
+                          ? "bg-rose-500/15 border-rose-500/30 text-rose-400"
+                          : isDark
+                            ? "bg-white/[0.06] border-white/10 text-slate-300"
+                            : "bg-slate-100 border-slate-200 text-slate-600"
+                      }`}
+                    >
+                      {isTranscribing ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+                      )}
+                      <span>
+                        {isTranscribing ? "Transcribing speech…" : "Recording voice…"}
+                      </span>
+                    </div>
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            <PromptBox
+              value={inputText}
+              onValueChange={setInputText}
+              onSubmit={handleSend}
+              status={isLoading ? "streaming" : "idle"}
+              placeholder={
+                attachment
+                  ? `Ask Amigo about ${attachment.filename}...`
+                  : "Message Amigo..."
+              }
+              efforts={PROMPT_EFFORTS}
+              hint="Enter to send"
+              disabled={isLoading || isUploading}
+              className={`w-full border transition-colors shadow-2xl ${
+                isDark
+                  ? "bg-[#0e0e13] border-white/[0.11] focus-within:border-white/[0.22] text-white"
+                  : "bg-slate-50 border-slate-200 focus-within:border-slate-300 text-slate-900"
+              }`}
+              actions={
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={isLoading || isUploading}
+                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                      isDark
+                        ? "text-slate-300 hover:text-white hover:bg-white/10"
+                        : "text-slate-600 hover:text-black hover:bg-black/5"
+                    }`}
+                    aria-label="Attach file or image"
+                    title="Attach file or image"
+                  >
+                    <Paperclip className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleMic}
+                    disabled={isTranscribing || isLoading}
+                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                      isListening
+                        ? "bg-rose-500 text-white shadow-md"
+                        : isDark
+                          ? "text-slate-300 hover:text-white hover:bg-white/10"
+                          : "text-slate-600 hover:text-black hover:bg-black/5"
+                    }`}
+                    aria-label={
+                      isTranscribing
+                        ? "Transcribing speech"
+                        : isListening
+                          ? "Stop recording"
+                          : "Voice dictation"
+                    }
+                    title={
+                      isTranscribing
+                        ? "Transcribing..."
+                        : isListening
+                          ? "Stop recording"
+                          : "Voice dictation"
+                    }
+                  >
+                    {isTranscribing ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : isListening ? (
+                      <Square className="w-3.5 h-3.5 fill-white" />
+                    ) : (
+                      <Mic className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              }
+            />
+          </div>
         </div>
       </div>
-    </div>
-  );
-};
+    );
+  }
+);
+ChatWorkspace.displayName = "ChatWorkspace";

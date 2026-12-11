@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1796907400.5706577,
-  "last_calendar_check": 1796907400.5706577,
-  "last_system_check": 1796907890.2902634,
+  "last_weather_check": 1796968131.4749198,
+  "last_calendar_check": 1796968131.4749198,
+  "last_system_check": 1796968559.5217385,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1796905508.2007113,
-  "active_window_start": 1796907890.290308,
-  "current_window_title": "Fixing RAG Memory Bug - Google Gemini and 2 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1796968131.4749198,
+  "active_window_start": 1796968559.5218048,
+  "current_window_title": "Amigo - Windows 11 Voice Assistant and 2 more pages - Personal - Microsoft\u200b Edge",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -69,6 +69,46 @@
       },
       "count": 30,
       "common_action": "chat"
+    },
+    "3_19": {
+      "actions": {
+        "stop_speaking": 1,
+        "set_timer": 1,
+        "web_search": 1,
+        "chat": 2,
+        "open_website": 1
+      },
+      "count": 6,
+      "common_action": "chat"
+    },
+    "3_20": {
+      "actions": {
+        "chat": 20,
+        "web_search": 2
+      },
+      "count": 22,
+      "common_action": "chat"
+    },
+    "3_21": {
+      "actions": {
+        "chat": 17,
+        "window_mgmt": 1,
+        "open_app": 2,
+        "read_window": 1,
+        "close_app": 1
+      },
+      "count": 22,
+      "common_action": "chat"
+    },
+    "4_11": {
+      "actions": {
+        "chat": 1,
+        "get_weather": 1,
+        "set_timer": 1,
+        "stock_quote": 2
+      },
+      "count": 5,
+      "common_action": "stock_quote"
     }
   },
   "dismissed_suggestions": [],

@@ -8,8 +8,23 @@
 
 @layer base {
   :root {
-    --font-fluent: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", Roboto, Helvetica, Arial, sans-serif;
+    --font-fluent: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", Roboto, Helvetica, Arial, sans-serif;
     --visual-viewport-height: 100dvh;
+
+    /* Theme-aware UI chrome tokens */
+    --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+    --scrollbar-thumb-hover: rgba(15, 23, 42, 0.30);
+    --autofill-text: #0f172a;
+    --selection-bg: rgba(56, 189, 248, 0.22);
+    --selection-fg: #0f172a;
+  }
+
+  .dark {
+    --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+    --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+    --autofill-text: #f1f5f9;
+    --selection-bg: rgba(56, 189, 248, 0.28);
+    --selection-fg: #f8fafc;
   }
 
   html, body {
@@ -17,6 +32,7 @@
     user-select: none;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
     overflow: hidden;
     overscroll-behavior: none;
     width: 100%;
@@ -40,13 +56,29 @@
   }
 
   html.dark, html.dark body, html.dark #root {
-    background-color: #0a0a0a;
+    background-color: #050507;
     color-scheme: dark;
   }
 
   html:not(.dark), html:not(.dark) body, html:not(.dark) #root {
-    background-color: #f5f5f5;
+    background-color: #ffffff;
     color-scheme: light;
+  }
+
+  /* Allow clean text selection inside interactive inputs, code, and chat content */
+  input,
+  textarea,
+  [contenteditable="true"],
+  pre,
+  code,
+  .select-text {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  ::selection {
+    background-color: var(--selection-bg);
+    color: var(--selection-fg);
   }
 
   /* Utility to hide scrollbars while maintaining touch scroll */
@@ -58,40 +90,56 @@
     scrollbar-width: none;
   }
 
-  /* Hardware-accelerated smooth scrolling container */
+  /* Smooth scrolling container without forcing an extra GPU stacking layer */
   .smooth-scroll-container {
     -webkit-overflow-scrolling: touch;
     overscroll-behavior: contain;
-    transform: translateZ(0);
+    scrollbar-gutter: stable;
   }
+
   * {
     @apply border-border outline-ring/50;
   }
+
   body {
     @apply bg-background text-foreground;
   }
+
   html {
     @apply font-sans;
   }
 }
 
-/* Windows 11 Acrylic / Mica glass effects - hardware accelerated */
+/* Fluent / Mica glass effects aligned with ActionCardDeck & TitleBar */
 .acrylic-glass {
-  background: rgba(14, 14, 24, 0.78);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  transform: translateZ(0);
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.068) 0%,
+    rgba(14, 14, 20, 0.82) 48%,
+    rgba(8, 8, 13, 0.88) 100%
+  );
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    0 14px 40px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  isolation: isolate;
 }
 
 .acrylic-glass-light {
-  background: rgba(255, 255, 255, 0.84);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  box-shadow: 0 16px 32px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.8);
-  transform: translateZ(0);
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.94) 0%,
+    rgba(248, 250, 252, 0.86) 100%
+  );
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  box-shadow:
+    0 12px 32px rgba(15, 23, 42, 0.07),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  isolation: isolate;
 }
 
 .card-bracket {
@@ -124,19 +172,18 @@
   border-bottom-right-radius: 4px;
 }
 
-/* Hardware-accelerated calm floating keyframe (pure compositor execution) */
+/* Compositor-only calm floating keyframe */
 @keyframes calm-float {
   0%, 100% {
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
   50% {
-    transform: translateY(-4px);
+    transform: translate3d(0, -4px, 0);
   }
 }
 
 .animate-calm-float {
   animation: calm-float 4.2s ease-in-out infinite;
-  will-change: transform;
 }
 
 @keyframes shimmer-sweep {
@@ -153,15 +200,18 @@
   animation: shimmer-sweep 3s linear infinite;
 }
 
-/* Universal GPU acceleration & jitter-free rendering */
+/* Lightweight compositor promotion without permanent VRAM bloat */
 .smooth-gpu {
   transform: translate3d(0, 0, 0);
   backface-visibility: hidden;
-  perspective: 1000px;
-  will-change: transform, opacity;
 }
 
-/* Custom thin scrollbar */
+/* Theme-aware thin scrollbars (Chromium, Safari, Firefox) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -172,12 +222,13 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.15);
+  background: var(--scrollbar-thumb);
   border-radius: 9999px;
+  transition: background-color 150ms ease;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.3);
+  background: var(--scrollbar-thumb-hover);
 }
 
 /* Dynamic Glowing Text Caret */
@@ -200,8 +251,8 @@
   display: grid;
   place-items: center;
   isolation: isolate;
+  contain: layout style;
   transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;
-  will-change: transform, opacity;
 }
 
 .amigo-orb-stage.compact {
@@ -220,8 +271,7 @@
   transform: translate3d(0, 0, 0);
   transform-origin: center;
   transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), color 0.45s ease;
-  will-change: transform;
-  /* Single tight 8px luminous glow (100x faster than stacked 24/52/85px blurs) */
+  /* Single tight 8px luminous glow to stay fast on integrated GPUs */
   filter: brightness(1.32) saturate(1.22) drop-shadow(0 0 8px currentColor);
 }
 
@@ -243,7 +293,6 @@
 
 .orb-ripple-ring {
   animation: orb-click-ripple 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  will-change: transform, opacity;
 }
 
 .amigo-listening-dot {
@@ -251,8 +300,14 @@
 }
 
 @keyframes amigo-listening-pulse {
-  0%, 100% { opacity: 0.45; transform: scale(0.8); }
-  50% { opacity: 1; transform: scale(1); }
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 @media (max-width: 640px) {
@@ -262,18 +317,18 @@
   }
 }
 
-/* Prevent browser autofill background color overrides and forced white styling */
+/* Theme-aware autofill styling (readable in both light and dark modes) */
 input:-webkit-autofill,
-input:-webkit-autofill:hover, 
-input:-webkit-autofill:focus, 
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
 input:-webkit-autofill:active {
   -webkit-background-clip: text;
-  -webkit-text-fill-color: #f1f5f9 !important;
+  -webkit-text-fill-color: var(--autofill-text) !important;
   transition: background-color 5000s ease-in-out 0s;
   box-shadow: inset 0 0 20px 20px transparent !important;
 }
 
-/* Suppress native browser search cancel (X) buttons to eliminate duplicate clear icons */
+/* Suppress native browser search cancel (X) buttons to avoid duplicate clear icons */
 input[type="search"]::-webkit-search-cancel-button,
 input[type="search"]::-webkit-search-decoration,
 input[type="search"]::-webkit-search-results-button,
@@ -283,7 +338,7 @@ input[type="search"]::-webkit-search-results-decoration {
   display: none !important;
 }
 
-/* GPU-Accelerated Hardware Laser Stream for IntentBridgeHUD (Zero JS CPU load, 120 FPS fluid) */
+/* Hardware-accelerated laser stream for IntentBridgeHUD */
 @keyframes laser-stream-flow {
   0% {
     stroke-dashoffset: 64;
@@ -296,12 +351,43 @@ input[type="search"]::-webkit-search-results-decoration {
 .laser-beam-stream {
   stroke-dasharray: 28 28;
   animation: laser-stream-flow 1.2s linear infinite;
-  will-change: stroke-dashoffset;
+}
+
+@keyframes aiStatusShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.animate-ai-shimmer {
+  background-size: 200% 100% !important;
+  animation: aiStatusShimmer 2.4s linear infinite !important;
+}
+
+/* Respect OS reduced-motion preference (synced with Framer Motion useReducedMotion) */
+@media (prefers-reduced-motion: reduce) {
+  .animate-calm-float,
+  .animate-shimmer-sweep,
+  .animate-ai-shimmer,
+  .amigo-listening-dot,
+  .laser-beam-stream,
+  .orb-ripple-ring {
+    animation: none !important;
+  }
+
+  .amigo-orb-stage,
+  .amigo-orb-core,
+  .text-input-glowing-cursor {
+    transition-duration: 0.01ms !important;
+  }
 }
 
 @theme inline {
   --font-heading: var(--font-sans);
-  --font-sans: 'Geist Variable', sans-serif;
+  --font-sans: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", Roboto, sans-serif;
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -378,11 +464,11 @@ input[type="search"]::-webkit-search-results-decoration {
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
+  --background: #050507;
   --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
+  --card: #0e0e13;
   --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
+  --popover: #0e0e13;
   --popover-foreground: oklch(0.985 0 0);
   --primary: oklch(0.922 0 0);
   --primary-foreground: oklch(0.205 0 0);
@@ -401,7 +487,7 @@ input[type="search"]::-webkit-search-results-decoration {
   --chart-3: oklch(0.439 0 0);
   --chart-4: oklch(0.371 0 0);
   --chart-5: oklch(0.269 0 0);
-  --sidebar: oklch(0.205 0 0);
+  --sidebar: #0a0a0f;
   --sidebar-foreground: oklch(0.985 0 0);
   --sidebar-primary: oklch(0.488 0.243 264.376);
   --sidebar-primary-foreground: oklch(0.985 0 0);
@@ -409,18 +495,4 @@ input[type="search"]::-webkit-search-results-decoration {
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.556 0 0);
-}
-
-@keyframes aiStatusShimmer {
-  0% {
-    background-position: 200% 0;
-  }
-  100% {
-    background-position: -200% 0;
-  }
-}
-
-.animate-ai-shimmer {
-  background-size: 200% 100% !important;
-  animation: aiStatusShimmer 2.4s linear infinite !important;
 }
