@@ -1,4 +1,4 @@
-"""
+﻿"""
 OS automation layer for the Amigo voice assistant (Windows-first).
 
 Design notes
@@ -32,7 +32,11 @@ import sys
 import threading
 import time
 from typing import Any
-import winreg
+
+try:
+    import winreg
+except ImportError:  # Non-Windows import support
+    winreg = None
 
 try:
     import pyautogui
@@ -61,12 +65,12 @@ from amigo.utils.common import env_number as _env_number, powershell as _powersh
 
 
 FOCUS_SETTLE_DELAY = _env_number("AMIGO_FOCUS_DELAY", 0.1)
-PASTE_SETTLE_DELAY = _env_number("AMIGO_PASTE_DELAY", 0.15)
 NEW_TAB_DELAY = _env_number("AMIGO_NEW_TAB_DELAY", 0.3)
 TYPE_INTERVAL = _env_number("AMIGO_TYPE_INTERVAL", 0.015)
 DEFAULT_SCROLL = _env_number("AMIGO_SCROLL_AMOUNT", 600, int)
 DEFAULT_VOLUME_STEP = _env_number("AMIGO_VOLUME_STEP", 10, int)
 DEFAULT_RESTART_DELAY = _env_number("AMIGO_RESTART_DELAY", 30, int)
+DEFAULT_SHUTDOWN_DELAY = _env_number("AMIGO_SHUTDOWN_DELAY", 5, int)
 CLOSE_GRACE_SECONDS = _env_number("AMIGO_CLOSE_GRACE", 2.0)
 FUZZY_CUTOFF = _env_number("AMIGO_FUZZY_CUTOFF", 0.78)
 MEDIA_QUERY_TIMEOUT = _env_number("AMIGO_MEDIA_TIMEOUT", 8.0)
@@ -78,7 +82,6 @@ MAX_SHUTDOWN_DELAY = 315_360_000
 _BASE_DIR = Path(__file__).resolve().parent
 MEDIA_SCRIPT = Path(os.environ.get("AMIGO_MEDIA_SCRIPT", _BASE_DIR / "get_media.ps1"))
 ALIAS_FILE = Path(os.environ.get("AMIGO_APP_ALIASES", _BASE_DIR / "app_aliases.json"))
-CATEGORY_ALIAS_FILE = _BASE_DIR / "system_category_aliases.json"
 
 # Critical OS processes that must never be terminated
 _PROTECTED_PROCESSES = frozenset({
@@ -308,7 +311,7 @@ def _press_media_key(vk: int, gui_name: str) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Typing & Clipboard Injection
+# Typing
 # --------------------------------------------------------------------------- #
 def _send_unicode(text: str) -> None:
     """Types arbitrary Unicode text (Indic scripts, emoji, accents, symbols) via SendInput."""
@@ -344,47 +347,19 @@ def _type_literal(text: str) -> None:
         _send_unicode(text)
         return
     if not text.isascii():
-        log.warning("Non-ASCII text cannot be typed without clipboard support; characters may be lost")
+        log.warning("Non-ASCII text cannot be typed directly; characters may be lost")
     _gui().write(text, interval=TYPE_INTERVAL)
-
-
-def _paste_text(text: str) -> bool:
-    """Paste via clipboard, restoring previous text clipboard afterwards."""
-    try:
-        import pyperclip
-    except ImportError:
-        return False
-    try:
-        try:
-            previous = pyperclip.paste()
-        except Exception:
-            previous = None
-        pyperclip.copy(text)
-        _gui().hotkey("ctrl", "v")
-        time.sleep(PASTE_SETTLE_DELAY)
-        if previous:
-            try:
-                pyperclip.copy(previous)
-            except Exception:
-                pass
-        return True
-    except Exception as exc:
-        log.warning("Clipboard paste failed (%s); falling back to typing", exc)
-        return False
 
 
 @_guarded("typing text")
 def type_text(text):
-    """Types or pastes text into the active window/application."""
+    """Types text into the active window/application."""
     if not text:
         return False
     text = str(text)
     time.sleep(FOCUS_SETTLE_DELAY)
-    if _paste_text(text):
-        log.info("Pasted text into active window (%d chars)", len(text))
-    else:
-        _type_literal(text)
-        log.info("Typed text (%d chars)", len(text))
+    _type_literal(text)
+    log.info("Typed text (%d chars)", len(text))
     return True
 
 
@@ -429,8 +404,7 @@ def new_tab(url=""):
     if url:
         time.sleep(NEW_TAB_DELAY)
         gui.hotkey("ctrl", "l")
-        if not _paste_text(str(url)):
-            _type_literal(str(url))
+        _type_literal(str(url))
         gui.press("enter")
     log.info("Opened new tab: %s", url)
     return True
@@ -596,11 +570,15 @@ def _close_process_group(procs, windows, *, allow_terminate: bool, force: bool) 
             still_visible = {pid for _h, pid, _t, _c in _enum_visible_windows()}
             to_kill = [p for p in alive if force or p.pid not in still_visible]
             for p in to_kill:
+                protected_names = _PROTECTED_PROCESSES | _WINDOW_ONLY_PROCESSES
+                protected_pids = _protected_pids()
                 for child in p.children(recursive=True):
                     try:
-                        child.terminate()
-                    except psutil.Error:
-                        pass
+                        child_name = re.sub(r"\.exe$", "", child.name().lower())
+                        if child_name not in protected_names and child.pid not in protected_pids:
+                            child.terminate()
+                    except (psutil.Error, OSError):
+                        continue
                 try:
                     p.terminate()
                 except psutil.Error:
@@ -1011,10 +989,10 @@ def set_volume(level: int | str) -> tuple[bool, str]:
                     pass
 
         _with_endpoint_volume(_apply)
-        return True, f"Volume set to {level_int} percent."
+        return True, "VOLUME_SET"
     except Exception as exc:
         log.error("Volume error: %s", exc)
-        return False, f"Could not adjust volume to {level} percent."
+        return False, "VOLUME_SET_FAILED"
 
 
 def get_brightness() -> int | None:
@@ -1044,12 +1022,12 @@ def set_brightness(level: int | str) -> tuple[bool, str]:
         level_int = _parse_percent(level)
     except ValueError as exc:
         log.error("Brightness error: %s", exc)
-        return False, f"Could not understand brightness level {level}."
+        return False, "BRIGHTNESS_LEVEL_INVALID"
 
     try:
         import screen_brightness_control as sbc
         sbc.set_brightness(level_int)
-        return True, f"Screen brightness set to {level_int} percent."
+        return True, "BRIGHTNESS_SET"
     except Exception as exc:
         log.info("screen_brightness_control unavailable/failed (%s); trying CIM", exc)
 
@@ -1060,11 +1038,11 @@ def set_brightness(level: int | str) -> tuple[bool, str]:
         )
         r = _run_hidden([_powershell(), "-NoProfile", "-Command", ps_cmd])
         if r.returncode == 0 and not r.stderr.strip():
-            return True, f"Screen brightness set to {level_int} percent."
+            return True, "BRIGHTNESS_SET"
         log.error("CIM brightness failed: %s", (r.stderr or r.stdout).strip())
     except Exception as exc:
         log.error("Brightness error: %s", exc)
-    return False, f"Could not adjust brightness to {level_int} percent."
+    return False, "BRIGHTNESS_SET_FAILED"
 
 
 def get_system_status() -> dict:
@@ -1118,388 +1096,6 @@ except Exception as _settings_err:
 
     def reload_catalog():
         return 0
-
-
-# --------------------------------------------------------------------------- #
-# Unified Windows System Controller (Zero Duplicate Hardware/URI Tables)
-# --------------------------------------------------------------------------- #
-class WindowsSystemController:
-    """
-    Executes native Windows hardware and OS adjustments via structured parameters.
-    All methods return standardized dicts for JSON serialization.
-    """
-
-    @staticmethod
-    def _run_powershell(script: str, timeout: float = 12.0) -> subprocess.CompletedProcess:
-        return _run_hidden([_powershell(), "-NoProfile", "-NonInteractive", "-Command", script], timeout=timeout)
-
-    @classmethod
-    def get_wifi_status(cls) -> dict[str, Any]:
-        ps_script = """
-        Add-Type -AssemblyName System.Runtime.WindowsRuntime
-        $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? {
-            $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-        })[0]
-        Function Await($WinRtTask, $ResultType) {
-            $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-            $netTask = $asTask.Invoke($null, @($WinRtTask))
-            $netTask.Wait(-1) | Out-Null
-            $netTask.Result
-        }
-        [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
-        [Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
-        Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
-        $radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
-        $target = $radios | ? { $_.Kind -eq 'WiFi' }
-        $state = if ($target) { $target[0].State.ToString() } else { 'Unknown' }
-
-        [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime] | Out-Null
-        $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
-        $profileName = if ($profile) { $profile.ProfileName } else { '' }
-        $isWlan = if ($profile) { $profile.IsWlanConnectionProfile.ToString() } else { 'False' }
-
-        Write-Output ($state + '|' + $profileName + '|' + $isWlan)
-        """
-        try:
-            res = cls._run_powershell(ps_script)
-            parts = res.stdout.strip().split("|")
-            state = parts[0].strip() if len(parts) > 0 else "Unknown"
-            profile = parts[1].strip() if len(parts) > 1 else ""
-            is_wlan = parts[2].strip().lower() == "true" if len(parts) > 2 else False
-
-            is_connected = bool(profile and is_wlan)
-            return {
-                "status": "success",
-                "radio_state": state,
-                "connected": is_connected,
-                "profile": profile,
-                "is_wlan": is_wlan,
-            }
-        except Exception as exc:
-            return {
-                "status": "error",
-                "code": "WIFI_QUERY_FAILED",
-                "details": str(exc),
-                "radio_state": "Unknown",
-                "connected": False,
-                "profile": "",
-            }
-
-    @classmethod
-    def get_radio_state(cls, radio_type: str) -> dict[str, Any]:
-        valid_radios = {"wifi": "WiFi", "bluetooth": "Bluetooth"}
-        target_kind = valid_radios.get(radio_type.lower())
-        if not target_kind:
-            return {"status": "error", "code": "INVALID_RADIO_TYPE", "supported": list(valid_radios.keys())}
-
-        ps_script = f"""
-        Add-Type -AssemblyName System.Runtime.WindowsRuntime
-        $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? {{
-            $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-        }})[0]
-        Function Await($WinRtTask, $ResultType) {{
-            $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-            $netTask = $asTask.Invoke($null, @($WinRtTask))
-            $netTask.Wait(-1) | Out-Null
-            $netTask.Result
-        }}
-        [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
-        [Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
-        Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
-        $radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
-        $target = $radios | ? {{ $_.Kind -eq '{target_kind}' }}
-        if ($target) {{
-            Write-Output $target[0].State.ToString()
-        }} else {{
-            Write-Output "NOT_FOUND"
-        }}
-        """
-        try:
-            res = cls._run_powershell(ps_script)
-            out = res.stdout.strip()
-            if "On" in out:
-                return {"status": "success", "component": target_kind, "state": "On", "enabled": True}
-            if "Off" in out:
-                return {"status": "success", "component": target_kind, "state": "Off", "enabled": False}
-            if "NOT_FOUND" in out:
-                return {"status": "error", "code": "HARDWARE_NOT_FOUND", "component": target_kind}
-            return {"status": "success", "component": target_kind, "state": out, "enabled": out.lower() == "on"}
-        except Exception as exc:
-            return {"status": "error", "code": "QUERY_FAILED", "details": str(exc)}
-
-    @classmethod
-    def set_radio_state(cls, radio_type: str, enabled: bool) -> dict[str, Any]:
-        valid_radios = {"wifi": "WiFi", "bluetooth": "Bluetooth"}
-        target_kind = valid_radios.get(radio_type.lower())
-        if not target_kind:
-            return {"status": "error", "code": "INVALID_RADIO_TYPE", "supported": list(valid_radios.keys())}
-
-        if target_kind == "WiFi":
-            wifi_info = cls.get_wifi_status()
-            current_state = wifi_info.get("radio_state", "Unknown")
-            is_connected = wifi_info.get("connected", False)
-            profile_name = wifi_info.get("profile", "")
-
-            if enabled and current_state == "On":
-                if is_connected and profile_name:
-                    return {
-                        "status": "already_connected",
-                        "component": "WiFi",
-                        "enabled": True,
-                        "connected": True,
-                        "profile": profile_name,
-                        "message": f"Wi-Fi is already turned on and connected to {profile_name}.",
-                    }
-                return {
-                    "status": "already_on",
-                    "component": "WiFi",
-                    "enabled": True,
-                    "connected": False,
-                    "profile": profile_name,
-                    "message": "Wi-Fi is already turned on.",
-                }
-            if not enabled and current_state == "Off":
-                return {
-                    "status": "already_off",
-                    "component": "WiFi",
-                    "enabled": False,
-                    "message": "Wi-Fi is already turned off.",
-                }
-        elif target_kind == "Bluetooth":
-            bt_info = cls.get_radio_state("bluetooth")
-            if bt_info.get("status") == "success":
-                bt_on = bt_info.get("enabled", False)
-                if enabled and bt_on:
-                    return {
-                        "status": "already_on",
-                        "component": "Bluetooth",
-                        "enabled": True,
-                        "message": "Bluetooth is already turned on.",
-                    }
-                if not enabled and not bt_on:
-                    return {
-                        "status": "already_off",
-                        "component": "Bluetooth",
-                        "enabled": False,
-                        "message": "Bluetooth is already turned off.",
-                    }
-
-        target_state = "On" if enabled else "Off"
-        ps_script = f"""
-        Add-Type -AssemblyName System.Runtime.WindowsRuntime
-        $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? {{
-            $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-        }})[0]
-        Function Await($WinRtTask, $ResultType) {{
-            $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-            $netTask = $asTask.Invoke($null, @($WinRtTask))
-            $netTask.Wait(-1) | Out-Null
-            $netTask.Result
-        }}
-        [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
-        [Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
-        Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
-        $radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
-        $target = $radios | ? {{ $_.Kind -eq '{target_kind}' }}
-        if ($target) {{
-            foreach ($r in $target) {{
-                Await ($r.SetStateAsync('{target_state}')) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
-            }}
-            Write-Output "SUCCESS"
-        }} else {{
-            Write-Output "NOT_FOUND"
-        }}
-        """
-        try:
-            res = cls._run_powershell(ps_script)
-            if "SUCCESS" in res.stdout:
-                action_text = "turned on" if enabled else "turned off"
-                return {
-                    "status": "success",
-                    "component": target_kind,
-                    "enabled": enabled,
-                    "message": f"{target_kind} is now {action_text}.",
-                }
-            return {
-                "status": "error",
-                "code": "HARDWARE_NOT_FOUND",
-                "details": res.stderr.strip() or res.stdout.strip(),
-                "message": f"Could not find {target_kind} radio on this device.",
-            }
-        except Exception as e:
-            return {"status": "error", "code": "EXECUTION_FAILED", "details": str(e)}
-
-    @staticmethod
-    def get_color_theme() -> dict[str, Any]:
-        reg_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_READ)
-            val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-            winreg.CloseKey(key)
-            return {"status": "success", "component": "theme", "mode": "light" if val == 1 else "dark"}
-        except Exception as exc:
-            return {"status": "error", "code": "REGISTRY_READ_FAILED", "details": str(exc)}
-
-    @staticmethod
-    def set_color_theme(mode: str) -> dict[str, Any]:
-        m = mode.lower().strip()
-        if m not in ("dark", "light"):
-            return {"status": "error", "code": "INVALID_MODE", "supported": ["dark", "light"]}
-
-        val = 0 if m == "dark" else 1
-        reg_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path, 0, winreg.KEY_SET_VALUE)
-            winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, val)
-            winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, val)
-            winreg.CloseKey(key)
-
-            result = ctypes.c_long()
-            ctypes.windll.user32.SendMessageTimeoutW(
-                0xFFFF, 0x001A, 0, "ImmersiveColorSet", 0x0002, 2000, ctypes.byref(result)
-            )
-            return {"status": "success", "component": "theme", "mode": m, "message": f"Theme switched to {m} mode."}
-        except Exception as e:
-            return {"status": "error", "code": "REGISTRY_ERROR", "details": str(e)}
-
-    @staticmethod
-    def get_audio() -> dict[str, Any]:
-        level = get_volume()
-        if level is None:
-            return {"status": "error", "code": "AUDIO_ERROR"}
-        return {"status": "success", "component": "audio", "volume_level": level}
-
-    @staticmethod
-    def set_audio(level: int | None = None, mute_state: bool | None = None) -> dict[str, Any]:
-        state: dict[str, Any] = {}
-        msg_parts = []
-        if mute_state is not None:
-            if not mute(bool(mute_state)):
-                return {"status": "error", "code": "AUDIO_ERROR"}
-            state["muted"] = bool(mute_state)
-            msg_parts.append("muted" if mute_state else "unmuted")
-        if level is not None:
-            ok, msg = set_volume(level)
-            if not ok:
-                return {"status": "error", "code": "AUDIO_ERROR", "message": msg}
-            state["volume_level"] = _parse_percent(level)
-            msg_parts.append(msg.rstrip("."))
-        return {
-            "status": "success",
-            "component": "audio",
-            **state,
-            "message": " and ".join(msg_parts).capitalize() + "." if msg_parts else "Audio settings updated.",
-        }
-
-    @staticmethod
-    def get_brightness() -> dict[str, Any]:
-        level = get_brightness()
-        if level is None:
-            return {"status": "error", "code": "BRIGHTNESS_UNAVAILABLE"}
-        return {"status": "success", "component": "brightness", "level": level}
-
-    @staticmethod
-    def set_brightness(level: int) -> dict[str, Any]:
-        ok, msg = set_brightness(level)
-        if not ok:
-            return {"status": "error", "code": "BRIGHTNESS_ERROR", "message": msg}
-        return {"status": "success", "component": "brightness", "level": _parse_percent(level), "message": msg}
-
-    @staticmethod
-    def open_settings_page(uri_target: str) -> dict[str, Any]:
-        """Dynamically resolves settings page URI via settings_catalog.json (zero hardcoded maps)."""
-        try:
-            from amigo.utils.settings_resolver import resolve_setting
-        except ImportError:
-            from settings_resolver import resolve_setting
-
-        raw = str(uri_target or "").strip()
-        if raw.lower().startswith("ms-settings:"):
-            label, uri = raw, raw
-        else:
-            label, uri = resolve_setting(raw)
-        try:
-            os.startfile(uri)
-            return {"status": "success", "opened_uri": uri, "message": f"Opened {label} settings."}
-        except Exception as e:
-            return {"status": "error", "code": "URI_OPEN_FAILED", "details": str(e)}
-
-    @staticmethod
-    def system_power(action: str) -> dict[str, Any]:
-        act = action.lower().strip()
-        dispatch = {
-            "lock": lock_pc,
-            "sleep": sleep_pc,
-            "restart": restart_pc,
-        }
-        if act in dispatch:
-            ok = dispatch[act]()
-            return (
-                {"status": "success", "power_action": act, "message": f"Executing system {act}."}
-                if ok
-                else {"status": "error", "code": "POWER_ACTION_FAILED", "power_action": act}
-            )
-        if act == "shutdown":
-            _require_windows()
-            r = _run_hidden([_system_exe("shutdown"), "/s", "/t", "5"])
-            if r.returncode == 0:
-                return {"status": "success", "power_action": act, "message": "Shutting down in 5 seconds."}
-            return {"status": "error", "code": "POWER_ACTION_FAILED", "details": r.stderr.strip()}
-        return {
-            "status": "error",
-            "code": "INVALID_POWER_ACTION",
-            "supported": ["lock", "sleep", "shutdown", "restart"],
-        }
-
-
-_CATEGORY_ALIASES_CACHE: dict[str, Any] | None = None
-
-
-def _get_category_aliases() -> dict[str, Any]:
-    global _CATEGORY_ALIASES_CACHE
-    if _CATEGORY_ALIASES_CACHE is None:
-        try:
-            alias_data = json.loads(CATEGORY_ALIAS_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            alias_data = {}
-        alias_to_canon = {}
-        for canon, names in alias_data.items():
-            if canon != "power_actions" and isinstance(names, list):
-                for a in names:
-                    alias_to_canon[str(a).lower()] = canon
-        _CATEGORY_ALIASES_CACHE = {
-            "map": alias_to_canon,
-            "power_actions": set(alias_data.get("power_actions") or []),
-        }
-    return _CATEGORY_ALIASES_CACHE
-
-
-def control_windows_system(
-    category: str,
-    enabled: bool | None = None,
-    mode: str | None = None,
-    level: int | None = None,
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """Dispatches structured system control commands to WindowsSystemController."""
-    cat = (category or "").lower().strip()
-    aliases = _get_category_aliases()
-    canon = aliases["map"].get(cat, cat)
-    handlers = {
-        "wifi": lambda: WindowsSystemController.set_radio_state("wifi", bool(enabled)) if enabled is not None else WindowsSystemController.get_wifi_status(),
-        "bluetooth": lambda: WindowsSystemController.set_radio_state("bluetooth", bool(enabled)) if enabled is not None else WindowsSystemController.get_radio_state("bluetooth"),
-        "theme": lambda: WindowsSystemController.set_color_theme(mode or ("dark" if enabled is False else "light" if enabled is True else "dark")),
-        "audio": lambda: WindowsSystemController.set_audio(level=level, mute_state=(not enabled if enabled is not None else None)),
-        "brightness": lambda: WindowsSystemController.set_brightness(level) if level is not None else WindowsSystemController.get_brightness(),
-        "settings": lambda: WindowsSystemController.open_settings_page(mode or kwargs.get("uri", "")),
-        "power": lambda: WindowsSystemController.system_power(cat if cat in aliases["power_actions"] else (mode or "sleep")),
-    }
-    handler = handlers.get(canon)
-    return handler() if handler else {"status": "error", "message": f"Unknown category: {category}"}
-
 
 # --------------------------------------------------------------------------- #
 # Screen Pen Integration Forwarders

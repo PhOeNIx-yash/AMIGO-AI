@@ -28,8 +28,6 @@ from amigo.services.os_automation import (
     set_volume,
     get_system_status,
     get_system_media_info,
-    WindowsSystemController,
-    control_windows_system,
 )
 from amigo.services.os_settings import (
     change_setting,
@@ -82,8 +80,6 @@ __all__ = [
     "toggle_setting",
     "list_settings",
     "reload_catalog",
-    "WindowsSystemController",
-    "control_windows_system",
     "get_system_media_info",
     "read_text_from_image",
     "analyze_image",

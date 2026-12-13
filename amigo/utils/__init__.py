@@ -16,7 +16,7 @@ from amigo.utils.tool_registry import (
     _tool_chat,
 )
 from amigo.utils.network_utils import is_internet_connected
-from amigo.utils.settings_resolver import resolve_setting as resolve_settings
+from amigo.services.os_settings import resolve_setting as resolve_settings
 
 __all__ = [
     # TTS

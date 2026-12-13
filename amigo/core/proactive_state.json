@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1797094453.1646578,
-  "last_calendar_check": 1797095377.3283427,
-  "last_system_check": 1797095501.2555258,
+  "last_weather_check": 1797178481.4376254,
+  "last_calendar_check": 1797179402.1500268,
+  "last_system_check": 1797180266.0645921,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797094453.1646578,
-  "active_window_start": 1797095439.7599154,
-  "current_window_title": "(71) GTA 6 DESERVES GAME OF THE YEAR? Our Experience So Far | PART 7 - YouTube and 2 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1797178481.4376254,
+  "active_window_start": 1797180266.064665,
+  "current_window_title": "amigo-main - Antigravity IDE - os_settings.py",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -177,6 +177,32 @@
       },
       "count": 11,
       "common_action": "play_youtube"
+    },
+    "6_13": {
+      "actions": {
+        "play_youtube": 1
+      },
+      "count": 1,
+      "common_action": "play_youtube"
+    },
+    "6_14": {
+      "actions": {
+        "set_volume": 4,
+        "chat": 3,
+        "system_status": 2
+      },
+      "count": 9,
+      "common_action": "set_volume"
+    },
+    "6_21": {
+      "actions": {
+        "get_clipboard": 1,
+        "rewrite_clipboard": 1,
+        "web_search": 1,
+        "chat": 3
+      },
+      "count": 6,
+      "common_action": "chat"
     }
   },
   "dismissed_suggestions": [],

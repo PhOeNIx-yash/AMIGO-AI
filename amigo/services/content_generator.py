@@ -272,63 +272,8 @@ def _looks_like_code(text: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Cross-platform clipboard
+# Clipboard (pyperclip)
 # --------------------------------------------------------------------------- #
-
-def _copy_via_native_cli(text: str) -> bool:
-    system = platform.system()
-    candidates: List[Tuple[List[str], str]] = []
-
-    if system == "Darwin" and shutil.which("pbcopy"):
-        candidates.append((["pbcopy"], "utf-8"))
-    elif system == "Windows":
-        pwsh = shutil.which("powershell") or shutil.which("pwsh")
-        if pwsh:
-            candidates.append(([pwsh, "-NoProfile", "-Command", "$input | Set-Clipboard"], "utf-8"))
-        if shutil.which("clip"):
-            candidates.append((["clip"], "utf-16-le"))
-    else:
-        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-            candidates.append((["wl-copy"], "utf-8"))
-        if shutil.which("xclip"):
-            candidates.append((["xclip", "-selection", "clipboard"], "utf-8"))
-        if shutil.which("xsel"):
-            candidates.append((["xsel", "--clipboard", "--input"], "utf-8"))
-
-    for cmd, encoding in candidates:
-        try:
-            proc = subprocess.run(
-                cmd,
-                input=text.encode(encoding, errors="replace"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return True
-        except Exception as exc:
-            logger.debug("[Content] Clipboard command %s failed: %s", cmd[0], exc)
-    return False
-
-
-def _copy_via_tkinter(text: str) -> bool:
-    if platform.system() == "Linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        return False
-    try:
-        import tkinter as tk
-
-        root = tk.Tk()
-        root.withdraw()
-        root.clipboard_clear()
-        root.clipboard_append(text)
-        root.update()
-        root.destroy()
-        return True
-    except Exception as exc:
-        logger.debug("[Content] Tkinter clipboard fallback unavailable: %s", exc)
-        return False
-
 
 def _copy_to_clipboard(text: str) -> bool:
     try:
@@ -337,15 +282,33 @@ def _copy_to_clipboard(text: str) -> bool:
         pyperclip.copy(text)
         return True
     except Exception as exc:
-        logger.debug("[Content] pyperclip unavailable or failed: %s", exc)
+        logger.warning("[Content] pyperclip copy failed: %s", exc)
+        return False
 
-    if _copy_via_native_cli(text):
-        return True
-    if _copy_via_tkinter(text):
-        return True
 
-    logger.warning("[Content] All clipboard backends failed")
-    return False
+def _read_from_clipboard() -> str:
+    try:
+        import pyperclip
+
+        text = pyperclip.paste()
+        return "" if text is None else str(text)
+    except Exception as exc:
+        logger.warning("[Content] pyperclip paste failed: %s", exc)
+        return ""
+
+
+def paste_text_preserving_clipboard(text: str) -> bool:
+    """Paste text into the active window via clipboard, restoring prior clipboard text afterwards."""
+    if not text:
+        return False
+    previous = _read_from_clipboard()
+    try:
+        if not _paste_from_clipboard(str(text)):
+            return False
+        return True
+    finally:
+        if previous is not None:
+            _copy_to_clipboard(previous)
 
 
 # --------------------------------------------------------------------------- #
@@ -1511,6 +1474,22 @@ def _build_revision_prompt(
     )
 
 
+def _build_clipboard_rewrite_prompt(
+    *, source_text: str, instruction: str, tone: str, query: str, sys_context: str
+) -> str:
+    tone_line = f"Target tone: {tone}\n" if tone else ""
+    request = instruction if not query or query == instruction else f"{instruction}\n(Original request: {query})"
+    return (
+        "You are rewriting text from the user's clipboard according to their instructions.\n\n"
+        f"--- REAL-TIME SYSTEM & DATE CONTEXT ---\n{sys_context}\n\n"
+        f"--- ORIGINAL TEXT ---\n{source_text}\n\n"
+        f"--- REWRITE INSTRUCTION ---\n{request}\n{tone_line}\n"
+        "INSTRUCTIONS:\n"
+        "1. Apply the requested grammar, tone, clarity, or formatting improvements while preserving the original meaning, facts, names, and language unless asked to translate.\n"
+        "2. Output ONLY the rewritten text itself with no preamble, quotes, or meta-commentary."
+    )
+
+
 def _same_text(a: str, b: str) -> bool:
     """Exact trimmed comparison so casing or indentation revisions are never falsely rejected."""
     return a.strip() == b.strip()
@@ -1861,3 +1840,76 @@ def type_text(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str],
             msg += " I copied the text to your clipboard instead."
         return msg, None, {"status": "error"}
     return f"Inserted content into {name}.", None, {}
+
+
+def rewrite_clipboard(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
+    """Rewrite text from the clipboard (fixing grammar, tone, or style) and copy it back."""
+    p = _as_params(params)
+    query = _clean_str(query)
+    tone = _clean_str(p.get("tone"))
+    instruction = _first_text(p.get("instruction"), p.get("feedback"), tone, query)
+    raw_override = p.get("text")
+    source_text = _clean_str(raw_override) if raw_override is not None else _read_from_clipboard().strip()
+
+    if not source_text:
+        return (
+            "Your clipboard is empty. Copy some text first, then tell me how you'd like it rewritten.",
+            None,
+            {"status": "empty_clipboard", "clipboard": ""},
+        )
+
+    if not instruction:
+        return (
+            "How would you like me to rewrite your clipboard text? For example, fix grammar, make it professional, or make it shorter.",
+            None,
+            {"status": "missing_instruction", "original_content": source_text},
+        )
+
+    max_tokens = _coerce_int(p.get("max_tokens"), DEFAULT_MAX_TOKENS, MIN_TOKENS, MAX_TOKENS_CAP)
+    expect_code = _looks_like_code(source_text)
+    prompt = _build_clipboard_rewrite_prompt(
+        source_text=source_text,
+        instruction=instruction,
+        tone=tone,
+        query=query,
+        sys_context=build_temporal_and_user_context(),
+    )
+
+    try:
+        rewritten = _generate_text(prompt, max_tokens=max_tokens, expect_code=expect_code)
+    except GenerationError as exc:
+        logger.warning("[Rewrite Clipboard] Failed: %s", exc)
+        return (
+            "Sorry, I couldn't rewrite your clipboard text right now. Please try again.",
+            None,
+            {"status": "error", "error": str(exc)},
+        )
+
+    draft = DraftState(
+        content=rewritten,
+        content_type="rewrite",
+        topic=instruction,
+        tone=tone or DEFAULT_TONE,
+        destination="clipboard",
+        recipient="",
+        history=[source_text, rewritten],
+        timestamp=time.time(),
+    )
+    _save_draft(draft)
+
+    copied = _copy_to_clipboard(rewritten)
+    if copied:
+        reply = "I've rewritten your clipboard text and copied it back to your clipboard."
+    else:
+        reply = "I've rewritten the text, but couldn't copy it back to your clipboard."
+
+    return reply, None, {
+        "intent": "rewrite_clipboard",
+        "generated_content": rewritten,
+        "original_content": source_text,
+        "instruction": instruction,
+        "content_type": "rewrite",
+        "copied_to_clipboard": copied,
+        "clipboard": rewritten if copied else source_text,
+        "showGeneratedPanel": True,
+    }

@@ -55,6 +55,7 @@ from amigo.services.content_generator import (
     insert_content as _tool_insert_content,
     regenerate_content as _tool_regenerate_content,
     revert_content as _tool_revert_content,
+    rewrite_clipboard as _tool_rewrite_clipboard,
     type_text as _tool_type_text,
 )
 from amigo.services.weather import get_weather_data, weather_command
@@ -70,7 +71,7 @@ from amigo.services.web_search import (
 from amigo.utils.calculate import Calc
 from amigo.utils.common import env_float as _env_float, env_int as _env_int, safe_int as _safe_int
 from amigo.utils.network_utils import is_internet_connected
-from amigo.utils.settings_resolver import open_setting
+from amigo.services.os_settings import open_setting
 
 logger = logging.getLogger("amigo.tool_registry")
 
@@ -1673,31 +1674,6 @@ def _tool_open_settings(params, query, spoken):
     return "", None, {"status": "opened", "setting": target}
 
 
-def _tool_control_windows_system(params, query, spoken):
-    params = params if isinstance(params, dict) else {}
-    category = _as_str(params.get("category") or params.get("action")).lower()
-    try:
-        from amigo.services.os_automation import control_windows_system
-        res = control_windows_system(
-            category=category,
-            enabled=params.get("enabled"),
-            mode=params.get("mode"),
-            level=params.get("level"),
-        )
-        if isinstance(res, tuple):
-            return (res[1] or "Which system power setting would you like to adjust?"), None, {"status": "missing_param"}
-        msg = res.get("message")
-        if not msg:
-            if res.get("status") in ("success", "already_connected", "already_on", "already_off"):
-                msg = f"{category.capitalize()} status updated successfully."
-            else:
-                msg = res.get("details") or res.get("code") or f"Could not adjust {category}."
-        return msg, None, res
-    except Exception as exc:
-        logger.error("[Control Windows System Error]: %s", exc)
-        return f"Could not adjust system {category}: {exc}", None, {"status": "error", "error": str(exc)}
-
-
 def _tool_screen_pen_guide(params, query, spoken):
     params = params if isinstance(params, dict) else {}
     from amigo.services.screen_pen import screen_pen_guide
@@ -2202,7 +2178,6 @@ UI_TOOL_HANDLERS = {
     "change_setting":         _tool_change_setting,
     "get_setting":            _tool_get_setting,
     "toggle_setting":         _tool_change_setting,
-    "control_windows_system": _tool_control_windows_system,
     "screen_pen_annotate":    _tool_screen_pen_annotate,
     "screen_pen_guide":       _tool_screen_pen_guide,
     "screen_pen":             _tool_screen_pen_annotate,
@@ -2250,6 +2225,7 @@ UI_TOOL_HANDLERS = {
     "regenerate_content":     _tool_regenerate_content,
     "revert_content":         _tool_revert_content,
     "insert_content":         _tool_insert_content,
+    "rewrite_clipboard":      _tool_rewrite_clipboard,
     "empty_recycle_bin":      _tool_empty_recycle_bin,
     "lock_pc":                _tool_lock_pc,
     "sleep_pc":               _tool_sleep_pc,
@@ -2615,19 +2591,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         core=True,
     ),
     _tool(
-        "control_windows_system",
-        "Control hardware power profiles or system modes.",
-        {
-            "category": _p("string", "System category or power profile"),
-            "action": _p("string", "Action or mode name"),
-            "enabled": _p("boolean", "Enable or disable state"),
-            "mode": _p("string", "Target mode"),
-            "level": _p("integer", "Optional numeric level"),
-        },
-        any_required=("category", "action"),
-        core=True,
-    ),
-    _tool(
         "screen_pen_annotate",
         "Render diagrams, charts, maps, models, or on-screen UI marks when requested.",
         {
@@ -2826,6 +2789,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool("confirm_action", "Confirm a pending action.", {}, core=True),
     _tool("cancel_action", "Cancel a pending action.", {}, core=True),
     _tool("get_clipboard", "Read text from the clipboard.", {}, core=True, produces_output=True, tool_aliases={"get_clipboard_content": {}}),
+    _tool(
+        "rewrite_clipboard",
+        "Rewrite clipboard text (fix grammar, change tone, or polish) and copy it back to the clipboard.",
+        {
+            "instruction": _p("string", "How to rewrite the text (e.g. fix grammar, make professional, shorten)"),
+            "tone": _p("string", "Optional target tone"),
+            "text": _p("string", "Optional text to rewrite instead of reading the clipboard"),
+        },
+        ["instruction"],
+        core=True,
+        produces_output=True,
+    ),
     _tool("stop", "Stop active speech output.", {}, core=True),
     _tool("exit", "Exit the assistant.", {}, core=True),
     _tool(

@@ -213,9 +213,67 @@ class TestSettingsResolver(unittest.TestCase):
     """Tests for settings resolver (unchanged)."""
     
     def test_settings_resolver_word_boundary(self):
-        from amigo.utils import settings_resolver
-        label, uri = settings_resolver.resolve_setting("opened files in background")
+        from amigo.services import os_settings
+        label, uri = os_settings.resolve_setting("opened files in background")
         self.assertNotIn("Pen", label)
+
+
+class TestContentGeneratorClipboard(SafeOSTestCase):
+    """Tests for clipboard removal from os_automation and rewrite_clipboard in content_generator."""
+
+    def test_os_automation_has_no_clipboard_injection(self):
+        from amigo.services import os_automation
+        self.assertFalse(hasattr(os_automation, "_paste_text"))
+
+    def test_rewrite_clipboard_rewrites_and_copies_back(self):
+        from amigo.services import content_generator
+        with patch.object(content_generator, "_read_from_clipboard", return_value="i has a quick question about tomorow"), \
+             patch.object(content_generator, "_generate_text", return_value="I have a quick question about tomorrow.") as mock_gen, \
+             patch.object(content_generator, "_copy_to_clipboard", return_value=True) as mock_copy, \
+             patch.object(content_generator, "_save_draft", return_value=True):
+            reply, url, meta = tool_registry.execute_tool(
+                "rewrite_clipboard",
+                {"instruction": "fix grammar"},
+                query="fix grammar on my clipboard",
+                spoken="",
+            )
+
+        self.assertIsNone(url)
+        self.assertIn("copied it back to your clipboard", reply.lower())
+        mock_gen.assert_called_once()
+        mock_copy.assert_called_once_with("I have a quick question about tomorrow.")
+        self.assertEqual(meta["intent"], "rewrite_clipboard")
+        self.assertEqual(meta["generated_content"], "I have a quick question about tomorrow.")
+        self.assertEqual(meta["original_content"], "i has a quick question about tomorow")
+        self.assertTrue(meta["copied_to_clipboard"])
+
+    def test_rewrite_clipboard_empty_clipboard_clarifies(self):
+        from amigo.services import content_generator
+        with patch.object(content_generator, "_read_from_clipboard", return_value="   "), \
+             patch.object(content_generator, "_generate_text") as mock_gen:
+            reply, _url, meta = content_generator.rewrite_clipboard(
+                {"instruction": "fix grammar"},
+                query="fix grammar",
+                spoken="",
+            )
+
+        mock_gen.assert_not_called()
+        self.assertIn("empty", reply.lower())
+        self.assertEqual(meta["status"], "empty_clipboard")
+
+    def test_rewrite_clipboard_missing_instruction_clarifies(self):
+        from amigo.services import content_generator
+        with patch.object(content_generator, "_read_from_clipboard", return_value="Some copied text"), \
+             patch.object(content_generator, "_generate_text") as mock_gen:
+            reply, _url, meta = content_generator.rewrite_clipboard(
+                {},
+                query="",
+                spoken="",
+            )
+
+        mock_gen.assert_not_called()
+        self.assertIn("how would you like", reply.lower())
+        self.assertEqual(meta["status"], "missing_instruction")
 
 
 if __name__ == "__main__":

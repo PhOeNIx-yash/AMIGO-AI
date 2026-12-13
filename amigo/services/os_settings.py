@@ -1408,3 +1408,82 @@ def validate_catalog() -> list[str]:
         except Exception as exc:
             problems.append(f"discovery.powercfg.{key}: bad regex ({exc})")
     return problems
+
+
+# --------------------------------------------------------------------------- #
+# Settings Page URI Resolution (ms-settings:)
+# --------------------------------------------------------------------------- #
+_PAGES_CACHE: dict | None = None
+_PAGE_KEYWORDS: dict[str, tuple[str, str]] = {}
+
+
+def _ensure_pages_loaded() -> None:
+    global _PAGES_CACHE, _PAGE_KEYWORDS
+    if _PAGES_CACHE is not None:
+        return
+    try:
+        with open(CATALOG_FILE, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+
+    _PAGES_CACHE = data
+    pages_data = data.get("settings_pages", {})
+    raw_table = pages_data.get("table", [])
+    raw_aliases = pages_data.get("aliases", {})
+
+    table = [(str(item[0]), str(item[1])) for item in raw_table if len(item) >= 2]
+    aliases = {str(k).lower().strip(): (str(v[0]), str(v[1])) for k, v in raw_aliases.items() if len(v) >= 2}
+
+    kw_map = dict(aliases)
+    for label, uri in table:
+        kw_map.setdefault(label.lower(), (label, uri))
+        for word in re.findall(r"[^\W_]+", label.lower(), flags=re.UNICODE):
+            if word and word not in kw_map:
+                kw_map[word] = (label, uri)
+    _PAGE_KEYWORDS = kw_map
+
+
+def resolve_setting(setting: str) -> tuple[str, str]:
+    """Resolve a settings target string to (display_name, ms-settings URI) from settings_catalog.json."""
+    _ensure_pages_loaded()
+    s = (setting or "").lower().strip()
+    if not s:
+        return "Windows", "ms-settings:"
+    if s.startswith("ms-settings:"):
+        return s, s
+    if s in _PAGE_KEYWORDS:
+        return _PAGE_KEYWORDS[s]
+
+    tokens = [t for t in re.findall(r"[^\W_]+", s, flags=re.UNICODE) if t]
+    best_label, best_uri, best_score = "Windows", "ms-settings:", 0
+    for tok in tokens:
+        if tok in _PAGE_KEYWORDS:
+            label, uri = _PAGE_KEYWORDS[tok]
+            if len(tok) > best_score:
+                best_label, best_uri, best_score = label, uri, len(tok)
+    if best_score > 0:
+        return best_label, best_uri
+
+    candidates = list(_PAGE_KEYWORDS.keys())
+    close = difflib.get_close_matches(s, candidates, n=1, cutoff=0.78)
+    if close:
+        return _PAGE_KEYWORDS[close[0]]
+
+    for tok in tokens:
+        if len(tok) >= 4:
+            close_tok = difflib.get_close_matches(tok, candidates, n=1, cutoff=0.82)
+            if close_tok:
+                return _PAGE_KEYWORDS[close_tok[0]]
+
+    return "Windows", "ms-settings:"
+
+
+def open_setting(setting: str) -> str:
+    """Resolve and launch a Windows Settings page via ms-settings: URI."""
+    label, uri = resolve_setting(setting)
+    try:
+        os.startfile(uri)
+    except AttributeError:
+        subprocess.Popen(["explorer.exe", uri])
+    return f"Opened {label} settings."
