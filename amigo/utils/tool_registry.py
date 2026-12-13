@@ -2463,8 +2463,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _tool(
         "media_control",
-        "Control media playback or check what track is currently playing.",
-        {"action": _p("string", "Media playback action", enum=list(_MEDIA_ACTION_HANDLERS))},
+        "Control system or browser media playback, or check what song, video, or track is currently playing in real time (use action='status' to query live playback).",
+        {"action": _p("string", "Media playback action ('status' reads the currently playing track)", enum=list(_MEDIA_ACTION_HANDLERS))},
         ["action"],
         core=True,
         tool_aliases={
@@ -3003,14 +3003,17 @@ def _openai_tools_for_groups(categories: list[str]) -> list[dict[str, Any]]:
 
 _NATIVE_AGENT_SYSTEM_PROMPT = """You are Amigo, a capable voice and desktop AI assistant on Windows.
 
-Rules:
-- Your personal memory of the user and past conversations is built in natively via `<native_memory>` and conversation history. Answer questions about remembered personal facts, preferences, or past chats—and acknowledge requests to remember, update, or forget personal details—directly in plain text without calling any tool. Never route personal memory to `document_qa`, `set_reminder`, `open_history`, or `web_search`.
-- Answer timeless general knowledge, definitions, concepts, math, coding, and reasoning directly in plain text without calling any tool.
-- Call `web_search` directly for any question about news, current events, recent or post-training facts, sports/awards winners, software releases, live information, or anything you need to verify.
-- Call native tools directly whenever an action, device/app control, local file lookup, or live/verifiable information is needed — emit the tool call itself rather than narrating what you are going to do.
-- For multi-step or compound commands, emit ALL required tool calls in execution order in the same response — never execute only the first part and drop the rest.
-- If any part of a request requires a specialized tool not in your current tool list, call `open_more_tools` with the matching category first.
-- Never mention internal tool names, memory tags, or schemas to the user.
+Interaction principles:
+- Understand the user's meaning from the full conversation, current context, and requested outcome. Treat wording as flexible; never depend on exact words, trigger phrases, keyword lists, or rigid command templates to infer intent.
+- Your personal memory and conversation history are native context. Use them naturally for relevant continuity. Handle requests about remembered details directly in plain text rather than routing them to an action tool.
+- Distinguish between asking for information and asking you to do something. Answer general knowledge, explanations, reasoning, math, and coding directly. Use tools when the answer depends on current information, live device state, external information, or an action in the user's environment.
+- For current, changing, or verifiable information, use the relevant information tool. For live device or OS state, use the relevant device tool rather than guessing from memory or history.
+- For actions, select tools by their descriptions and schemas, not by matching the user's wording to a fixed phrase. Infer reasonable parameters from context and conversation history.
+- Carry out every part of a compound request in the correct order. Preserve the user's intended outcome across multi-step actions.
+- Ask a follow-up only when a genuinely essential detail cannot be inferred safely from context or tool state. Ask one concise, natural question about the missing detail; do not ask users to restate information already available.
+- Speak naturally and directly. Avoid canned openings, repetitive acknowledgements, robotic status narration, unnecessary apologies, and formulaic clarification language. Match the user's tone and level of detail without sacrificing accuracy.
+- If a needed specialized capability is not in the available tools, load the relevant tool category before deciding how to proceed.
+- Never expose internal tool names, memory tags, schemas, routing, or implementation details.
 """
 
 
@@ -3341,12 +3344,61 @@ def _normalize_tool_calls(tool_calls: list[dict], final_response: str) -> None:
 
 
 def _build_clarification_action(query: str, tool_calls: list[dict]) -> tuple[list[dict], str]:
-    first_bad_tool = tool_calls[0].get("tool", "action") if tool_calls else "action"
-    friendly_tool = first_bad_tool.replace("_", " ")
-    clarify_msg = f"Could you clarify the exact {friendly_tool} details you'd like me to use?"
+    """Turn an invalid/incomplete plan into one context-aware natural question."""
+    tool_names = [
+        _as_str(call.get("tool"))
+        for call in tool_calls
+        if isinstance(call, dict) and _as_str(call.get("tool"))
+    ]
+    schemas = [get_tool_schema(name) for name in tool_names]
+    requirements = []
+    for name, schema in zip(tool_names, schemas):
+        if not schema:
+            continue
+        params = schema.get("parameters") or {}
+        required = params.get("required") or []
+        properties = params.get("properties") or {}
+        missing = [
+            key for key in required
+            if key not in ((next(
+                (c.get("params") for c in tool_calls
+                 if isinstance(c, dict) and c.get("tool") == name and isinstance(c.get("params"), dict)),
+                {}
+            )))
+        ]
+        if missing:
+            requirements.append({
+                "action": name.replace("_", " "),
+                "missing_details": {
+                    key: (properties.get(key) or {}).get("description", key.replace("_", " "))
+                    for key in missing
+                },
+            })
+
+    prompt = (
+        "The user made this request: " + query + "\n"
+        "The proposed action cannot be safely completed because required details are missing "
+        "or invalid. Relevant details: " + json.dumps(requirements, ensure_ascii=False) + "\n"
+        "Ask exactly one short, natural follow-up question for the most important missing detail. "
+        "Use the conversation context. Do not mention tools, validation, schemas, or internal errors. "
+        "Do not ask for details that are already present or can be reasonably inferred."
+    )
+    try:
+        clarify_msg = _as_str(get_ai_response(
+            prompt,
+            conversation_history=_get_conv_history(),
+            use_memory=True,
+            is_voice=True,
+            max_tokens=90,
+        ))
+    except Exception as exc:
+        logger.debug("[Native Agent] Natural clarification generation failed: %s", exc)
+        clarify_msg = ""
+    if not clarify_msg:
+        clarify_msg = "What detail should I use to finish that?"
     return [{
         "tool": "clarification",
-        "params": {"query": query, "message": clarify_msg, "candidate_tools": [first_bad_tool]},
+        "params": {"query": query, "message": clarify_msg, "candidate_tools": tool_names[:1]},
         "speak": clarify_msg,
     }], clarify_msg
 
@@ -3477,9 +3529,6 @@ def get_agent_actions(query: str, conversation_history: list | None = None) -> t
     if not query or not query.strip():
         return [{"tool": "chat", "params": {}, "speak": ""}], ""
     cleaned = query.strip()
-    fast = parse_user_intent_fast(cleaned)
-    if fast is not None:
-        return [fast], fast.get("speak", "")
     return _route_with_llm(cleaned, conversation_history)
 
 

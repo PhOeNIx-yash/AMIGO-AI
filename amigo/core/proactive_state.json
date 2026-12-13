@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1796968131.4749198,
-  "last_calendar_check": 1796968131.4749198,
-  "last_system_check": 1796968559.5217385,
+  "last_weather_check": 1797094453.1646578,
+  "last_calendar_check": 1797095377.3283427,
+  "last_system_check": 1797095501.2555258,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1796968131.4749198,
-  "active_window_start": 1796968559.5218048,
-  "current_window_title": "Amigo - Windows 11 Voice Assistant and 2 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1797094453.1646578,
+  "active_window_start": 1797095439.7599154,
+  "current_window_title": "(71) GTA 6 DESERVES GAME OF THE YEAR? Our Experience So Far | PART 7 - YouTube and 2 more pages - Personal - Microsoft\u200b Edge",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -109,6 +109,74 @@
       },
       "count": 5,
       "common_action": "stock_quote"
+    },
+    "4_12": {
+      "actions": {
+        "stop_speaking": 8,
+        "chat": 3
+      },
+      "count": 11,
+      "common_action": "stop_speaking"
+    },
+    "4_13": {
+      "actions": {
+        "chat": 7,
+        "stop_speaking": 1,
+        "web_search": 2,
+        "play_youtube": 2
+      },
+      "count": 12,
+      "common_action": "chat"
+    },
+    "4_14": {
+      "actions": {
+        "chat": 1,
+        "web_search": 1
+      },
+      "count": 2,
+      "common_action": "chat"
+    },
+    "4_21": {
+      "actions": {
+        "chat": 7,
+        "time_date": 1
+      },
+      "count": 8,
+      "common_action": "chat"
+    },
+    "5_16": {
+      "actions": {
+        "chat": 4
+      },
+      "count": 4,
+      "common_action": "chat"
+    },
+    "5_17": {
+      "actions": {
+        "open_app": 1,
+        "chat": 2,
+        "open_website": 1,
+        "web_search": 1
+      },
+      "count": 5,
+      "common_action": "chat"
+    },
+    "5_20": {
+      "actions": {
+        "chat": 1,
+        "type_text": 1
+      },
+      "count": 2,
+      "common_action": "chat"
+    },
+    "5_22": {
+      "actions": {
+        "stock_quote": 1,
+        "play_youtube": 7,
+        "chat": 3
+      },
+      "count": 11,
+      "common_action": "play_youtube"
     }
   },
   "dismissed_suggestions": [],
