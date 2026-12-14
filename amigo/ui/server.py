@@ -108,16 +108,15 @@ from amigo.core.llm_agent import (
     get_active_model_info as get_llm_model_info,
     get_active_state,
     get_available_models as get_llm_available_models,
-    get_last_thought,
     init_local_llm,
     is_thinking_enabled,
     is_vision_ready,
     load_memory,
-    naturalize_tool_reply,
     save_memory,
     set_active_model,
     set_thinking_enabled,
 )
+from amigo.core import dialogue
 from amigo.core.proactive_intelligence import (
     get_proactive_intelligence,
     init_proactive_intelligence,
@@ -136,9 +135,7 @@ from amigo.services.weather import get_weather_data
 from amigo.utils.common import env_int as _env_int, safe_int as _safe_int
 from amigo.utils.tool_registry import (
     UI_TOOL_HANDLERS,
-    execute_actions,
     execute_tool,
-    get_agent_action,
     set_media_update_callback,
     set_ui_broadcast_callback,
     start_pending_confirmation_timer,
@@ -224,30 +221,6 @@ def _is_silent_tool(tool_name: str, metadata: dict[str, Any] | None = None) -> b
         if str(metadata.get("status") or "").strip().lower() in _SILENT_STATUSES:
             return True
     return (tool_name or "").strip().lower() in _get_tool_capability_set("SILENT_TOOLS", "AMIGO_SILENT_TOOLS")
-
-
-def _should_skip_naturalize(
-    tool_name: str,
-    metadata: dict[str, Any] | None = None,
-    has_reply_text: bool = False,
-) -> bool:
-    """
-    Only naturalize structured tool metadata when a tool returned no spoken/written prose.
-    Never re-summarize or truncate an already-generated natural reply.
-    """
-    if has_reply_text:
-        return True
-    tool_low = (tool_name or "").strip().lower()
-    if tool_low == DEFAULT_CHAT_TOOL.lower():
-        return True
-    if isinstance(metadata, dict):
-        if metadata.get("skip_naturalize") is not None:
-            return bool(metadata["skip_naturalize"])
-        if metadata.get("requires_confirmation") or metadata.get("requires_clarification"):
-            return True
-    if _is_silent_tool(tool_low, metadata):
-        return True
-    return tool_low in _get_tool_capability_set("SKIP_NATURALIZE_TOOLS", "AMIGO_SKIP_NATURALIZE_TOOLS")
 
 
 def _is_allowed_attachment_path(path: str) -> bool:
@@ -595,18 +568,6 @@ def _clean_assistant_reply(raw_text: str) -> tuple[str, str]:
     return cleaned, thought
 
 
-def _join_prefix_and_body(prefix: str, body: str) -> str:
-    prefix = str(prefix or "")
-    body = str(body or "")
-    if not prefix:
-        return body
-    if not body:
-        return prefix
-    if prefix[-1].isspace() or body[0].isspace():
-        return prefix + body
-    return f"{prefix} {body}"
-
-
 # ═══════════════════════════════════════════════════════════════
 #  Unified Agentic Query Processor
 # ═══════════════════════════════════════════════════════════════
@@ -619,11 +580,7 @@ def _process_query(
     attached_context: str = "",
 ) -> tuple[dict[str, Any], bool]:
     """
-    Core query processor:
-    1. Handles attached file/image context directly without misrouting to desktop tools.
-    2. Routes clean user queries with multi-turn history and native memory.
-    3. Executes tool actions, naturalizes only structured empty-reply tool outputs, and
-       records the turn synchronously into RAM memory (with async archival + consolidation).
+    Core query processor backed by the central `dialogue.process_turn` engine.
     Returns `(result_dict, speech_dispatched)`.
     """
     stop_speaking()
@@ -631,142 +588,46 @@ def _process_query(
     clear_epoch = _get_memory_clear_epoch()
     clean_user_query = (display_prompt or query).strip()
     history_limit = VOICE_HISTORY_LIMIT if is_voice else TEXT_HISTORY_LIMIT
-    history = rag_engine.get_recent_conversations(history_limit)
 
-    t0 = time.perf_counter()
-    if attached_context:
-        actions: list[dict[str, Any]] = [{
-            "tool": DEFAULT_CHAT_TOOL,
-            "params": {"doc_context": attached_context, "is_attached_doc": True},
-            "speak": "",
-        }]
-    else:
-        raw_actions = get_agent_action(clean_user_query, conversation_history=history)
-        if isinstance(raw_actions, dict):
-            actions = [raw_actions]
-        elif isinstance(raw_actions, list):
-            actions = [a for a in raw_actions if isinstance(a, dict)]
-        else:
-            actions = []
+    def _on_intent(first_tool: str, first_params: dict[str, Any], _actions: list[dict[str, Any]]) -> None:
+        broadcaster.broadcast(
+            "intent_detected",
+            {
+                "intent": first_tool.lower(),
+                "tool": first_tool.lower(),
+                "params": first_params,
+                "label": _format_label(first_tool),
+                "detail": _extract_primary_detail(first_params, clean_user_query),
+            },
+        )
 
-    logger.debug(
-        "[Timing] request_id=%s stage=route duration_ms=%.1f",
-        request_id,
-        (time.perf_counter() - t0) * 1000,
-    )
+    def _on_reply(payload: dict[str, Any]) -> None:
+        broadcaster.broadcast(
+            "chat_message",
+            {
+                "sender": "assistant",
+                "text": payload.get("response", ""),
+                "tool": payload.get("tool", DEFAULT_CHAT_TOOL),
+                "url": payload.get("url"),
+                "thought": payload.get("thought", ""),
+                "user_query": clean_user_query,
+            },
+        )
 
-    first_tool = str(actions[0].get("tool") or DEFAULT_CHAT_TOOL) if actions else DEFAULT_CHAT_TOOL
-    first_params = actions[0].get("params", {}) if actions and isinstance(actions[0].get("params"), dict) else {}
+    def _on_speak(reply_text: str, req_id: str, _meta: dict[str, Any], _primary_tool: str) -> None:
+        _bg_tasks.submit(speak, reply_text, request_id=request_id or req_id)
 
-    broadcaster.broadcast(
-        "intent_detected",
-        {
-            "intent": first_tool.lower(),
-            "tool": first_tool.lower(),
-            "params": first_params,
-            "label": _format_label(first_tool),
-            "detail": _extract_primary_detail(first_params, clean_user_query),
-        },
-    )
-
-    exec_results = execute_actions(actions, query=clean_user_query, conversation_history=history) if actions else []
-
-    combined_spoken: list[str] = []
-    last_tool = first_tool
-    last_params = first_params
-    last_remember = ""
-    last_url: str | None = None
-    response_metadata: dict[str, Any] = {}
-
-    for action, result_tuple in zip(actions, exec_results):
-        res_spoken, res_url, meta = result_tuple
-        tool = str(action.get("tool") or DEFAULT_CHAT_TOOL)
-        params = action.get("params", {}) if isinstance(action.get("params"), dict) else {}
-        speak_prefix = action.get("speak_prefix", "")
-        if action.get("remember"):
-            last_remember = str(action["remember"])
-        last_tool, last_params = tool, params
-
-        if isinstance(meta, dict):
-            if response_metadata.get("showGeneratedPanel") is True:
-                meta = {**meta, "showGeneratedPanel": True}
-            response_metadata.update(meta)
-
-        if res_url:
-            last_url = res_url
-
-        raw_to_speak = res_spoken or action.get("speak", "")
-        final_to_speak = _join_prefix_and_body(speak_prefix, raw_to_speak)
-        if final_to_speak and final_to_speak not in combined_spoken:
-            combined_spoken.append(final_to_speak)
-
-    primary_tool = MULTI_COMMAND_TOOL if len(actions) > 1 else last_tool
-    raw_reply = "\n\n".join(combined_spoken).strip()
-    last_thought = get_last_thought()
-
-    final_reply, reply_thought = _clean_assistant_reply(raw_reply)
-    if reply_thought and not last_thought:
-        last_thought = reply_thought
-
-    if last_thought:
-        response_metadata["thought"] = last_thought
-
-    if not _should_skip_naturalize(primary_tool, response_metadata, has_reply_text=bool(final_reply)):
-        raw_context = json.dumps(response_metadata, default=str)
-        if raw_context and raw_context != "{}":
-            naturalized = naturalize_tool_reply(clean_user_query, primary_tool, raw_context, is_voice=is_voice)
-            final_reply, nat_thought = _clean_assistant_reply(naturalized)
-            if nat_thought and not last_thought:
-                last_thought = nat_thought
-                response_metadata["thought"] = last_thought
-
-    if response_metadata.get("requires_confirmation"):
-        start_pending_confirmation_timer()
-
-    clipboard_used = bool(response_metadata.get("clipboard_used", False))
-
-    broadcaster.broadcast(
-        "chat_message",
-        {
-            "sender": "assistant",
-            "text": final_reply,
-            "tool": primary_tool,
-            "url": last_url,
-            "thought": last_thought,
-            "user_query": clean_user_query,
-        },
-    )
-
-    # Skip persisting if history was explicitly cleared while this request was in flight.
-    if _get_memory_clear_epoch() == clear_epoch:
-        try:
-            add_to_memory(
-                clean_user_query,
-                final_reply,
-                tool=primary_tool,
-                params=last_params,
-                clipboard_used=clipboard_used,
-                remember=last_remember,
-                url=last_url,
-                auto_consolidate=not bool(attached_context),
-            )
-        except Exception as e:
-            logger.debug("[Memory] Save failed: %s", e)
-
-    speech_dispatched = bool(final_reply and not _is_silent_tool(primary_tool, response_metadata))
-    if speech_dispatched:
-        _bg_tasks.submit(speak, final_reply, request_id=request_id)
-
-    return (
-        {
-            "tool": primary_tool,
-            "params": last_params,
-            "response": final_reply,
-            "url": last_url,
-            "metadata": response_metadata,
-            "thought": last_thought,
-        },
-        speech_dispatched,
+    return dialogue.process_turn(
+        query,
+        is_voice=is_voice,
+        display_prompt=display_prompt,
+        attached_context=attached_context,
+        history_limit=history_limit,
+        on_intent=_on_intent,
+        on_reply=_on_reply,
+        on_speak=_on_speak,
+        should_persist_memory=lambda: _get_memory_clear_epoch() == clear_epoch,
+        clean_reply_fn=_clean_assistant_reply,
     )
 
 
@@ -797,11 +658,16 @@ def process_query(
         return result
     except Exception as exc:
         logger.exception("[Query Error] %s", exc)
-        broadcaster.broadcast("chat_message", {"sender": "assistant", "text": DEFAULT_ERROR_MESSAGE, "tool": "error"})
+        err_reply = dialogue.generate_reply(
+            query,
+            dialogue.error_result("assistant_request", "REQUEST_FAILED", str(exc)),
+            is_voice=is_voice,
+        ) or DEFAULT_ERROR_MESSAGE
+        broadcaster.broadcast("chat_message", {"sender": "assistant", "text": err_reply, "tool": "error"})
         return {
             "tool": "error",
             "params": {},
-            "response": DEFAULT_ERROR_MESSAGE,
+            "response": err_reply,
             "url": None,
             "metadata": {"status": "failed", "request_id": request_id},
         }
@@ -1260,7 +1126,7 @@ def api_assistant_process():
         "executionSummary": {
             "status": status,
             "headline": headline,
-            "details": response_text or f"{headline}: {_format_label(tool)}.",
+            "details": response_text,
             "secondaryDetails": url,
         },
         "metadata": {**result_metadata, "params": params},
@@ -1278,7 +1144,7 @@ def api_action_execute():
     """Execute action card callback and record the cleaned turn in conversation memory."""
     data = _json_body()
     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-    tool = str(payload.get("tool") or data.get("type") or "").strip()
+    tool = str(payload.get("tool") or data.get("tool") or data.get("type") or "").strip()
 
     if not tool or tool not in UI_TOOL_HANDLERS:
         return jsonify({"success": False, "error": f"Unsupported action tool: {tool or 'none'}"}), 400
@@ -1299,21 +1165,24 @@ def api_action_execute():
         safe_meta = metadata if isinstance(metadata, dict) else {}
         cleaned_spoken, _ = _clean_assistant_reply(str(raw_spoken or ""))
 
-        if not _should_skip_naturalize(tool, safe_meta, has_reply_text=bool(cleaned_spoken)):
-            raw_context = json.dumps(safe_meta, default=str)
-            if raw_context and raw_context != "{}":
-                naturalized = naturalize_tool_reply(query_text, tool, raw_context, is_voice=True)
-                cleaned_spoken, _ = _clean_assistant_reply(naturalized)
+        needs_synth = (
+            not cleaned_spoken
+            or cleaned_spoken.lstrip().startswith("{")
+            or bool(safe_meta.get("needs_dialogue_synthesis"))
+        )
+        if needs_synth and not _is_silent_tool(tool, safe_meta):
+            structured = dialogue.extract_tool_result(tool, str(raw_spoken or ""), url, safe_meta)
+            synthesized = dialogue.generate_reply(query_text, structured, conversation_history=history, is_voice=True)
+            cleaned_spoken, _ = _clean_assistant_reply(synthesized)
 
         if safe_meta.get("requires_confirmation"):
             start_pending_confirmation_timer()
 
-        memory_reply = cleaned_spoken or _format_label(tool)
-        if _get_memory_clear_epoch() == clear_epoch:
+        if _get_memory_clear_epoch() == clear_epoch and cleaned_spoken:
             try:
                 add_to_memory(
                     query_text,
-                    memory_reply,
+                    cleaned_spoken,
                     tool=tool,
                     params=payload,
                     url=url,
@@ -1927,15 +1796,27 @@ def manage_reminders():
     if request.method == "POST":
         data = _json_body()
         is_timer = data.get("type") == "timer" or "duration" in data
-        res = (
+        action = "set_timer" if is_timer else "set_reminder"
+        raw_res = (
             handle_set_timer(data, str(data.get("query") or ""))
             if is_timer
             else handle_set_reminder(data, str(data.get("query") or ""))
         )
-        return jsonify({"success": True, "message": res})
+        msg = dialogue.generate_reply(
+            str(data.get("query") or action.replace("_", " ")),
+            dialogue.parse_event_result(raw_res, fallback_action=action),
+            is_voice=False,
+        )
+        return jsonify({"success": True, "message": msg, "active": get_active_data()})
     if request.method == "DELETE":
-        res = handle_cancel_reminder(_json_body())
-        return jsonify({"success": True, "message": res, "active": get_active_data()})
+        data = _json_body()
+        raw_res = handle_cancel_reminder(data)
+        msg = dialogue.generate_reply(
+            str(data.get("query") or "cancel reminder"),
+            dialogue.parse_event_result(raw_res, fallback_action="cancel_reminder"),
+            is_voice=False,
+        )
+        return jsonify({"success": True, "message": msg, "active": get_active_data()})
     return jsonify(get_active_data())
 
 
@@ -2268,7 +2149,11 @@ def launch_server(host: str = SERVER_HOST, port: int = DEFAULT_PORT, open_browse
         browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
         threading.Timer(BROWSER_OPEN_DELAY, lambda: webbrowser.open(f"http://{browser_host}:{port}")).start()
 
-    init_reminders(speak_callback=speak, broadcast_callback=broadcaster.broadcast)
+    init_reminders(
+        speak_callback=speak,
+        broadcast_callback=broadcaster.broadcast,
+        response_formatter=dialogue.format_event_notification,
+    )
 
     try:
         from werkzeug.serving import run_simple

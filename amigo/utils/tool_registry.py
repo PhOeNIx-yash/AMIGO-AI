@@ -10,7 +10,6 @@ Tool Registry & Action Dispatcher for Amigo Voice Assistant.
 from __future__ import annotations
 
 import atexit
-import collections
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import html
@@ -19,7 +18,6 @@ import logging
 import math
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -31,6 +29,7 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+from amigo.core import dialogue
 import amigo.core.rag_engine as rag_engine
 import amigo.services.os_automation as os_automation
 from amigo.core.reminder_timer import (
@@ -40,6 +39,8 @@ from amigo.core.reminder_timer import (
     handle_set_reminder,
     handle_set_timer,
     handle_snooze_reminder,
+    handle_update_reminder,
+    handle_update_timer,
     parse_relative_seconds,
 )
 from amigo.services.app_opener import (
@@ -58,17 +59,15 @@ from amigo.services.content_generator import (
     rewrite_clipboard as _tool_rewrite_clipboard,
     type_text as _tool_type_text,
 )
-from amigo.services.weather import get_weather_data, weather_command
+from amigo.services.weather import get_weather_data
 from amigo.services.web_search import (
     clean_search_query,
     format_for_llm,
-    format_quote,
     get_stock_quote,
     resolve_youtube_video,
     search_web,
     searchGoogle,
 )
-from amigo.utils.calculate import Calc
 from amigo.utils.common import env_float as _env_float, env_int as _env_int, safe_int as _safe_int
 from amigo.utils.network_utils import is_internet_connected
 from amigo.services.os_settings import open_setting
@@ -78,8 +77,6 @@ logger = logging.getLogger("amigo.tool_registry")
 
 # Runtime-tunable settings (env-configurable, no scattered magic numbers)
 _PENDING_TTL_SECONDS = _env_float("AMIGO_PENDING_CONFIRM_TTL", 30.0)
-_WEATHER_TTL_SECONDS = _env_float("AMIGO_WEATHER_CACHE_TTL", 300.0)
-_WEATHER_CACHE_MAX = _env_int("AMIGO_WEATHER_CACHE_MAX", 32)
 _AUDIO_CACHE_TTL_SECONDS = _env_float("AMIGO_AUDIO_CACHE_TTL", 1.5)
 _AUDIO_PEAK_THRESHOLD = _env_float("AMIGO_AUDIO_PEAK_THRESHOLD", 0.0005)
 _MEDIA_CACHE_TTL_SECONDS = _env_float("AMIGO_MEDIA_CACHE_TTL", 15.0)
@@ -298,8 +295,75 @@ def _get_conv_history(explicit_history: list | None = None) -> list[dict]:
     return rag_engine.get_recent_conversations(count=_CONV_HISTORY_DEFAULT)
 
 
-def _offline_reply(what: str) -> str:
-    return f"You're offline right now, so {what}."
+def _emit_result(
+    result: dict[str, Any],
+    *,
+    spoken: str = "",
+    extra_meta: dict[str, Any] | None = None,
+) -> tuple[str, str | None, dict[str, Any]]:
+    return dialogue.to_legacy_tuple(result, spoken=spoken, extra_meta=extra_meta)
+
+
+def _ok(
+    action: str,
+    data: dict[str, Any] | None = None,
+    *,
+    status: str = "success",
+    url: str | None = None,
+    silent: bool = False,
+    extra_meta: dict[str, Any] | None = None,
+) -> tuple[str, str | None, dict[str, Any]]:
+    meta: dict[str, Any] = {"status": status}
+    if not silent:
+        meta["needs_dialogue_synthesis"] = True
+    if extra_meta:
+        meta.update(extra_meta)
+    return dialogue.to_legacy_tuple(
+        dialogue.ok_result(action, data, status=status, url=url, silent=silent),
+        extra_meta=meta,
+    )
+
+
+def _err(
+    action: str,
+    code: str,
+    details: str = "",
+    *,
+    status: str = "failed",
+    data: dict[str, Any] | None = None,
+    url: str | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> tuple[str, str | None, dict[str, Any]]:
+    meta: dict[str, Any] = {"status": status, "needs_dialogue_synthesis": True}
+    if extra_meta:
+        meta.update(extra_meta)
+    return dialogue.to_legacy_tuple(
+        dialogue.error_result(action, code, details, status=status, data=data, url=url),
+        extra_meta=meta,
+    )
+
+
+def _need(
+    action: str,
+    missing: list[str],
+    data: dict[str, Any] | None = None,
+    *,
+    status: str | None = None,
+    extra_meta: dict[str, Any] | None = None,
+) -> tuple[str, str | None, dict[str, Any]]:
+    meta: dict[str, Any] = {"needs_dialogue_synthesis": True}
+    if status:
+        meta["status"] = status
+    if extra_meta:
+        meta.update(extra_meta)
+    return dialogue.to_legacy_tuple(
+        dialogue.needs_input_result(action, missing, data),
+        extra_meta=meta,
+    )
+
+
+def _offline_result(action: str, data: dict[str, Any] | None = None) -> tuple[str, None, dict[str, Any]]:
+    return _err(action, "OFFLINE", "Internet connection unavailable", status="offline", data=data)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -397,8 +461,8 @@ def _tool_web_search(params, query, spoken):
 
     if had_error or search_response is None:
         if not is_internet_connected():
-            return _offline_reply("web search is unavailable"), None, {"status": "offline"}
-        return f"I ran into an error searching the web for '{target}'.", None, {"status": "error"}
+            return _offline_result("web_search", {"query": target})
+        return _err("web_search", "WEB_SEARCH_FAILED", f"Search failed for '{target}'", status="error", data={"query": target})
 
     search_url = f"https://www.google.com/search?q={urllib.parse.quote(target)}"
     if show_in_browser:
@@ -433,9 +497,9 @@ def _tool_web_search(params, query, spoken):
         return response, verified_url, meta
 
     if not getattr(search_response, "engines_used", None) and not is_internet_connected():
-        return _offline_reply("web search is unavailable"), None, {"status": "offline"}
+        return _offline_result("web_search", {"query": target})
 
-    return f"I couldn't find any web results for '{target}'.", search_url, {"status": "no_results"}
+    return _err("web_search", "NO_RESULTS", f"No web results for '{target}'", status="not_found", data={"query": target}, url=search_url, extra_meta={"status": "no_results"})
 
 
 def _tool_stock_quote(params, query, spoken):
@@ -450,6 +514,7 @@ def _tool_stock_quote(params, query, spoken):
 
     if quote:
         update_active_state("active_subject", {"name": f"{quote.name} ({quote.symbol})", "category": "stock"})
+        as_of_str = quote.as_of.strftime("%b %d, %I:%M %p") if quote.as_of else ""
         meta = {
             "status": "success",
             "symbol": quote.symbol,
@@ -468,13 +533,31 @@ def _tool_stock_quote(params, query, spoken):
             "fifty_two_week_low": quote.fifty_two_week_low,
             "history": quote.history,
             "timestamps": quote.timestamps,
-            "as_of": quote.as_of.strftime("%b %d, %I:%M %p") if quote.as_of else "",
+            "as_of": as_of_str,
+            "needs_dialogue_synthesis": True,
         }
-        return format_quote(quote), quote.url, meta
+        res = dialogue.ok_result(
+            "stock_quote_fetched",
+            {
+                "symbol": quote.symbol,
+                "name": quote.name,
+                "price": quote.price,
+                "currency": quote.currency,
+                "change": quote.change,
+                "change_pct": quote.change_pct,
+                "exchange": quote.exchange,
+                "as_of": as_of_str,
+            },
+            url=quote.url,
+        )
+        return _emit_result(res, extra_meta=meta)
 
     if not is_internet_connected():
-        return _offline_reply("you cannot check market quotes offline"), None, {"status": "offline"}
-    return f"I couldn't find a live stock quote for '{target}'.", None, {"status": "not_found"}
+        return _offline_result("stock_quote", {"symbol": target})
+    return _emit_result(
+        dialogue.error_result("stock_quote", "QUOTE_NOT_FOUND", f"No live quote for '{target}'", status="not_found", data={"symbol": target}),
+        extra_meta={"status": "not_found", "needs_dialogue_synthesis": True},
+    )
 
 
 def _tool_open_website(params, query, spoken):
@@ -492,11 +575,11 @@ def _tool_open_website(params, query, spoken):
             title = _as_str(last_link_data["title"])
 
     if not raw_url:
-        return "Which website would you like me to open?", None, {"status": "missing_url"}
+        return _need("open_website", ["url"], status="missing_url")
 
     url = _normalize_http_url(raw_url)
     if not url:
-        return "I can only open regular web addresses.", None, {"status": "invalid_scheme"}
+        return _err("open_website", "INVALID_URL_SCHEME", "Only HTTP/HTTPS URLs are supported", status="invalid_scheme", data={"url": raw_url})
 
     try:
         opened = webbrowser.open(url)
@@ -505,13 +588,13 @@ def _tool_open_website(params, query, spoken):
         opened = False
     if opened is False:
         if not is_internet_connected():
-            return _offline_reply("websites cannot be opened"), None, {"status": "offline"}
-        return f"I couldn't open {url} in your browser.", None, {"status": "error"}
+            return _offline_result("open_website", {"url": url})
+        return _err("open_website", "BROWSER_OPEN_FAILED", f"Could not open {url}", status="error", data={"url": url})
 
     label = title or url
     update_active_state("active_subject", {"name": label, "category": "website", "url": url})
     update_active_state("last_link", {"name": label, "url": url, "title": label})
-    return f"Opening {label}.", url, {"status": "success", "url": url, "title": label}
+    return _ok("website_opened", {"url": url, "title": label}, url=url, extra_meta={"url": url, "title": label})
 
 
 def _tool_play_youtube(params, query, spoken):
@@ -525,8 +608,8 @@ def _tool_play_youtube(params, query, spoken):
 
     if not media_info.get("url"):
         if not is_internet_connected():
-            return _offline_reply("you cannot stream YouTube videos offline"), None, {"status": "offline"}
-        return f"I couldn't find a YouTube video for '{clean_q}'.", None, {"status": "not_found"}
+            return _offline_result("play_youtube", {"query": clean_q})
+        return _err("play_youtube", "VIDEO_NOT_FOUND", f"No YouTube video found for '{clean_q}'", status="not_found", data={"query": clean_q})
 
     resolved_title = _as_str(media_info.get("title")) or clean_q.title()
     resolved_channel = _as_str(media_info.get("channel"))
@@ -553,24 +636,18 @@ def _tool_play_youtube(params, query, spoken):
     except Exception as exc:
         logger.debug("[YouTube] webbrowser.open failed for '%s': %s", media_info["url"], exc)
 
-    by_ch = f" by {resolved_channel}" if resolved_channel and resolved_channel.lower() != "youtube" else ""
-    if media_info.get("is_live"):
-        return f"Playing live stream: '{resolved_title}'{by_ch} on YouTube.", media_info["url"], media_payload
-    if media_info.get("not_live_fallback"):
-        return f"{clean_q} is not currently live. Playing their latest stream: '{resolved_title}' on YouTube.", media_info["url"], media_payload
-    if resolved_title.lower() != clean_q.strip().lower():
-        return f"Playing '{resolved_title}'{by_ch} on YouTube.", media_info["url"], media_payload
-    return spoken or f"Playing {clean_q} on YouTube.", media_info["url"], media_payload
-
-
-def _format_media_reply(title: str, artist: str, status: str) -> str:
-    clean_title = title.strip()
-    by_artist = f" by {artist}" if artist and artist.lower() not in clean_title.lower() else ""
-    if status == "paused":
-        return f"'{clean_title}'{by_artist} is paused."
-    if status == "recent":
-        return f"'{clean_title}'{by_artist} was played recently."
-    return f"Currently playing '{clean_title}'{by_artist}."
+    res = dialogue.ok_result(
+        "youtube_playing",
+        {
+            "title": resolved_title,
+            "channel": resolved_channel,
+            "query": clean_q,
+            "is_live": bool(media_info.get("is_live")),
+            "not_live_fallback": bool(media_info.get("not_live_fallback")),
+        },
+        url=media_info["url"],
+    )
+    return _emit_result(res, extra_meta={**media_payload, "needs_dialogue_synthesis": True})
 
 
 def _tool_get_current_media(params, query, spoken):
@@ -583,7 +660,7 @@ def _tool_get_current_media(params, query, spoken):
         if clean_title:
             norm_status = _as_str(status, "playing").lower()
             update_active_state("current_media", {"title": clean_title, "artist": raw_artist, "status": norm_status})
-            return _format_media_reply(clean_title, raw_artist, norm_status), None, {"status": norm_status, "title": clean_title}
+            return _ok("current_media_fetched", {"title": clean_title, "artist": raw_artist, "playback_status": norm_status}, status=norm_status, extra_meta={"title": clean_title})
 
     try:
         sys_media = os_automation.get_system_media_info()
@@ -592,7 +669,7 @@ def _tool_get_current_media(params, query, spoken):
             raw_artist = _as_str(sys_media.get("artist"))
             norm_status = _as_str(sys_media.get("status"), "playing").lower()
             update_active_state("current_media", {"title": clean_title, "artist": raw_artist, "status": norm_status})
-            return _format_media_reply(clean_title, raw_artist, norm_status), None, {"status": norm_status, "title": clean_title}
+            return _ok("current_media_fetched", {"title": clean_title, "artist": raw_artist, "playback_status": norm_status}, status=norm_status, extra_meta={"title": clean_title})
     except Exception as exc:
         logger.debug("[Current Media] get_system_media_info failed: %s", exc)
 
@@ -601,41 +678,48 @@ def _tool_get_current_media(params, query, spoken):
         clean_title = _as_str(last_played["title"])
         raw_artist = _as_str(last_played.get("artist"))
         status = "playing" if is_playing else "recent"
-        return _format_media_reply(clean_title, raw_artist, status), last_played.get("url"), {"status": status, "title": clean_title}
+        return _ok("current_media_fetched", {"title": clean_title, "artist": raw_artist, "playback_status": status}, status=status, url=last_played.get("url"), extra_meta={"title": clean_title})
 
     media_state = get_active_state(clean_expired=True).get("current_media") or {}
     clean_title = _as_str(media_state.get("title") or media_state.get("query"))
     if clean_title:
         artist = _as_str(media_state.get("artist"))
-        return _format_media_reply(clean_title, artist, "playing"), media_state.get("url"), {"status": "playing", "title": clean_title}
+        return _ok("current_media_fetched", {"title": clean_title, "artist": artist, "playback_status": "playing"}, url=media_state.get("url"), extra_meta={"status": "playing", "title": clean_title})
 
     if is_playing:
-        return "Audio is currently playing on your PC, but the track name could not be identified.", None, {"status": "unknown_audio"}
-    return "No song or video is currently playing.", None, {"status": "idle"}
+        return _ok("current_media_unknown_audio", {"audio_playing": True}, status="unknown_audio")
+    return _ok("current_media_idle", {"audio_playing": False}, status="idle")
 
 
 def _tool_get_time(params, query, spoken):
     tz_name = _as_str((params or {}).get("timezone")) if isinstance(params, dict) else ""
     now = datetime.datetime.now()
-    where = ""
+    tz_fallback = False
     if tz_name:
         try:
             from zoneinfo import ZoneInfo
             now = datetime.datetime.now(ZoneInfo(tz_name))
-            where = f" in {tz_name.split('/')[-1].replace('_', ' ')}"
         except Exception as exc:
             logger.debug("[Time Tool] Invalid timezone '%s': %s", tz_name, exc)
-            return (
-                f"I couldn't look up the time zone '{tz_name}', so here is your local time: {now.strftime('%I:%M %p').lstrip('0')}.",
-                None,
-                {"status": "timezone_fallback"},
-            )
-    return f"It is currently {now.strftime('%I:%M %p').lstrip('0')}{where}.", None, {"status": "success"}
+            tz_fallback = True
+    return _ok(
+        "time_fetched",
+        {
+            "time": now.strftime("%I:%M %p").lstrip("0"),
+            "iso": now.isoformat(timespec="minutes"),
+            "timezone": tz_name or "local",
+            "timezone_fallback": tz_fallback,
+        },
+        status="timezone_fallback" if tz_fallback else "success",
+    )
 
 
 def _tool_get_date(params, query, spoken):
     now = datetime.datetime.now()
-    return f"Today is {now.strftime('%A, %B')} {now.day}, {now.year}.", None, {"status": "success"}
+    return _ok(
+        "date_fetched",
+        {"date": now.strftime("%Y-%m-%d"), "weekday": now.strftime("%A"), "readable_date": f"{now.strftime('%A, %B')} {now.day}, {now.year}"},
+    )
 
 
 def _tool_time_date(params, query, spoken):
@@ -645,33 +729,16 @@ def _tool_time_date(params, query, spoken):
     if action == "date":
         return _tool_get_date(params, query, spoken)
     now = datetime.datetime.now()
-    return f"It is {now.strftime('%I:%M %p').lstrip('0')} on {now.strftime('%A, %B')} {now.day}, {now.year}.", None, {"status": "success"}
-
-
-_WEATHER_CACHE: collections.OrderedDict[str, tuple[float, dict]] = collections.OrderedDict()
-_WEATHER_CACHE_LOCK = threading.Lock()
-
-
-def _cached_weather_data(city: str) -> dict:
-    key = _as_str(city).lower()
-    now = time.time()
-    with _WEATHER_CACHE_LOCK:
-        hit = _WEATHER_CACHE.get(key)
-        if hit and (now - hit[0]) < _WEATHER_TTL_SECONDS:
-            _WEATHER_CACHE.move_to_end(key)
-            return dict(hit[1])
-
-    data = get_weather_data(city or "")
-    if isinstance(data, dict) and data:
-        with _WEATHER_CACHE_LOCK:
-            expired = [k for k, v in _WEATHER_CACHE.items() if (now - v[0]) >= _WEATHER_TTL_SECONDS]
-            for k in expired:
-                _WEATHER_CACHE.pop(k, None)
-            _WEATHER_CACHE[key] = (now, dict(data))
-            while len(_WEATHER_CACHE) > _WEATHER_CACHE_MAX:
-                _WEATHER_CACHE.popitem(last=False)
-        return data
-    return {}
+    res = dialogue.ok_result(
+        "time_date_fetched",
+        {
+            "time": now.strftime("%I:%M %p").lstrip("0"),
+            "date": now.strftime("%Y-%m-%d"),
+            "weekday": now.strftime("%A"),
+            "readable_date": f"{now.strftime('%A, %B')} {now.day}, {now.year}",
+        },
+    )
+    return _emit_result(res, extra_meta={"status": "success", "needs_dialogue_synthesis": True})
 
 
 def _tool_get_weather(params, query, spoken):
@@ -682,30 +749,30 @@ def _tool_get_weather(params, query, spoken):
         if subj.get("category") == "weather" and subj.get("name"):
             city = subj["name"]
 
-    w_data = _cached_weather_data(city)
+    w_data = get_weather_data(city or "")
     temp = (w_data.get("temp_c") if w_data.get("temp_c") is not None else w_data.get("temperature")) if isinstance(w_data, dict) else None
     if w_data and w_data.get("success", True) and temp is not None and str(temp).strip() not in ("", "--", "unknown"):
-        city_name = w_data.get("city") or city or "your area"
-        condition = w_data.get("condition") or ""
-        humidity = w_data.get("humidity")
-        cond_part = f", {condition}" if condition else ""
-        if humidity is not None and str(humidity).strip() not in ("", "0", "--"):
-            result = f"Weather in {city_name}: {temp}°C{cond_part} with {humidity}% humidity."
-        else:
-            result = f"Weather in {city_name}: {temp}°C{cond_part}."
+        city_name = w_data.get("city") or city or "Local"
         update_active_state("active_subject", {"name": city_name, "category": "weather"})
-        return result, None, {"status": "success", "city": city_name}
+        return _ok(
+            "weather_fetched",
+            {
+                "city": city_name,
+                "temp_c": temp,
+                "temp_f": w_data.get("temp_f"),
+                "feels_like_c": w_data.get("feels_like_c"),
+                "condition": w_data.get("condition") or "",
+                "humidity": w_data.get("humidity"),
+                "wind_kmph": w_data.get("wind_kmph"),
+                "min_c": w_data.get("min_c"),
+                "max_c": w_data.get("max_c"),
+            },
+            extra_meta={"city": city_name},
+        )
 
-    try:
-        result = weather_command(city if city else query)
-    except Exception as exc:
-        logger.debug("[Weather Tool] weather_command failed: %s", exc)
-        result = ""
-    if result:
-        return result, None, {"status": "success", "city": city}
     if not is_internet_connected():
-        return _offline_reply("live weather cannot be fetched"), None, {"status": "offline"}
-    return f"I couldn't fetch weather information for {city or 'your area'}.", None, {"status": "not_found"}
+        return _offline_result("get_weather", {"city": city})
+    return _err("get_weather", "WEATHER_UNAVAILABLE", f"Weather data unavailable for {city or 'local area'}", status="not_found", data={"city": city})
 
 
 def is_app_already_running(app_name: str) -> bool:
@@ -731,37 +798,35 @@ def _tool_open_app(params, query, spoken):
     params = params if isinstance(params, dict) else {}
     app_name = _as_str(params.get("name") or params.get("app_name"))
     if not app_name:
-        return "Which application would you like to open?", None, {"status": "missing_app"}
+        return _need("open_app", ["name"], status="missing_app")
 
     already_running = is_app_already_running(app_name)
     if not is_known_app(app_name) and not already_running:
-        return (
-            f"I couldn't find an app called '{app_name.title()}' installed on your PC. Which application would you like to open?",
-            None,
-            {"status": "not_found", "query": app_name},
-        )
+        return _err("open_app", "APP_NOT_FOUND", f"Application '{app_name}' not found", status="not_found", data={"app": app_name}, extra_meta={"query": app_name})
     if open_windows_app(app_name):
         update_active_state("active_app", {"name": app_name})
-        return "", None, {"status": "opened", "app": app_name}
+        return _ok("app_opened", {"app": app_name}, status="opened", extra_meta={"app": app_name})
 
     if already_running:
         update_active_state("active_app", {"name": app_name})
-        return "", None, {"status": "already_open", "app": app_name}
+        return _ok("app_already_running", {"app": app_name}, status="already_open", extra_meta={"app": app_name})
 
-    return f"I couldn't open '{app_name}'.", None, {"status": "not_found", "app": app_name}
+    return _err("open_app", "APP_LAUNCH_FAILED", f"Failed to launch '{app_name}'", status="not_found", data={"app": app_name}, extra_meta={"app": app_name})
 
 
 def _tool_open_folder(params, query, spoken):
     folder_name = _as_str((params or {}).get("name"))
     if not folder_name or not is_known_folder(folder_name):
-        return "Which folder would you like to open?", None, {"status": "missing_folder"}
-    ok, msg = open_folder(folder_name)
-    return (msg or spoken), None, {"status": "success" if ok else "error"}
+        return _need("open_folder", ["name"], {"query": folder_name}, status="missing_folder")
+    ok, detail = open_folder(folder_name)
+    if ok:
+        return _ok("folder_opened", {"folder": folder_name, "resolved": detail})
+    return _err("open_folder", "FOLDER_OPEN_FAILED", detail, status="error", data={"folder": folder_name})
 
 
 def _tool_find_file(params, query, spoken):
     q = _as_str((params or {}).get("query") or query)
-    matches, summary = find_files(q)
+    matches, code = find_files(q)
     file_results = []
     seen_paths: set[str] = set()
 
@@ -804,13 +869,12 @@ def _tool_find_file(params, query, spoken):
     if file_results:
         update_active_state("active_file", {"path": file_results[0]["path"], "name": file_results[0]["name"]})
         update_active_state("found_files", [f["path"] for f in file_results[:_FILE_RESULT_LIMIT]])
-        lines = [f"I found {len(file_results)} matching file{'s' if len(file_results) != 1 else ''}:"]
-        for i, f in enumerate(file_results[:_FILE_RESULT_LIMIT], 1):
-            clean_t = os.path.splitext(f["name"])[0].replace("_", " ").replace("-", " ").title()
-            lines.append(f"{i}. {clean_t} ({f['extension']})")
-        return "\n".join(lines), None, {"status": "success", "file_results": file_results}
+        summary_items = [{"name": f["name"], "extension": f["extension"], "folder": f["folder"]} for f in file_results[:_FILE_RESULT_LIMIT]]
+        return _ok("files_found", {"query": q, "count": len(file_results), "files": summary_items}, extra_meta={"file_results": file_results})
 
-    return summary or f"No files found matching '{q}'.", None, {"status": "no_results", "file_results": []}
+    if code == "FILE_QUERY_REQUIRED":
+        return _need("find_file", ["query"], status="missing_query", extra_meta={"file_results": []})
+    return _err("find_file", "FILES_NOT_FOUND", f"No files matching '{q}'", status="not_found", data={"query": q}, extra_meta={"status": "no_results", "file_results": []})
 
 
 def _tool_take_screenshot(params, query, spoken):
@@ -818,10 +882,10 @@ def _tool_take_screenshot(params, query, spoken):
     try:
         from amigo.services.screen_vision import capture_screen_image
         capture_screen_image(out_path)
-        return "", None, {"status": "screenshot_saved", "path": out_path}
+        return _ok("screenshot_saved", {"path": out_path}, status="screenshot_saved", extra_meta={"path": out_path})
     except Exception as e:
         logger.debug("[Screenshot] Failed: %s", e)
-        return f"Failed to take screenshot: {e}", None, {"status": "error", "error": str(e)}
+        return _err("take_screenshot", "SCREENSHOT_FAILED", str(e), status="error", extra_meta={"error": str(e)})
 
 
 def _tool_read_screen(params, query, spoken):
@@ -834,16 +898,32 @@ def _tool_read_screen(params, query, spoken):
         if screen_text:
             set_last_screen_text(screen_text)
         win_title = res.get("window_title", "")
-        return res.get("reply", "I inspected your screen."), None, {
-            "status": "success",
-            "window_title": win_title,
-            "screenshot": res.get("screenshot_path", ""),
-            "text_snippet": screen_text[:300],
-            "screen_text": screen_text,
-        }
+        direct_reply = _as_str(res.get("reply"))
+        tool_res = dialogue.ok_result(
+            "screen_inspected",
+            {
+                "window_title": win_title,
+                "app": res.get("app", ""),
+                "url": res.get("url", ""),
+                "text_snippet": screen_text[:400],
+                "controls_count": len(res.get("controls") or []),
+            },
+        )
+        return _emit_result(
+            tool_res,
+            spoken=direct_reply,
+            extra_meta={
+                "status": "success",
+                "window_title": win_title,
+                "screenshot": res.get("screenshot_path", ""),
+                "text_snippet": screen_text[:300],
+                "screen_text": screen_text,
+                "needs_dialogue_synthesis": not bool(direct_reply),
+            },
+        )
     except Exception as exc:
         logger.debug("[Read Screen] Failed: %s", exc)
-        return "Could not inspect the screen right now.", None, {"status": "error"}
+        return _err("read_screen", "SCREEN_INSPECT_FAILED", str(exc), status="error")
 
 
 def _tool_read_window(params, query, spoken):
@@ -852,32 +932,35 @@ def _tool_read_window(params, query, spoken):
     t = "front" if (not target or target.lower() == "front") else f"app:{target}"
     from amigo.services import hands
     if not hands.is_available():
-        return "Window inspection helper is not available.", None, {"ok": False}
+        return _err("read_window", "HANDS_UNAVAILABLE", "Window inspection helper unavailable", extra_meta={"ok": False})
     res = hands.ui(t)
     if not res.get("ok"):
-        return f"Could not inspect window for '{target or 'active window'}': {res.get('error', 'unknown error')}", None, res
+        return _err("read_window", "WINDOW_INSPECT_FAILED", _as_str(res.get("error"), "Window inspection failed"), data={"target": target or "front"}, extra_meta=res)
     win = res.get("window") or {}
     controls = res.get("controls") or []
     texts = res.get("texts") or []
     elsewhere = res.get("elsewhere") or []
-    app_name = win.get("app") or target
-    title = win.get("title") or ""
-    lines = [f"{app_name}{f' — {title}' if title else ''}"]
-    if controls:
-        lines.append(f"Found {len(controls)} controls:")
-        for c in controls[:30]:
-            cid = c.get("id", "")
-            role = c.get("role", "")
-            lbl = c.get("label") or c.get("name") or ""
-            val = c.get("value")
-            off = " (offscreen)" if c.get("offscreen") else ""
-            val_str = f' = "{val}"' if val else ""
-            lines.append(f"  [{cid}] {role} \"{lbl}\"{val_str}{off}")
-    if texts:
-        lines.append("\nVisible text: " + " | ".join(str(t_item) for t_item in texts[:15]))
-    if elsewhere:
-        lines.append("\nElsewhere (scrollable): " + " | ".join(str(e_item) for e_item in elsewhere[:10]))
-    return "\n".join(lines), None, res
+    compact_controls = [
+        {
+            "id": c.get("id", ""),
+            "role": c.get("role", ""),
+            "label": c.get("label") or c.get("name") or "",
+            "value": c.get("value"),
+            "offscreen": bool(c.get("offscreen")),
+        }
+        for c in controls[:30]
+    ]
+    tool_res = dialogue.ok_result(
+        "window_inspected",
+        {
+            "app": win.get("app") or target,
+            "title": win.get("title") or "",
+            "controls": compact_controls,
+            "texts": [str(t_item) for t_item in texts[:15]],
+            "elsewhere": [str(e_item) for e_item in elsewhere[:10]],
+        },
+    )
+    return _emit_result(tool_res, extra_meta={**res, "needs_dialogue_synthesis": True})
 
 
 def _tool_ask_document(params, query, spoken, conversation_history=None):
@@ -940,11 +1023,7 @@ def _tool_ask_document(params, query, spoken, conversation_history=None):
                 logger.debug("[Document QA] Tool anim end skipped: %s", exc)
 
     if not evidence or not sources:
-        return (
-            "I couldn't find enough relevant information in your indexed documents.",
-            None,
-            {"status": "insufficient_evidence"},
-        )
+        return _err("ask_document", "INSUFFICIENT_EVIDENCE", "No grounded passages found in indexed documents", status="insufficient_evidence", data={"question": question})
 
     response = get_ai_response(
         question,
@@ -954,7 +1033,8 @@ def _tool_ask_document(params, query, spoken, conversation_history=None):
         max_tokens=_ANSWER_MAX_TOKENS,
     )
     source_list = "; ".join(f"[{s['id']}] {s['file']} — {s['location']}" for s in sources)
-    return f"{response.rstrip()}\n\nSources: {source_list}".strip(), None, {
+    full_reply = f"{response.rstrip()}\n\nSources: {source_list}".strip()
+    return full_reply, None, {
         "status": "success",
         "doc_context_used": True,
         "sources": sources,
@@ -986,7 +1066,7 @@ def _tool_summarize_document(params, query, spoken):
             )
             return summary, None, {"status": "completed", "file": target_path}
 
-    return "Which document would you like me to summarize?", None, {"status": "missing_document"}
+    return _need("summarize_document", ["filepath"], status="missing_document")
 
 
 def _tool_chat(params, query, spoken, conversation_history=None):
@@ -1023,11 +1103,12 @@ def _tool_press_key(params, query, spoken):
     keys = _as_str((params or {}).get("keys"))
     if keys:
         os_automation.press_shortcut(keys)
-    return (f"Pressed {keys}." if keys else "Done."), None, {"status": "success"}
+    return _ok("key_pressed", {"keys": keys}, silent=True)
 
 
 def _tool_click_screen(params, query, spoken):
     import pyautogui
+
     params = params if isinstance(params, dict) else {}
     x_raw, y_raw = params.get("x"), params.get("y")
     raw_btn = _as_str(params.get("button") or "left").lower()
@@ -1037,15 +1118,15 @@ def _tool_click_screen(params, query, spoken):
             fx = _safe_float(x_raw, math.nan)
             fy = _safe_float(y_raw, math.nan)
             if not (math.isfinite(fx) and math.isfinite(fy)):
-                return "Invalid screen coordinates.", None, {"status": "invalid_coordinates"}
+                return _err("click_screen", "INVALID_COORDINATES", "Invalid screen coordinates", status="invalid_coordinates")
             ix, iy = int(round(fx)), int(round(fy))
             pyautogui.click(ix, iy, button=button)
-            return f"Clicked at ({ix}, {iy}).", None, {"status": "success"}
+            return _ok("screen_clicked", {"x": ix, "y": iy, "button": button}, silent=True)
         pyautogui.click(button=button)
-        return "Clicked.", None, {"status": "success"}
+        return _ok("screen_clicked", {"button": button}, silent=True)
     except Exception as e:
         logger.debug("[Click Screen] Failed: %s", e)
-        return f"Click error: {e}", None, {"status": "error", "error": str(e)}
+        return _err("click_screen", "CLICK_FAILED", str(e), status="error", extra_meta={"error": str(e)})
 
 
 _SCROLL_DIRS = ("up", "down", "left", "right")
@@ -1072,36 +1153,50 @@ def _tool_screen_act(params, query, spoken):
 
         if action == "click":
             if not target:
-                return "Which button or element on screen should I click?", None, {"status": "missing_target"}
+                return _emit_result(
+                    dialogue.needs_input_result("screen_act", ["target"], {"action": "click"}),
+                    extra_meta={"status": "missing_target", "needs_dialogue_synthesis": True},
+                )
             step = {"do": "click", "id": int(target)} if target.isdigit() else {"do": "click_text", "text": target}
         elif action == "fill":
             if not target or not text:
-                return "Which field should I fill and what text should I enter?", None, {"status": "missing_params"}
+                return _emit_result(
+                    dialogue.needs_input_result("screen_act", ["target", "text"], {"action": "fill"}),
+                    extra_meta={"status": "missing_params", "needs_dialogue_synthesis": True},
+                )
             step = {"do": "fill", "field": target, "text": text}
         elif action == "type":
             if not text:
-                return "What text should I type?", None, {"status": "missing_text"}
+                return _emit_result(
+                    dialogue.needs_input_result("screen_act", ["text"], {"action": "type"}),
+                    extra_meta={"status": "missing_text", "needs_dialogue_synthesis": True},
+                )
             step = {"do": "type", "text": text}
         elif action == "press":
             keys = text or target
             if not keys:
-                return "Which key or shortcut should I press?", None, {"status": "missing_key"}
+                return _emit_result(
+                    dialogue.needs_input_result("screen_act", ["keys"], {"action": "press"}),
+                    extra_meta={"status": "missing_key", "needs_dialogue_synthesis": True},
+                )
             step = {"do": "key", "key": keys}
         elif action == "scroll":
             direction = target.lower() if target.lower() in _SCROLL_DIRS else "down"
             step = {"do": "scroll", "direction": direction}
         elif action == "choose":
             if not target or not text:
-                return "Which field and option should I choose?", None, {"status": "missing_params"}
+                return _emit_result(
+                    dialogue.needs_input_result("screen_act", ["target", "text"], {"action": "choose"}),
+                    extra_meta={"status": "missing_params", "needs_dialogue_synthesis": True},
+                )
             step = {"do": "choose", "field": target, "option": text}
         elif action == "wait":
             secs = _safe_float(text or target, 1.0, min_val=0.0, max_val=60.0)
             step = {"do": "wait", "seconds": secs}
         else:
-            return (
-                f"Which on-screen action should I perform: {', '.join(_SCREEN_ACT_ENUM)}?",
-                None,
-                {"status": "invalid_action"},
+            return _emit_result(
+                dialogue.needs_input_result("screen_act", ["action"], {"allowed_actions": list(_SCREEN_ACT_ENUM)}),
+                extra_meta={"status": "invalid_action", "needs_dialogue_synthesis": True},
             )
         plan_steps = [step]
 
@@ -1113,9 +1208,15 @@ def _tool_screen_act(params, query, spoken):
     res = hands.act(plan)
     if res.get("ok"):
         done = res.get("done")
-        summary = ", ".join(done) if isinstance(done, list) and done else "Action completed"
-        return f"{summary}.", None, {"hands_used": True, "plan": plan}
-    return _as_str(res.get("error"), "Could not complete on-screen action."), None, {"hands_used": True, "error": res.get("error")}
+        return _emit_result(
+            dialogue.ok_result("screen_action_completed", {"steps_done": done or [], "app": app or "front"}),
+            extra_meta={"hands_used": True, "plan": plan, "needs_dialogue_synthesis": True},
+        )
+    err_detail = _as_str(res.get("error"), "On-screen action failed")
+    return _emit_result(
+        dialogue.error_result("screen_act", "SCREEN_ACT_FAILED", err_detail, data={"app": app or "front"}),
+        extra_meta={"hands_used": True, "error": res.get("error"), "needs_dialogue_synthesis": True},
+    )
 
 
 _audio_playing_cache = {"status": False, "time": 0.0}
@@ -1216,12 +1317,16 @@ def _get_live_media_title_from_windows(wait_if_cold: bool = False) -> tuple[str,
         return _live_media_cache
 
 
-def _tool_stop(params, query, spoken):
+def _stop_tts(log_ctx: str) -> None:
     try:
         from amigo.utils.tts import stop_speaking
         stop_speaking()
     except Exception as exc:
-        logger.debug("[Stop Tool] stop_speaking failed: %s", exc)
+        logger.debug("[%s] stop_speaking failed: %s", log_ctx, exc)
+
+
+def _tool_stop(params, query, spoken):
+    _stop_tts("Stop Tool")
     if _is_system_audio_playing():
         try:
             os_automation.play_pause_media()
@@ -1231,11 +1336,7 @@ def _tool_stop(params, query, spoken):
 
 
 def _tool_stop_speaking(params, query, spoken):
-    try:
-        from amigo.utils.tts import stop_speaking
-        stop_speaking()
-    except Exception as exc:
-        logger.debug("[Stop Speaking] stop_speaking failed: %s", exc)
+    _stop_tts("Stop Speaking")
     return "", None, {"status": "stopped"}
 
 
@@ -1244,11 +1345,7 @@ def _tool_blocked(params, query, spoken):
 
 
 def _tool_pause_media(params, query, spoken):
-    try:
-        from amigo.utils.tts import stop_speaking
-        stop_speaking()
-    except Exception as exc:
-        logger.debug("[Pause Media] stop_speaking failed: %s", exc)
+    _stop_tts("Pause Media")
     live_media = _get_live_media_title_from_windows()
     if live_media and live_media[2].lower() == "paused":
         return "", None, {"status": "already_paused"}
@@ -1310,11 +1407,7 @@ def _tool_media_control(params, query, spoken):
     handler = _MEDIA_ACTION_HANDLERS.get(action)
     if handler:
         return handler(params, query, spoken)
-    return (
-        f"Which media action would you like: {', '.join(_MEDIA_ACTION_HANDLERS)}?",
-        None,
-        {"status": "missing_action"},
-    )
+    return _need("media_control", ["action"], {"allowed_actions": list(_MEDIA_ACTION_HANDLERS)}, status="missing_action")
 
 
 def _set_pending_confirmation(tool: str, params: dict, query: str, action_text: str) -> None:
@@ -1373,14 +1466,23 @@ def _require_confirmation(
     action_text = action_name[:1].lower() + action_name[1:]
     if tool_name:
         _set_pending_confirmation(tool_name, params, call.get("query", query), action_text)
-    return f"Do you want me to {action_text}? Say yes to go ahead.", None, {
-        "status": "requires_confirmation",
-        "requires_confirmation": True,
-        "action": action_name,
-        "original_params": params,
-        "original_query": query,
-        "original_spoken": spoken,
-    }
+    res = dialogue.confirm_result(
+        tool_name or "sensitive_action",
+        action_name,
+        {"action_description": action_name, "tool": tool_name},
+    )
+    return _emit_result(
+        res,
+        extra_meta={
+            "status": "requires_confirmation",
+            "requires_confirmation": True,
+            "action": action_name,
+            "original_params": params,
+            "original_query": query,
+            "original_spoken": spoken,
+            "needs_dialogue_synthesis": True,
+        },
+    )
 
 
 def _tool_close_app(params, query, spoken):
@@ -1405,48 +1507,47 @@ def _tool_window_management(params, query, spoken):
 
 
 def _tool_calculate(params, query, spoken):
+    from amigo.utils.calculate import evaluate_expression
+
     expr = _as_str((params or {}).get("expression") or query)
-    if expr:
-        try:
-            res = Calc(expr)
-            if res is not None:
-                return f"The answer is {res}.", None, {"status": "success", "result": res}
-        except Exception as exc:
-            logger.debug("[Calculate] Calc failed for '%s': %s", expr, exc)
-    return get_ai_response(f"Solve this concisely: {expr or query}", use_memory=False), None, {"status": "llm_solved"}
+    outcome = evaluate_expression(expr)
+    if outcome.get("success") and outcome.get("result") is not None:
+        res_val = outcome["result"]
+        return _ok("calculation_done", {"expression": expr, "result": res_val, "method": outcome.get("method")}, extra_meta={"result": res_val})
+    return _err("calculate", "CALCULATION_FAILED", _as_str(outcome.get("error"), "Could not evaluate expression"), status="error", data={"expression": expr})
 
 
 def _tool_clarification(params, query, spoken):
     params = params if isinstance(params, dict) else {}
     candidates = params.get("candidate_tools", [])
     q = params.get("query", query)
-    custom_msg = params.get("message")
-    spoken_reply = custom_msg or f"I'm not completely sure what you'd like to do with '{q}'. Please clarify."
-    return spoken_reply, None, {
-        "status": "requires_clarification",
-        "requires_clarification": True,
-        "candidates": candidates,
-        "query": q,
-    }
+    custom_msg = _as_str(params.get("message") or spoken)
+    res = dialogue.clarify_result("clarification", candidates, {"query": q})
+    return _emit_result(
+        res,
+        spoken=custom_msg,
+        extra_meta={
+            "status": "requires_clarification",
+            "requires_clarification": True,
+            "candidates": candidates,
+            "query": q,
+            "needs_dialogue_synthesis": not bool(custom_msg),
+        },
+    )
 
 
 _SIMPLE_OS_ACTIONS = {
-    "scroll_down":     (os_automation.scroll_down, ""),
-    "scroll_up":       (os_automation.scroll_up, ""),
-    "close_tab":       (os_automation.close_tab, "Closing tab."),
-    "next_tab":        (os_automation.next_tab, ""),
-    "prev_tab":        (os_automation.prev_tab, ""),
-    "volume_up":       (os_automation.volume_up, "Volume increased."),
-    "volume_down":     (os_automation.volume_down, "Volume decreased."),
-    "mute":            (os_automation.mute, "Audio muted."),
-    "cancel_shutdown": (os_automation.cancel_shutdown, "Shutdown cancelled."),
+    "scroll_down": (os_automation.scroll_down, "scroll_down"),
+    "scroll_up": (os_automation.scroll_up, "scroll_up"),
+    "close_tab": (os_automation.close_tab, "close_tab"),
+    "next_tab": (os_automation.next_tab, "next_tab"),
+    "prev_tab": (os_automation.prev_tab, "prev_tab"),
 }
 
 
-def _make_simple_handler(func, default_msg):
+def _make_simple_handler(func, action_name):
     def _handler(params, query, spoken):
-        func()
-        return default_msg, None, {"status": "success"}
+        return _ok(action_name, {"executed": bool(func())}, silent=True)
     return _handler
 
 
@@ -1486,17 +1587,13 @@ def _tool_shutdown_pc(params, query, spoken):
     confirm = _require_confirmation(f"Shutdown PC in {_POWER_GRACE_SECONDS} seconds", params, query, "Shutting down PC")
     if confirm[2].get("requires_confirmation"):
         return confirm
-    shutdown_fn = getattr(os_automation, "shutdown_pc", None)
-    if callable(shutdown_fn):
-        shutdown_fn(_POWER_GRACE_SECONDS)
-    else:
-        subprocess.Popen(["shutdown", "/s", "/t", str(_POWER_GRACE_SECONDS)])
+    os_automation.shutdown_pc(_POWER_GRACE_SECONDS)
     return "", None, {"status": "shutting_down", "delay_seconds": _POWER_GRACE_SECONDS}
 
 
 def _tool_cancel_shutdown(params, query, spoken):
-    os_automation.cancel_shutdown()
-    return "", None, {"status": "shutdown_cancelled"}
+    cancelled = bool(os_automation.cancel_shutdown())
+    return _ok("shutdown_cancelled", {"cancelled": cancelled}, status="shutdown_cancelled")
 
 
 _POWER_ACTION_HANDLERS = {
@@ -1513,11 +1610,7 @@ def _tool_system_control(params, query, spoken):
     handler = _POWER_ACTION_HANDLERS.get(action)
     if handler:
         return handler(params, query, spoken)
-    return (
-        f"Which power action would you like: {', '.join(_POWER_ACTION_HANDLERS)}?",
-        None,
-        {"status": "unknown_action", "action": action},
-    )
+    return _need("power_control", ["action"], {"allowed_actions": list(_POWER_ACTION_HANDLERS), "received": action}, status="unknown_action", extra_meta={"action": action})
 
 
 def _tool_file_action(params, query, spoken, default_action="open"):
@@ -1531,11 +1624,10 @@ def _tool_file_action(params, query, spoken, default_action="open"):
         matches, _ = find_files(target)
         if len(matches) > 1 and os.path.basename(matches[0]).lower() != target.lower():
             update_active_state("found_files", matches[:_FILE_RESULT_LIMIT])
-            lines = [f"{i}. {os.path.basename(p)}" for i, p in enumerate(matches[:_FILE_RESULT_LIMIT], 1)]
-            return (
-                "I found multiple matching files:\n" + "\n".join(lines) + "\nWhich one would you like to open?",
-                None,
-                {"status": "multiple_matches", "matches": matches[:_FILE_RESULT_LIMIT]},
+            candidates = [os.path.basename(p) for p in matches[:_FILE_RESULT_LIMIT]]
+            return _emit_result(
+                dialogue.clarify_result("open_file", candidates, {"query": target, "action": action}),
+                extra_meta={"status": "multiple_matches", "matches": matches[:_FILE_RESULT_LIMIT], "needs_dialogue_synthesis": True},
             )
         if matches:
             target_path = matches[0]
@@ -1543,14 +1635,14 @@ def _tool_file_action(params, query, spoken, default_action="open"):
     if not target_path:
         target_path = resolve_document_path(target, target_index=t_idx)
     if not (target_path and os.path.exists(target_path)):
-        return "Which file would you like to open?", None, {"status": "missing_file"}
+        return _need("open_file", ["path"], {"query": target, "action": action}, status="missing_file")
 
-    update_active_state("active_file", {"path": target_path, "name": os.path.basename(target_path)})
-    ok, msg = execute_file_action(target_path, action)
+    fname = os.path.basename(target_path)
+    update_active_state("active_file", {"path": target_path, "name": fname})
+    ok, code = execute_file_action(target_path, action)
     if not ok:
-        return msg or f"I couldn't {action.replace('_', ' ')} that file.", None, {"status": "error"}
-    clean_name = os.path.splitext(os.path.basename(target_path))[0].replace("_", " ").replace("-", " ").title()
-    return (f"Opened {clean_name}." if action == "open" else msg or f"Done with {clean_name}."), None, {"status": "success", "path": target_path}
+        return _err("file_action", code, f"Could not {action} {fname}", status="error", data={"file": fname, "path": target_path, "action": action})
+    return _ok(f"file_{action}", {"file": fname, "path": target_path, "code": code}, extra_meta={"path": target_path})
 
 
 def _make_file_handler(default_action):
@@ -1563,7 +1655,7 @@ def _tool_show_images(params, query, spoken):
     params = params if isinstance(params, dict) else {}
     target = _as_str(params.get("query") or query)
     if not target:
-        return spoken or "What would you like to see images of?", None, {"status": "missing_query"}
+        return _need("show_images", ["query"], status="missing_query")
 
     from amigo.services.web_search import search_images
 
@@ -1593,18 +1685,22 @@ def _tool_show_images(params, query, spoken):
             logger.debug("[Show Images] Explanation generation note: %s", exc)
 
     primary_url = images[0]["source_url"] if images else f"https://www.google.com/search?q={urllib.parse.quote(target)}"
-
-    if images:
-        speech = spoken or explanation or f"Here are image results for {target}."
-    else:
-        speech = spoken or explanation or f"I couldn't find web photos for {target}."
-
-    return speech, primary_url, {
-        "status": "success",
-        "query": target,
-        "images": images,
-        "count": len(images),
-    }
+    res = dialogue.ok_result(
+        "images_found" if images else "images_not_found",
+        {"query": target, "count": len(images), "description": explanation},
+        url=primary_url,
+    )
+    return _emit_result(
+        res,
+        spoken=explanation,
+        extra_meta={
+            "status": "success",
+            "query": target,
+            "images": images,
+            "count": len(images),
+            "needs_dialogue_synthesis": not bool(explanation),
+        },
+    )
 
 
 def _tool_search_and_type(params, query, spoken):
@@ -1630,12 +1726,13 @@ def _tool_set_volume(params, query, spoken):
         if val is not None and 0 <= val <= 100:
             os_automation.set_volume(val)
             actual = os_automation.get_volume()
-            return "", None, {"status": "volume_set", "volume": actual if actual is not None else val}
-        return "What volume level would you like, from 0 to 100?", None, {"status": "invalid_level"}
+            vol = actual if actual is not None else val
+            return _ok("volume_set", {"volume": vol}, status="volume_set", extra_meta={"volume": vol})
+        return _need("set_volume", ["level"], {"min": 0, "max": 100, "received": raw_level}, status="invalid_level")
 
     if action == "mute":
         os_automation.mute()
-        return "", None, {"status": "muted"}
+        return _ok("volume_muted", {}, status="muted")
     if action == "unmute":
         unmute_fn = getattr(os_automation, "unmute", None)
         if callable(unmute_fn):
@@ -1643,22 +1740,22 @@ def _tool_set_volume(params, query, spoken):
         else:
             current_vol = os_automation.get_volume()
             os_automation.set_volume(current_vol if (current_vol is not None and current_vol > 0) else _DEFAULT_UNMUTE_VOLUME)
-        return "", None, {"status": "unmuted", "volume": os_automation.get_volume()}
-    if action == "volume_up":
-        os_automation.volume_up()
-        return "", None, {"status": "volume_up", "volume": os_automation.get_volume()}
-    if action == "volume_down":
-        os_automation.volume_down()
-        return "", None, {"status": "volume_down", "volume": os_automation.get_volume()}
-    return "What volume level would you like, from 0 to 100?", None, {"status": "missing_level"}
+        vol = os_automation.get_volume()
+        return _ok("volume_unmuted", {"volume": vol}, status="unmuted", extra_meta={"volume": vol})
+    if action in ("volume_up", "volume_down"):
+        getattr(os_automation, action)()
+        vol = os_automation.get_volume()
+        act_name = "volume_increased" if action == "volume_up" else "volume_decreased"
+        return _ok(act_name, {"volume": vol}, status=action, extra_meta={"volume": vol})
+    return _need("set_volume", ["level"], {"min": 0, "max": 100}, status="missing_level")
 
 
 def _tool_set_brightness(params, query, spoken):
     val = _parse_strict_int((params or {}).get("level"))
     if val is None or not (0 <= val <= 100):
-        return "What brightness level would you like, from 0 to 100?", None, {"status": "invalid_level"}
+        return _need("set_brightness", ["level"], {"min": 0, "max": 100}, status="invalid_level")
     os_automation.set_brightness(val)
-    return "", None, {"status": "brightness_set", "brightness": val}
+    return _ok("brightness_set", {"brightness": val}, status="brightness_set", extra_meta={"brightness": val})
 
 
 def _tool_open_settings(params, query, spoken):
@@ -1674,22 +1771,27 @@ def _tool_open_settings(params, query, spoken):
     return "", None, {"status": "opened", "setting": target}
 
 
-def _tool_screen_pen_guide(params, query, spoken):
-    params = params if isinstance(params, dict) else {}
+def _run_screen_pen_guide(params: dict, query: str, topic_fallback: str = ""):
     from amigo.services.screen_pen import screen_pen_guide
+
     duration = _safe_float(params.get("duration"), 18.0, min_val=1.0, max_val=120.0)
+    steps = params.get("steps") or ([params["label"]] if params.get("label") else [])
     res = screen_pen_guide(
-        steps=params.get("steps") or [],
-        topic=params.get("topic") or query,
+        steps=steps,
+        topic=params.get("topic") or topic_fallback or query,
         app=params.get("app"),
         duration=duration,
     )
-    msg = (
-        f"Showing a {res.get('step_count', 0)}-step visual guide on screen."
-        if res.get("status") == "success"
-        else _as_str(res.get("error"), "Could not draw guide.")
-    )
-    return msg, None, res
+    if res.get("status") == "success":
+        tool_res = dialogue.ok_result("screen_guide_shown", {"step_count": res.get("step_count", 0), "topic": params.get("topic") or query})
+    else:
+        tool_res = dialogue.error_result("screen_pen_guide", "GUIDE_FAILED", _as_str(res.get("error"), "Could not render visual guide"))
+    return _emit_result(tool_res, extra_meta={**res, "needs_dialogue_synthesis": True})
+
+
+def _tool_screen_pen_guide(params, query, spoken):
+    params = params if isinstance(params, dict) else {}
+    return _run_screen_pen_guide(params, query)
 
 
 def _tool_screen_pen_annotate(params, query, spoken):
@@ -1709,20 +1811,9 @@ def _tool_screen_pen_annotate(params, query, spoken):
         topic = str(query)
 
     try:
-        from amigo.services.screen_pen import screen_pen_annotate, screen_pen_guide
+        from amigo.services.screen_pen import screen_pen_annotate
         if action == "guide" or params.get("steps"):
-            res = screen_pen_guide(
-                steps=params.get("steps") or ([label] if label else []),
-                topic=params.get("topic") or topic or query,
-                app=params.get("app"),
-                duration=duration,
-            )
-            msg = (
-                f"Showing a {res.get('step_count', 0)}-step visual guide on screen."
-                if res.get("status") == "success"
-                else _as_str(res.get("error"), "Could not draw guide.")
-            )
-            return msg, None, res
+            return _run_screen_pen_guide(params, query, topic_fallback=topic)
 
         res = screen_pen_annotate(
             action=action,
@@ -1740,59 +1831,90 @@ def _tool_screen_pen_annotate(params, query, spoken):
             app=params.get("app"),
         )
         if res.get("status") == "success":
-            msg = res.get("summary") or (
-                f"Marked '{label}' on screen." if label else f"Highlighted on screen with {res.get('drawn', action)}."
+            tool_res = dialogue.ok_result(
+                "screen_annotated",
+                {"action": action, "label": label, "drawn": res.get("drawn", action), "summary": res.get("summary")},
             )
         else:
-            msg = _as_str(
-                res.get("error"),
-                f"Could not find '{label}' on screen." if label else f"Screen pen action {action} could not be completed.",
+            tool_res = dialogue.error_result(
+                "screen_pen_annotate",
+                "ANNOTATION_FAILED",
+                _as_str(res.get("error"), f"Screen annotation failed for {label or action}"),
+                data={"action": action, "label": label},
             )
-        return msg, None, res
+        return _emit_result(tool_res, extra_meta={**res, "needs_dialogue_synthesis": True})
     except Exception as exc:
         logger.error("[Screen Pen Annotate Error]: %s", exc)
-        return f"Could not annotate screen: {exc}", None, {"status": "error", "error": str(exc)}
+        return _emit_result(
+            dialogue.error_result("screen_pen_annotate", "ANNOTATION_ERROR", str(exc)),
+            extra_meta={"status": "error", "error": str(exc), "needs_dialogue_synthesis": True},
+        )
 
 
 def _tool_change_setting(params, query, spoken):
     params = params if isinstance(params, dict) else {}
     s = _as_str(params.get("setting"))
     if not s:
-        return "Which setting would you like to change?", None, {"status": "missing_setting"}
+        return _need("change_setting", ["setting"], status="missing_setting")
     val = params.get("value")
     confirmed = bool(params.get("confirmed", False))
 
     try:
-        from amigo.services.os_settings import change_setting, get_setting_state
-        ok, msg = change_setting(s, value=val, confirmed=confirmed)
-        if not ok and not confirmed:
-            _set_pending_confirmation("change_setting", params, query, f"change {s}")
-            return msg, None, {
-                "status": "requires_confirmation",
-                "requires_confirmation": True,
-                "action_type": "change_setting",
-                "setting": s,
-                "value": val,
-            }
-        _, is_on, _ = get_setting_state(s)
-        return msg, None, {"status": "success", "setting": s, "is_on": bool(is_on)}
+        from amigo.services.os_settings import change_setting_structured
+        res = change_setting_structured(s, value=val, confirmed=confirmed)
+        status = res.get("status")
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+
+        if status == "requires_confirmation":
+            setting_name = data.get("setting") or s
+            _set_pending_confirmation("change_setting", params, query, f"change {setting_name}")
+            return _emit_result(
+                res,
+                extra_meta={
+                    "status": "requires_confirmation",
+                    "requires_confirmation": True,
+                    "action_type": "change_setting",
+                    "setting": setting_name,
+                    "value": val,
+                    "needs_dialogue_synthesis": True,
+                },
+            )
+
+        return _emit_result(
+            res,
+            extra_meta={
+                "status": status or ("success" if res.get("success") else "error"),
+                "setting": data.get("setting") or s,
+                "is_on": bool(data.get("is_on")),
+                "needs_dialogue_synthesis": True,
+            },
+        )
     except Exception as exc:
         logger.error("[Change Setting Error]: %s", exc)
-        return f"Could not change setting: {exc}", None, {"status": "error", "error": str(exc)}
+        return _err("change_setting", "SETTING_CHANGE_ERROR", str(exc), status="error", data={"setting": s}, extra_meta={"error": str(exc)})
 
 
 def _tool_get_setting(params, query, spoken):
     params = params if isinstance(params, dict) else {}
     s = _as_str(params.get("setting"))
     if not s:
-        return "Which setting would you like to check?", None, {"status": "missing_setting"}
+        return _need("get_setting", ["setting"], status="missing_setting")
     try:
-        from amigo.services.os_settings import get_setting_state
-        _, is_on, msg = get_setting_state(s)
-        return msg, None, {"status": "success", "setting": s, "is_on": bool(is_on)}
+        from amigo.services.os_settings import get_setting_structured
+        res = get_setting_structured(s)
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        return _emit_result(
+            res,
+            extra_meta={
+                "status": res.get("status") or ("success" if res.get("success") else "error"),
+                "setting": data.get("setting") or s,
+                "is_on": bool(data.get("is_on")),
+                "needs_dialogue_synthesis": True,
+            },
+        )
     except Exception as exc:
         logger.error("[Get Setting Error]: %s", exc)
-        return f"Could not read setting: {exc}", None, {"status": "error", "error": str(exc)}
+        return _err("get_setting", "SETTING_READ_ERROR", str(exc), status="error", data={"setting": s}, extra_meta={"error": str(exc)})
 
 
 def _tool_open_history(params, query, spoken):
@@ -1805,46 +1927,74 @@ def _tool_open_history(params, query, spoken):
 
 
 def _tool_system_status(params, query, spoken):
-    from amigo.core.llm_agent import naturalize_tool_reply
     stats = os_automation.get_system_status()
-    answer = naturalize_tool_reply(
-        query or "What is my system status?",
-        "system_status",
-        json.dumps(stats),
-        is_voice=True,
-    )
-    return answer, None, {"status": "success", "stats": stats}
+    if isinstance(stats, dict) and stats.get("error"):
+        return _err("system_status", "SYSTEM_STATUS_FAILED", str(stats["error"]), extra_meta={"status": "success", "stats": stats})
+    return _ok("system_status_fetched", stats if isinstance(stats, dict) else {}, extra_meta={"stats": stats})
+
+
+def _reminder_result(raw_out: str, fallback_action: str, *, cancelled_status: bool = False):
+    res = dialogue.parse_event_result(raw_out, fallback_action=fallback_action)
+    extra: dict[str, Any] = {
+        "cards": [],
+        "reminders": get_active_data().get("reminders", []),
+        "needs_dialogue_synthesis": True,
+    }
+    if cancelled_status:
+        extra["status"] = "cancelled" if res.get("success") else res.get("status")
+    return _emit_result(res, extra_meta=extra)
 
 
 def _tool_set_timer(params, query, spoken):
     params = params if isinstance(params, dict) else {}
-    msg = handle_set_timer(params, query)
-    direct_secs = _safe_float(params.get("seconds"), 0.0, min_val=0.0)
-    parsed_secs = (
-        direct_secs
-        or parse_relative_seconds(_as_str(params.get("duration")))
-        or parse_relative_seconds(_as_str(params.get("query")))
-        or parse_relative_seconds(query or "")
-        or 0
-    )
-    return msg, None, {"status": "success", "seconds": parsed_secs}
+    res = dialogue.parse_event_result(handle_set_timer(params, query), fallback_action="timer_set")
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    secs = data.get("duration_sec") or _safe_float(params.get("seconds"), 0.0, min_val=0.0) or parse_relative_seconds(_as_str(params.get("duration"))) or 0
+    label = _as_str(data.get("label") or params.get("label"))
+    extra: dict[str, Any] = {
+        "status": "success" if res.get("success") else res.get("status", "failed"),
+        "seconds": secs,
+        "needs_dialogue_synthesis": True,
+    }
+    if data.get("id"):
+        extra["timer_id"] = data["id"]
+    if label:
+        extra["label"] = label
+    return _emit_result(res, extra_meta=extra)
+
+
+def _tool_update_timer(params, query, spoken):
+    params = params if isinstance(params, dict) else {}
+    res = dialogue.parse_event_result(handle_update_timer(params, query), fallback_action="timer_updated")
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    timer = data.get("timer") if isinstance(data.get("timer"), dict) else {}
+    extra: dict[str, Any] = {
+        "status": "success" if res.get("success") else res.get("status", "failed"),
+        "needs_dialogue_synthesis": True,
+    }
+    if timer.get("duration_sec"):
+        extra["seconds"] = timer["duration_sec"]
+    if timer.get("label"):
+        extra["label"] = timer["label"]
+    if timer.get("id"):
+        extra["timer_id"] = timer["id"]
+    return _emit_result(res, extra_meta=extra)
 
 
 def _tool_set_reminder(params, query, spoken):
-    msg = handle_set_reminder(params, query)
-    reminders = get_active_data().get("reminders", [])
-    return msg, None, {"cards": [], "reminders": reminders}
+    return _reminder_result(handle_set_reminder(params, query), "reminder_set")
+
+
+def _tool_update_reminder(params, query, spoken):
+    return _reminder_result(handle_update_reminder(params), "reminder_updated")
 
 
 def _tool_list_reminders(params, query, spoken):
-    msg = handle_list_reminders()
-    reminders = get_active_data().get("reminders", [])
-    return msg, None, {"cards": [], "reminders": reminders}
+    return _reminder_result(handle_list_reminders(), "schedule_list")
 
 
 def _tool_cancel_reminder(params, query, spoken):
-    res_msg = handle_cancel_reminder(params)
-    return res_msg, None, {"status": "cancelled"}
+    return _reminder_result(handle_cancel_reminder(params), "reminder_cancelled", cancelled_status=True)
 
 
 def _tool_snooze_reminder(params, query, spoken):
@@ -1856,12 +2006,12 @@ def _tool_snooze_reminder(params, query, spoken):
             parsed = parse_relative_seconds(_as_str(params["duration"]))
             if parsed:
                 dur_secs = parsed
-    msg = handle_snooze_reminder(params, duration_seconds=dur_secs)
-    reminders = get_active_data().get("reminders", [])
-    return msg, None, {"cards": [], "reminders": reminders}
+    return _reminder_result(handle_snooze_reminder(params, duration_seconds=dur_secs), "reminder_snoozed")
 
 
 def _tool_start_focus_mode(params, query, spoken):
+    from amigo.core.proactive_intelligence import start_focus_session
+
     params = params if isinstance(params, dict) else {}
     raw_mins = params.get("duration_minutes")
     parsed_secs = (
@@ -1875,19 +2025,20 @@ def _tool_start_focus_mode(params, query, spoken):
         else _safe_int(raw_mins, _DEFAULT_FOCUS_MINUTES, min_val=1, max_val=480)
     )
     goal = _as_str(params.get("goal"))
-    from amigo.core.proactive_intelligence import start_focus_session
-    msg = start_focus_session(duration_minutes=minutes, goal=goal)
-    return msg, None, {"cards": []}
+    session = start_focus_session(duration_minutes=minutes, goal=goal)
+    if not isinstance(session, dict):
+        session = {"duration_minutes": minutes, "goal": goal or "Focus", "summary": str(session)}
+    return _ok("focus_started", session, extra_meta={"cards": []})
 
 
 def _tool_morning_briefing(params, query, spoken):
-    from amigo.core.proactive_intelligence import generate_morning_briefing
-    summary, _items = generate_morning_briefing()
-    return summary, None, {"cards": []}
+    from amigo.core.proactive_intelligence import get_morning_briefing_data
+
+    return _ok("morning_briefing", get_morning_briefing_data(), extra_meta={"cards": []})
 
 
 def _tool_exit(params, query, spoken):
-    return "Goodbye!", None, {"status": "exit"}
+    return _ok("assistant_exit", {}, status="exit")
 
 
 # ── Email & Calendar Handlers ────────────────────────────────────────────────
@@ -1900,14 +2051,14 @@ def _tool_read_emails(params, query, spoken):
     if action == "search" or (not action and params.get("query")):
         return _tool_search_emails(params, query, spoken)
     try:
-        from amigo.services.mail_integration import get_email_summary_text, is_outlook_available
+        from amigo.services.mail_integration import get_recent_emails, is_outlook_available
         if not is_outlook_available():
-            return "Outlook is not available.", None, {"status": "unavailable"}
-        summary = get_email_summary_text(_safe_int(params.get("count"), _FILE_RESULT_LIMIT, min_val=1, max_val=50))
-        return get_ai_response(f"Summarize these emails naturally:\n{summary}", use_memory=False), None, {"status": "success"}
+            return _err("read_emails", "OUTLOOK_UNAVAILABLE", "Outlook mail integration is not available", status="unavailable")
+        emails = get_recent_emails(_safe_int(params.get("count"), _FILE_RESULT_LIMIT, min_val=1, max_val=50))
+        return _ok("emails_fetched", {"count": len(emails), "emails": emails}, extra_meta={"count": len(emails)})
     except Exception as exc:
         logger.debug("[Read Emails] Failed: %s", exc)
-        return "Could not read emails.", None, {"status": "error"}
+        return _err("read_emails", "EMAIL_READ_FAILED", str(exc), status="error")
 
 
 def _tool_search_emails(params, query, spoken):
@@ -1918,8 +2069,7 @@ def _tool_search_emails(params, query, spoken):
         if is_outlook_available():
             results = search_emails(q, max_results=_FILE_RESULT_LIMIT)
             if results:
-                lines = [f"{i}. From: {e['sender']} | Subject: {e['subject']}" for i, e in enumerate(results, 1)]
-                return f"Found {len(results)} email(s) matching '{q}':\n" + "\n".join(lines), None, {"status": "success", "count": len(results)}
+                return _ok("emails_found", {"query": q, "count": len(results), "emails": results}, extra_meta={"count": len(results)})
     except Exception as exc:
         logger.debug("[Search Emails] Outlook search failed: %s", exc)
     rag_ctx = rag_engine.build_rag_context(
@@ -1929,30 +2079,27 @@ def _tool_search_emails(params, query, spoken):
         target_collections=[rag_engine.EMAILS],
     )
     if rag_ctx:
-        return get_ai_response(query or q, doc_context=rag_ctx, conversation_history=conv_history), None, {"status": "rag_fallback"}
-    return f"No emails found matching '{q}'.", None, {"status": "no_results"}
+        ans = get_ai_response(query or q, doc_context=rag_ctx, conversation_history=conv_history)
+        return ans, None, {"status": "rag_fallback"}
+    return _err("search_emails", "NO_EMAILS_FOUND", f"No emails matching '{q}'", status="not_found", data={"query": q}, extra_meta={"status": "no_results"})
 
 
 def _tool_unread_emails(params, query, spoken):
     try:
         from amigo.services.mail_integration import get_unread_count, get_unread_emails, is_outlook_available
         if not is_outlook_available():
-            return "Outlook is not available.", None, {"status": "unavailable"}
+            return _err("unread_emails", "OUTLOOK_UNAVAILABLE", "Outlook mail integration is not available", status="unavailable")
         count = get_unread_count()
-        if count <= 0:
-            return "You have no unread emails.", None, {"status": "success", "count": 0}
-        emails = get_unread_emails(min(count, _FILE_RESULT_LIMIT))
-        lines = [f"You have {count} unread email{'s' if count > 1 else ''}."]
-        lines.extend(f"  {i}. From {e['sender']}: {e['subject']}" for i, e in enumerate(emails, 1))
-        return "\n".join(lines), None, {"status": "success", "count": count}
+        emails = get_unread_emails(min(count, _FILE_RESULT_LIMIT)) if count > 0 else []
+        return _ok("unread_emails_checked", {"count": max(0, count), "emails": emails}, extra_meta={"count": max(0, count)})
     except Exception as exc:
         logger.debug("[Unread Emails] Failed: %s", exc)
-        return "Could not check unread emails.", None, {"status": "error"}
+        return _err("unread_emails", "UNREAD_EMAILS_FAILED", str(exc), status="error")
 
 
 def _tool_draft_email(params, query, spoken):
     try:
-        from amigo.services.mail_integration import draft_email
+        from amigo.services.mail_integration import draft_email_structured
         params = params if isinstance(params, dict) else {}
         to = _as_str(params.get("to"))
         subject = _as_str(params.get("subject"))
@@ -1961,10 +2108,14 @@ def _tool_draft_email(params, query, spoken):
             f"Write a professional email. Context: {prompt}. To: {to or 'recipient'}. Subject: {subject or 'as appropriate'}. Write ONLY the email body.",
             use_memory=False,
         )
-        return draft_email(to=to, subject=subject, body=body), None, {"status": "drafted"}
+        res = draft_email_structured(to=to, subject=subject, body=body)
+        return _emit_result(
+            res,
+            extra_meta={"status": "drafted" if res.get("success") else "error", "needs_dialogue_synthesis": True},
+        )
     except Exception as exc:
         logger.debug("[Draft Email] Failed: %s", exc)
-        return "Could not create email draft.", None, {"status": "error"}
+        return _err("draft_email", "EMAIL_DRAFT_FAILED", str(exc), status="error")
 
 
 def _tool_get_calendar(params, query, spoken):
@@ -1972,41 +2123,39 @@ def _tool_get_calendar(params, query, spoken):
     if params.get("query"):
         return _tool_search_calendar(params, query, spoken)
     try:
-        from amigo.services.calendar_integration import get_calendar_summary_text, get_upcoming_summary_text, is_outlook_available
+        from amigo.services.calendar_integration import get_todays_events, get_upcoming_events, is_outlook_available
         if not is_outlook_available():
-            return "Outlook Calendar is not available.", None, {"status": "unavailable"}
+            return _err("get_calendar", "CALENDAR_UNAVAILABLE", "Outlook Calendar is not available", status="unavailable")
         days = _safe_int(params.get("days"), 1, min_val=1, max_val=365)
-        return (get_calendar_summary_text() if days <= 1 else get_upcoming_summary_text(days=days)), None, {"status": "success"}
+        events = get_todays_events() if days <= 1 else get_upcoming_events(days=days)
+        return _ok("calendar_fetched", {"days": days, "count": len(events), "events": events[:10]}, extra_meta={"count": len(events)})
     except Exception as exc:
         logger.debug("[Get Calendar] Failed: %s", exc)
-        return "Could not read calendar.", None, {"status": "error"}
+        return _err("get_calendar", "CALENDAR_READ_FAILED", str(exc), status="error")
 
 
 def _tool_search_calendar(params, query, spoken):
     try:
         from amigo.services.calendar_integration import is_outlook_available, search_events
         if not is_outlook_available():
-            return "Outlook Calendar is not available.", None, {"status": "unavailable"}
+            return _err("search_calendar", "CALENDAR_UNAVAILABLE", "Outlook Calendar is not available", status="unavailable")
         q = _as_str((params or {}).get("query") or query)
         results = search_events(q, days=_DEFAULT_CALENDAR_SEARCH_DAYS)
         if results:
-            lines = [f"Found {len(results)} event(s) matching '{q}':"]
-            for i, e in enumerate(results, 1):
-                loc = f" at {e['location']}" if e.get("location") else ""
-                lines.append(f"  {i}. {e['subject']}{loc} - {e['start']}")
-            return "\n".join(lines), None, {"status": "success", "count": len(results)}
-        return f"No calendar events found matching '{q}'.", None, {"status": "no_results"}
+            return _ok("calendar_events_found", {"query": q, "count": len(results), "events": results[:10]}, extra_meta={"count": len(results)})
+        return _err("search_calendar", "NO_EVENTS_FOUND", f"No calendar events matching '{q}'", status="not_found", data={"query": q}, extra_meta={"status": "no_results"})
     except Exception as exc:
         logger.debug("[Search Calendar] Failed: %s", exc)
-        return "Could not search calendar.", None, {"status": "error"}
+        return _err("search_calendar", "CALENDAR_SEARCH_FAILED", str(exc), status="error")
 
 
 def _tool_confirm_action(params, query, spoken):
     global _PENDING_CONFIRMATION
+
     with _state_lock:
         pending = get_pending_confirmation()
         if not pending:
-            return "There's nothing waiting for confirmation right now.", None, {"status": "no_pending"}
+            return _err("confirm_action", "NO_PENDING_CONFIRMATION", "No pending action awaiting confirmation", status="no_pending")
 
         params = params if isinstance(params, dict) else {}
         target_action = _as_str(params.get("action") or params.get("tool")).lower()
@@ -2020,10 +2169,15 @@ def _tool_confirm_action(params, query, spoken):
                 or pending_action in target_action
             )
             if not matched:
-                return (
-                    f"Cannot confirm: '{target_action}' does not match the pending action '{pending_action}'.",
-                    None,
-                    {"status": "action_mismatch", "error": "confirmation_action_mismatch"},
+                return _emit_result(
+                    dialogue.error_result(
+                        "confirm_action",
+                        "CONFIRMATION_ACTION_MISMATCH",
+                        f"Requested '{target_action}' does not match pending '{pending_action}'",
+                        status="action_mismatch",
+                        data={"requested": target_action, "pending_action": pending_action},
+                    ),
+                    extra_meta={"status": "action_mismatch", "error": "confirmation_action_mismatch", "needs_dialogue_synthesis": True},
                 )
 
         remaining_actions = list(pending.get("remaining_actions") or [])
@@ -2048,24 +2202,45 @@ def _tool_confirm_action(params, query, spoken):
         all_spoken = [first_res[0]] + [r[0] for r in rest_results if r[0]]
         last_url = next((r[1] for r in reversed(rest_results) if r[1]), first_res[1])
         merged_meta = {**(first_res[2] or {}), "multi_step_resumed": True}
-        return " ".join(s for s in all_spoken if s).strip(), last_url, merged_meta
+        combined = " ".join(s for s in all_spoken if s).strip()
+        if not combined:
+            sub_results = [
+                dialogue.extract_tool_result(pending["tool"], first_res[0], first_res[1], first_res[2])
+            ] + [
+                dialogue.extract_tool_result(act.get("tool", "action"), r[0], r[1], r[2])
+                for act, r in zip(remaining_actions, rest_results)
+            ]
+            combined = dialogue.generate_reply(pending["query"], sub_results, conversation_history=conv_history, is_voice=True)
+        return combined, last_url, merged_meta
+
+    # If the confirmed tool returned empty silent text (e.g., lock/sleep/restart), synthesize confirmation feedback.
+    if not first_res[0] and isinstance(first_res[2], dict) and not first_res[2].get("silent"):
+        meta = dict(first_res[2])
+        meta["needs_dialogue_synthesis"] = True
+        if "tool_result" not in meta:
+            meta["tool_result"] = dialogue.ok_result(pending["tool"], {"action": pending.get("action") or pending["tool"]})
+        return "", first_res[1], meta
     return first_res
 
 
 def _tool_cancel_action(params, query, spoken):
     global _PENDING_CONFIRMATION
+
     with _state_lock:
         had_pending = get_pending_confirmation() is not None
         _PENDING_CONFIRMATION = None
-    return ("Okay, I won't do that." if had_pending else "Nothing to cancel."), None, {"status": "cancelled" if had_pending else "no_pending"}
+    if had_pending:
+        return _ok("action_cancelled", {"cancelled": True}, status="cancelled")
+    return _err("cancel_action", "NO_PENDING_CONFIRMATION", "Nothing pending to cancel", status="no_pending")
 
 
 def _tool_get_clipboard(params, query, spoken):
     from amigo.core.llm_agent import get_clipboard_text
+
     clip = get_clipboard_text()
     if clip:
-        return f"Clipboard content:\n{clip}", None, {"clipboard": clip}
-    return "The clipboard is currently empty.", None, {"clipboard": ""}
+        return _ok("clipboard_read", {"clipboard": clip, "has_content": True}, extra_meta={"clipboard": clip})
+    return _ok("clipboard_empty", {"clipboard": "", "has_content": False}, extra_meta={"clipboard": ""})
 
 
 def _tool_manage_voices(params, query, spoken):
@@ -2104,42 +2279,55 @@ def _tool_manage_voices(params, query, spoken):
 
         if chosen_key:
             display_name = set_voice(chosen_key)
-            return f"Switched voice to {display_name}.", None, {"action": "set", "voice": chosen_key, "display_name": display_name}
-        return f"I couldn't find a voice matching '{voice_param or gender_param}'.", None, {"action": "set", "error": "voice_not_found"}
+            return _ok("voice_switched", {"voice": chosen_key, "display_name": display_name}, extra_meta={"action": "set", "voice": chosen_key, "display_name": display_name})
+        return _err("manage_voices", "VOICE_NOT_FOUND", f"No voice matching '{voice_param or gender_param}'", status="not_found", data={"query": voice_param or gender_param}, extra_meta={"action": "set", "error": "voice_not_found"})
 
-    total_voices = len(catalog)
-    seen_names: list[str] = []
-    for k, v in catalog.items():
-        v_name = v.get("name", k)
-        if v_name not in seen_names:
-            seen_names.append(v_name)
-        if len(seen_names) >= _FILE_RESULT_LIMIT:
-            break
+    voice_items = [
+        {"id": k, "name": v.get("name", k), "gender": v.get("gender"), "accent": v.get("accent")}
+        for k, v in catalog.items()
+    ]
+    res = dialogue.ok_result(
+        "voices_listed",
+        {"active_voice": active_name, "total": len(catalog), "voices": [v["name"] for v in voice_items[:_FILE_RESULT_LIMIT]]},
+    )
+    return _emit_result(
+        res,
+        extra_meta={
+            "action": "list",
+            "active_voice": active_key,
+            "voices": catalog,
+            "cards": [{
+                "type": "voice_list",
+                "active": active_key,
+                "total": len(catalog),
+                "voices": voice_items,
+            }],
+            "needs_dialogue_synthesis": True,
+        },
+    )
 
-    if len(seen_names) > 1:
-        spoken_summary = (
-            f"I have {total_voices} voices available. Currently using {active_name}. "
-            f"Options include {', '.join(seen_names[:-1])}, and {seen_names[-1]}."
-        )
-    elif len(seen_names) == 1:
-        spoken_summary = f"I have {total_voices} voice available: {seen_names[0]}."
-    else:
-        spoken_summary = f"Currently using {active_name}."
 
-    return spoken_summary, None, {
-        "action": "list",
-        "active_voice": active_key,
-        "voices": catalog,
-        "cards": [{
-            "type": "voice_list",
-            "active": active_key,
-            "total": total_voices,
-            "voices": [
-                {"id": k, "name": v.get("name", k), "gender": v.get("gender"), "accent": v.get("accent")}
-                for k, v in catalog.items()
-            ],
-        }],
-    }
+SILENT_TOOLS = frozenset({
+    "stop",
+    "stop_speaking",
+    "blocked",
+    "scroll_up",
+    "scroll_down",
+    "next_tab",
+    "prev_tab",
+    "close_app",
+    "window_mgmt",
+    "window_management",
+    "open_settings",
+    "open_history",
+    "new_tab",
+    "pause_media",
+    "play_media",
+    "resume_media",
+    "resume_playback",
+    "next_track",
+    "prev_track",
+})
 
 
 UI_TOOL_HANDLERS = {
@@ -2188,6 +2376,8 @@ UI_TOOL_HANDLERS = {
     "system_control":         _tool_system_control,
     "power_control":          _tool_system_control,
     "restart_pc":             _tool_restart_pc,
+    "shutdown_pc":            _tool_shutdown_pc,
+    "cancel_shutdown":        _tool_cancel_shutdown,
     "media_control":          _tool_media_control,
     "pause_media":            _tool_pause_media,
     "play_media":             _tool_play_media,
@@ -2202,8 +2392,10 @@ UI_TOOL_HANDLERS = {
     "next_track":             _tool_next_track,
     "prev_track":             _tool_prev_track,
     "set_timer":              _tool_set_timer,
+    "update_timer":           _tool_update_timer,
     "stopwatch":              _tool_set_timer,
     "set_reminder":           _tool_set_reminder,
+    "update_reminder":        _tool_update_reminder,
     "list_reminders":         _tool_list_reminders,
     "cancel_reminder":        _tool_cancel_reminder,
     "snooze_reminder":        _tool_snooze_reminder,
@@ -2241,10 +2433,13 @@ UI_TOOL_HANDLERS = {
     "search_calendar":        _tool_search_calendar,
     "confirm_action":         _tool_confirm_action,
     "cancel_action":          _tool_cancel_action,
+    "volume_up":              lambda p, q, s: _tool_set_volume({"action": "volume_up"}, q, s),
+    "volume_down":            lambda p, q, s: _tool_set_volume({"action": "volume_down"}, q, s),
+    "mute":                   lambda p, q, s: _tool_set_volume({"action": "mute"}, q, s),
 }
 
-for _key, (_func, _msg) in _SIMPLE_OS_ACTIONS.items():
-    UI_TOOL_HANDLERS.setdefault(_key, _make_simple_handler(_func, _msg))
+for _key, (_func, _action_name) in _SIMPLE_OS_ACTIONS.items():
+    UI_TOOL_HANDLERS.setdefault(_key, _make_simple_handler(_func, _action_name))
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -2628,7 +2823,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "Change or toggle a named system setting.",
         {
             "setting": _p("string", "Setting name"),
-            "value": _p("string", "Target state", enum=["on", "off", "toggle"]),
+            "value": _p("string", "Target state or value (e.g., on, off, toggle, numeric value, or option name)"),
         },
         ["setting"],
         core=True,
@@ -2654,11 +2849,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         {
             "duration": _p("string", "Duration description"),
             "seconds": _p("integer", "Duration in seconds", minimum=1),
-            "label": _p("string", "Optional label"),
+            "label": _p("string", "Optional label only if the user explicitly named the timer; omit otherwise"),
         },
         core=True,
         any_required=("duration", "seconds"),
         tool_aliases={"stopwatch": {}},
+    ),
+    _tool(
+        "update_timer",
+        "Modify an active countdown timer's duration or label.",
+        {
+            "duration": _p("string", "New duration description (e.g. '20m')"),
+            "seconds": _p("integer", "New duration in seconds", minimum=1),
+            "timer_id": _p("string", "Optional timer ID from active timers context"),
+            "query": _p("string", "Optional existing timer label to match"),
+            "new_label": _p("string", "Optional new label for the timer"),
+        },
+        core=True,
     ),
     _tool(
         "set_reminder",
@@ -2670,12 +2877,24 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ["message", "time"],
         core=True,
     ),
+    _tool(
+        "update_reminder",
+        "Modify an existing scheduled reminder's time or message.",
+        {
+            "reminder_id": _p("string", "Optional reminder ID from active reminders context"),
+            "query": _p("string", "Existing reminder text to match"),
+            "time": _p("string", "New scheduled time or offset"),
+            "new_message": _p("string", "Updated reminder message"),
+        },
+        core=True,
+    ),
     _tool("list_reminders", "List active scheduled reminders.", {}, core=True),
     _tool(
         "cancel_reminder",
         "Cancel a scheduled reminder or timer.",
         {
-            "query": _p("string", "Reminder topic"),
+            "id": _p("string", "Optional timer or reminder ID"),
+            "query": _p("string", "Reminder topic or timer label"),
             "all": _p("boolean", "Cancel all"),
         },
         core=True,
@@ -3370,7 +3589,12 @@ def _build_clarification_action(query: str, tool_calls: list[dict]) -> tuple[lis
         logger.debug("[Native Agent] Natural clarification generation failed: %s", exc)
         clarify_msg = ""
     if not clarify_msg:
-        clarify_msg = "What detail should I use to finish that?"
+        clarify_msg = dialogue.generate_reply(
+            query,
+            dialogue.clarify_result("clarification", tool_names[:1], {"query": query, "requirements": requirements}),
+            conversation_history=_get_conv_history(),
+            is_voice=True,
+        )
     return [{
         "tool": "clarification",
         "params": {"query": query, "message": clarify_msg, "candidate_tools": tool_names[:1]},
@@ -3412,7 +3636,8 @@ def _route_with_llm(query: str, conversation_history: list | None = None) -> tup
             )
         except Exception as e:
             logger.error("[Native Agent] Routing failed: %s", e)
-            msg = "I ran into a problem understanding that. Could you try again?"
+            err_res = dialogue.error_result("route_intent", "ROUTING_FAILED", str(e))
+            msg = dialogue.generate_reply(query, err_res, conversation_history=conversation_history, is_voice=True)
             return [_chat_action(msg)], msg
 
         parsed_calls, plain_text = _parse_native_tool_calls(response)
@@ -3529,9 +3754,13 @@ def get_last_played_song(conversation_history: list | None = None) -> dict | Non
 
 
 def format_clarification_prompt(tool_a: str, tool_b: str, query: str) -> str:
-    desc_a = TOOL_ACTION_PROMPTS.get(tool_a, f"use {tool_a.replace('_', ' ')}")
-    desc_b = TOOL_ACTION_PROMPTS.get(tool_b, f"use {tool_b.replace('_', ' ')}")
-    return f"I'm not completely sure — did you want to {desc_a}, or {desc_b}?"
+    desc_a = TOOL_ACTION_PROMPTS.get(tool_a, tool_a.replace("_", " "))
+    desc_b = TOOL_ACTION_PROMPTS.get(tool_b, tool_b.replace("_", " "))
+    return dialogue.generate_reply(
+        query,
+        dialogue.clarify_result("clarification", [desc_a, desc_b], {"query": query}),
+        is_voice=True,
+    )
 
 
 def execute_tool(
@@ -3570,7 +3799,7 @@ def execute_tool(
         return result or "", None, {}
     except Exception as e:
         logger.exception("Error executing tool '%s'", tool)
-        return "Sorry, I couldn't complete that.", None, {"error": str(e), "tool": tool}
+        return _err(tool or "action", "TOOL_EXECUTION_FAILED", str(e), status="error", extra_meta={"error": str(e), "tool": tool})
     finally:
         _call_ctx.value = prev_ctx
 

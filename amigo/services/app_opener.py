@@ -1496,18 +1496,16 @@ def _search_files_fallback(
 
 
 def find_files(query: str, max_results: int = 5) -> Tuple[List[str], str]:
-    """Searches for files matching the given query."""
+    """Search for files matching *query*, returning `(paths, status_code)`."""
     keywords, ext_hint = _clean_file_keywords(query)
     if not keywords and not ext_hint:
-        return [], "Please specify a file name to search for."
+        return [], "FILE_QUERY_REQUIRED"
 
     files = _search_files_fallback(keywords, max_results=max_results, ext_hint=ext_hint)
     if not files:
-        return [], f"I couldn't find any files matching '{query}'."
+        return [], "FILES_NOT_FOUND"
 
-    top_name = os.path.basename(files[0])
-    summary = f"Found {len(files)} matching file{'s' if len(files) > 1 else ''}. The most relevant is {top_name}."
-    return files, summary
+    return files, "FILES_FOUND"
 
 
 # ---------------------------------------------------------------------------
@@ -1515,26 +1513,25 @@ def find_files(query: str, max_results: int = 5) -> Tuple[List[str], str]:
 # ---------------------------------------------------------------------------
 
 def open_folder(folder_name: str) -> Tuple[bool, str]:
-    """Opens a dynamically resolved user folder, drive, custom directory, or File Explorer."""
+    """Open a dynamically resolved user folder, drive, directory, or File Explorer."""
     clean = _normalize(folder_name or "")
 
     if not clean or clean in ("explorer", "file explorer", "windows explorer"):
         try:
             subprocess.Popen(["explorer.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return True, "Opening File Explorer."
+            return True, "EXPLORER_OPENED"
         except Exception as e:
-            return False, f"Could not launch File Explorer: {e}"
+            return False, f"EXPLORER_FAILED:{e}"
 
     resolved = _resolve_folder_path(folder_name)
     if resolved:
         try:
             os.startfile(resolved)
-            label = os.path.basename(resolved.rstrip("\\/")) or resolved
-            return True, f"Opening {label}."
+            return True, resolved
         except Exception as e:
-            return False, f"Could not open folder '{resolved}': {e}"
+            return False, f"FOLDER_OPEN_FAILED:{e}"
 
-    return False, f"I couldn't find a folder matching '{folder_name}'."
+    return False, "FOLDER_NOT_FOUND"
 
 
 def _launch_target(target: str, clean_name: str = "") -> bool:
@@ -1650,23 +1647,23 @@ def open_file_or_location(file_path: str) -> bool:
 
 
 def execute_file_action(file_path: str, action: str = "open") -> Tuple[bool, str]:
-    """Executes a file action ('open', 'reveal', 'copy')."""
+    """Execute a file action ('open', 'reveal', 'copy'/'copy_path') returning `(ok, code)`."""
     if not file_path or not os.path.exists(file_path):
-        return False, "File is not available."
+        return False, "FILE_NOT_FOUND"
 
     norm = os.path.normpath(os.path.abspath(file_path))
 
     if action == "reveal":
         try:
             subprocess.Popen(f'explorer.exe /select,"{norm}"')
-            return True, "Revealing file in Explorer."
+            return True, "FILE_REVEALED"
         except Exception as e:
-            return False, f"Could not reveal file: {e}"
+            return False, f"FILE_REVEAL_FAILED:{e}"
 
-    if action == "copy":
+    if action in ("copy", "copy_path"):
         if _copy_to_clipboard(norm):
-            return True, "File path copied to clipboard."
-        return False, "Could not copy file path to clipboard."
+            return True, "FILE_PATH_COPIED"
+        return False, "CLIPBOARD_FAILED"
 
     ok = open_file_or_location(norm)
-    return ok, "Opening file." if ok else "Could not open file."
+    return ok, "FILE_OPENED" if ok else "FILE_OPEN_FAILED"

@@ -328,42 +328,17 @@ def get_last_thought() -> str:
 
 
 def naturalize_tool_reply(query: str, tool_name: str, tool_result: str, is_voice: bool = True) -> str:
-    """Turn a raw tool output into a natural, concise reply tailored to the user's request."""
+    """Turn a structured or raw tool output into a natural, concise reply via dialogue layer."""
     raw = (tool_result or "").strip()
     if not raw:
         return ""
-    if _local_llm_instance is None or not _local_llm_instance.is_alive():
-        return raw
-    style = "1 concise spoken sentence" if is_voice else "1-2 concise natural sentences"
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                f"You are Amigo, a friendly, multilingual personal AI assistant. "
-                f"Reply in the exact same language as the user's message, in {style}, "
-                "using natural, idiomatic grammar and standard symbols (such as %). "
-                "State only what is supported by the tool result, answering what the user actually asked."
-            ),
-        },
-        {
-            "role": "user",
-            "content": f"User: {query}\nTool ({tool_name}) result: {raw}",
-        },
-    ]
-    try:
-        reply = query_local_llm(
-            messages,
-            system_prompt="",
-            max_tokens=SETTINGS.naturalize_max_tokens,
-            temperature=SETTINGS.naturalize_temperature,
-            thinking=False,
-            sanitize=False,
-            raise_on_error=True,
-        )
-        clean, _ = _strip_reasoning(reply)
-        return clean.strip() or raw
-    except Exception:
-        return raw
+    from amigo.core import dialogue
+
+    return dialogue.generate_reply(
+        query,
+        dialogue.parse_event_result(raw, fallback_action=tool_name or "action"),
+        is_voice=is_voice,
+    )
 
 
 def set_last_screen_text(text: str) -> None:
@@ -534,6 +509,35 @@ def build_turn_runtime_context(
         if isinstance(gen_info, dict) and gen_info.get("content"):
             ctx_blocks.append(f"[Active Draft: {gen_info.get('type', 'content')} about '{gen_info.get('topic', '')}']")
 
+    try:
+        from amigo.core.reminder_timer import get_active_data
+        sched = get_active_data() or {}
+        timers = sched.get("timers") or []
+        reminders = sched.get("reminders") or []
+        sched_lines: list[str] = []
+        now_dt = datetime.datetime.now()
+        for t in timers[:5]:
+            if not isinstance(t, dict):
+                continue
+            tid = t.get("id", "")
+            lbl = t.get("label") or ""
+            rem_s = t.get("duration_sec")
+            try:
+                rem_s = max(0, round((datetime.datetime.fromisoformat(str(t.get("end_time", ""))) - now_dt).total_seconds()))
+            except Exception:
+                pass
+            sched_lines.append(f"  timer id={tid} label={lbl!r} remaining_sec={rem_s}")
+        for r in reminders[:5]:
+            if not isinstance(r, dict) or r.get("done"):
+                continue
+            sched_lines.append(
+                f"  reminder id={r.get('id', '')} message={r.get('message', '')!r} target_time={r.get('target_time', '')}"
+            )
+        if sched_lines:
+            ctx_blocks.append("[Active Timers & Reminders]:\n" + "\n".join(sched_lines))
+    except Exception:
+        pass
+
     recent_items = state.get("found_files") or state.get("recent_items") or []
     if isinstance(recent_items, dict):
         recent_items = recent_items.get("items", [])
@@ -584,9 +588,9 @@ def build_unified_history_messages(
             if spoken:
                 formatted.append({"role": "assistant", "content": spoken})
             elif tool and tool != "chat":
-                formatted.append({"role": "assistant", "content": f"Completed {tool.replace('_', ' ')}."})
+                formatted.append({"role": "assistant", "content": f"[action:{tool}]"})
             else:
-                formatted.append({"role": "assistant", "content": "Done."})
+                formatted.append({"role": "assistant", "content": "[ok]"})
     return formatted
 
 
@@ -600,7 +604,7 @@ def _build_ai_messages(
     is_attached_doc: bool = False,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = [{"role": "system", "content": get_static_system_prompt()}]
-    if is_attached_doc:
+    if is_attached_doc or (isinstance(doc_context, str) and doc_context.lstrip().startswith("[Attached ")):
         use_memory = False
 
     history_slice: list[dict[str, Any]] = []
@@ -1603,7 +1607,7 @@ def query_local_llm(
         if not llm:
             if raise_on_error:
                 raise RuntimeError(_model_load_error or "language model unavailable")
-            return "I'm having trouble initializing the AI engine."
+            return ""
 
     try:
         sampling = get_sampling_params()
@@ -1644,7 +1648,7 @@ def query_local_llm(
                 if active_llm is None or not active_llm.is_alive():
                     if raise_on_error:
                         raise RuntimeError("language model unavailable after restart")
-                    return "I'm having trouble initializing the AI engine."
+                    return ""
 
             _setup_chat_formatter(active_llm, thinking_override=thinking)
             try:
@@ -1681,7 +1685,7 @@ def query_local_llm(
         _safe_reset_llm(_local_llm_instance)
         if raise_on_error:
             raise
-        return "" if non_blocking else "I'm having trouble processing that request."
+        return ""
 
 
 def _iter_stream_chunks(
@@ -1739,7 +1743,6 @@ def query_local_llm_stream(
 ) -> Generator[str, None, None]:
     llm = init_local_llm()
     if not llm:
-        yield "I'm having trouble initializing the AI engine."
         return
 
     try:
@@ -1762,7 +1765,6 @@ def query_local_llm_stream(
                 lock_held = True
                 active_llm = _local_llm_instance
                 if active_llm is None or not active_llm.is_alive():
-                    yield "I'm having trouble initializing the AI engine."
                     return
 
             _setup_chat_formatter(active_llm, thinking_override=thinking)
@@ -1793,14 +1795,14 @@ def query_local_llm_stream(
                     )
                 else:
                     logger.error("[LLM Stream Error]: %s", e)
-                    yield "I'm having trouble processing that request."
+                    return
         finally:
             if lock_held:
                 _inference_lock.release()
     except Exception as e:
         logger.error("[LLM Stream Init Error]: %s", e)
         _safe_reset_llm(_local_llm_instance)
-        yield "I'm having trouble processing that request."
+        return
 
 
 _RE_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -1887,7 +1889,7 @@ def get_ai_response(
     """Query the local model with multi-turn memory, web, or document context."""
     _thread_local.last_thought = ""
     if not query or not query.strip():
-        return "How can I help you today?"
+        return ""
 
     messages = _build_ai_messages(
         query,
@@ -1916,7 +1918,7 @@ def get_ai_response(
     )
     response, thought = _strip_reasoning(response.strip(), fallback_to_thought=True)
     _thread_local.last_thought = thought
-    return response.strip() or "How can I help you today?"
+    return response.strip()
 
 
 def get_ai_response_stream(
@@ -1931,7 +1933,6 @@ def get_ai_response_stream(
 ) -> Generator[str, None, None]:
     """Stream sentence chunks from the local model with full context."""
     if not query or not query.strip():
-        yield "How can I help you today?"
         return
 
     messages = _build_ai_messages(
@@ -2044,12 +2045,13 @@ def format_clarification_prompt(tool_a: str, tool_b: str, query: str) -> str:
 
 if __name__ == "__main__":
     from amigo.ui.server import initialize_amigo_async, launch_server
+    from amigo.utils.tts import get_tts_engine_name
 
     _info = get_active_model_info()
     port = _env_int("AMIGO_SERVER_PORT", 5000)
     print("==================================================")
     print("   AMIGO VOICE ASSISTANT - UI DASHBOARD SERVER   ")
-    print(f"   [ {_info['name'].upper()} | {_info.get('tts_engine', 'TTS').upper()} | RAG + AGENTIC ]")
+    print(f"   [ {_info['name'].upper()} | {get_tts_engine_name().upper()} | RAG + AGENTIC ]")
     print("==================================================")
     initialize_amigo_async()
     launch_server(port=port, open_browser=True)

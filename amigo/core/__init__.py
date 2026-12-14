@@ -68,7 +68,9 @@ from amigo.core.proactive_intelligence import (
 from amigo.core.reminder_timer import (
     init_reminders,
     handle_set_timer,
+    handle_update_timer,
     handle_set_reminder,
+    handle_update_reminder,
     handle_cancel_reminder,
     get_active_data,
 )
@@ -127,7 +129,9 @@ __all__ = [
     # Reminder Timer
     "init_reminders",
     "handle_set_timer",
+    "handle_update_timer",
     "handle_set_reminder",
+    "handle_update_reminder",
     "handle_cancel_reminder",
     "get_active_data",
 ]

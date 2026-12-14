@@ -41,7 +41,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.parse
@@ -49,6 +48,7 @@ import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from amigo.core import dialogue
 
 logger = logging.getLogger("amigo.content_generator")
 
@@ -532,16 +532,6 @@ def _launch_and_focus(app: str) -> bool:
         except Exception as exc:
             logger.warning("[Content] open_windows_app(%r) failed: %s", app, exc)
             launched = False
-
-    if not launched:
-        try:
-            from amigo.services import app_opener
-
-            generic_opener = getattr(app_opener, "open_app", None)
-            if callable(generic_opener):
-                launched = bool(generic_opener(app))
-        except Exception:
-            pass
 
     if not launched:
         launched = _launch_native_app(app)
@@ -1088,6 +1078,8 @@ class RouteResult:
     message: str
     method: str = "none"
     clipboard_ok: bool = False
+    code: str = ""
+    target_label: str = ""
 
 
 @dataclass
@@ -1142,19 +1134,23 @@ def _open_url_safely(url: str) -> bool:
         return False
 
 
-def _clipboard_fallback(ctx: _RouteContext, reason: str) -> RouteResult:
+def _clipboard_fallback(ctx: _RouteContext, reason: str, code: str = "DELIVERY_FAILED") -> RouteResult:
     ok = ctx.ensure_clipboard()
-    if ok:
-        message = f"{reason}, so I copied the {ctx.content_type} to your clipboard, ready to paste."
-    else:
-        message = f"{reason}, and I couldn't reach the clipboard either."
-    return RouteResult(True, False, message, "fallback_clipboard", ok)
+    return RouteResult(
+        True,
+        False,
+        reason,
+        "fallback_clipboard",
+        ok,
+        code=f"{code}_COPIED" if ok else f"{code}_CLIPBOARD_FAILED",
+        target_label=ctx.destination,
+    )
 
 
 def _route_clipboard(ctx: _RouteContext) -> RouteResult:
     if ctx.ensure_clipboard():
-        return RouteResult(True, True, "Copied it to your clipboard.", "clipboard", True)
-    return RouteResult(True, False, "I couldn't access the clipboard.", "clipboard", False)
+        return RouteResult(True, True, "clipboard", "clipboard", True, code="COPIED_TO_CLIPBOARD", target_label="clipboard")
+    return RouteResult(True, False, "clipboard", "clipboard", False, code="CLIPBOARD_FAILED", target_label="clipboard")
 
 
 def _build_templated_url(template: str, to: str, subject: str, body: str) -> str:
@@ -1182,17 +1178,20 @@ def _open_compose_url(
             url = _build_templated_url(template, to, trimmed_subject, "")
 
     if not _open_url_safely(url):
-        return _clipboard_fallback(ctx, f"I couldn't open {label}")
+        return _clipboard_fallback(ctx, f"open_{label}", code="COMPOSE_OPEN_FAILED")
 
     if body_too_long:
         copied = ctx.ensure_clipboard()
-        tail = (
-            "the full message is on your clipboard, so just paste it into the body."
-            if copied
-            else "it was too long to pre-fill and I couldn't copy it to the clipboard."
+        return RouteResult(
+            True,
+            copied,
+            label,
+            method,
+            copied,
+            code="COMPOSE_SUBJECT_ONLY_COPIED" if copied else "COMPOSE_SUBJECT_ONLY_UNCOPIED",
+            target_label=label,
         )
-        return RouteResult(True, copied, f"I opened a {label} draft with the subject filled in; {tail}", method, copied)
-    return RouteResult(True, True, f"I've opened it as a {label} draft.", method, ctx.clipboard_ok)
+    return RouteResult(True, True, label, method, ctx.clipboard_ok, code="COMPOSE_OPENED", target_label=label)
 
 
 def _route_mailto(ctx: _RouteContext, explicit_to: str = "") -> RouteResult:
@@ -1233,8 +1232,8 @@ def _route_email(ctx: _RouteContext, target: str) -> RouteResult:
         if callable(is_avail) and callable(draft_fn) and is_avail():
             subject, body = _extract_subject_and_body(ctx.content, ctx.subject)
             draft_fn(to=ctx.recipient, subject=subject, body=body)
-            label = _display_name(target) if target else "your email client"
-            return RouteResult(True, True, f"I've created the draft in {label}.", "mail_client", ctx.clipboard_ok)
+            label = _display_name(target) if target else "Outlook"
+            return RouteResult(True, True, label, "mail_client", ctx.clipboard_ok, code="MAIL_DRAFTED", target_label=label)
     except Exception as exc:
         logger.info("[Content Router] Native mail integration unavailable: %s", exc)
 
@@ -1247,18 +1246,18 @@ def _route_active_window(ctx: _RouteContext) -> RouteResult:
     if delay > 0:
         time.sleep(delay)
     if _insert_text(ctx.content, ctx.content_type):
-        return RouteResult(True, True, "I've inserted it into your active window.", "active_window", ctx.clipboard_ok)
-    return _clipboard_fallback(ctx, "I couldn't insert it into the active window")
+        return RouteResult(True, True, "active_window", "active_window", ctx.clipboard_ok, code="INSERTED_ACTIVE_WINDOW", target_label="active_window")
+    return _clipboard_fallback(ctx, "active_window_insert_failed", code="ACTIVE_WINDOW_INSERT_FAILED")
 
 
 def _route_desktop_app(ctx: _RouteContext, target: str = "") -> RouteResult:
     app_target = _clean_str(target, ctx.destination)
     name = _display_name(app_target)
     if not _launch_and_focus(app_target):
-        return _clipboard_fallback(ctx, f"I couldn't launch {name} directly")
+        return _clipboard_fallback(ctx, f"launch_failed:{name}", code="APP_LAUNCH_FAILED")
     if _insert_text(ctx.content, ctx.content_type):
-        return RouteResult(True, True, f"I've inserted it into {name}.", "app", ctx.clipboard_ok)
-    return _clipboard_fallback(ctx, f"I opened {name} but couldn't insert into it")
+        return RouteResult(True, True, name, "app", ctx.clipboard_ok, code="INSERTED_IN_APP", target_label=name)
+    return _clipboard_fallback(ctx, f"insert_failed:{name}", code="APP_INSERT_FAILED")
 
 
 _DEST_CLASSIFIER_PROMPT = (
@@ -1336,7 +1335,7 @@ def route_content(
     if not dest:
         return RouteResult(False, False, "")
     if not _clean_str(content):
-        return RouteResult(True, False, "There's nothing to insert yet.")
+        return RouteResult(True, False, "", code="EMPTY_CONTENT")
 
     ctx = _RouteContext(
         content=content,
@@ -1354,9 +1353,8 @@ def route_content(
     if lowered.startswith(("http://", "https://")):
         if _open_url_safely(dest):
             copied = ctx.ensure_clipboard()
-            tail = " and copied the content to your clipboard." if copied else "."
-            return RouteResult(True, True, f"I've opened the link{tail}", "url", copied)
-        return _clipboard_fallback(ctx, "I couldn't open that link")
+            return RouteResult(True, True, dest, "url", copied, code="URL_OPENED", target_label=dest)
+        return _clipboard_fallback(ctx, "url_open_failed", code="URL_OPEN_FAILED")
 
     # 2. Dynamically registered custom handlers
     with _STATE_LOCK:
@@ -1367,7 +1365,7 @@ def route_content(
                 return handler(ctx)
         except Exception:
             logger.exception("[Content Router] Custom handler for %r crashed", dest)
-            return _clipboard_fallback(ctx, "Something went wrong while sending it there")
+            return _clipboard_fallback(ctx, "custom_handler_failed", code="ROUTE_FAILED")
 
     # 3. Dynamic semantic routing
     resolved = _classify_destination(dest)
@@ -1388,7 +1386,7 @@ def route_content(
         return _route_desktop_app(ctx, target or dest)
     except Exception:
         logger.exception("[Content Router] Handler for %r (%s) crashed", dest, action)
-        return _clipboard_fallback(ctx, "Something went wrong while sending it there")
+        return _clipboard_fallback(ctx, "route_failed", code="ROUTE_FAILED")
 
 
 def route_content_to_destination(
@@ -1503,11 +1501,12 @@ def _as_params(params: Any) -> Dict[str, Any]:
     return params if isinstance(params, dict) else {}
 
 
-def generate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
-    """Generate content with date awareness and optional routing.
+def _cg_tuple(res: Dict[str, Any], **extra_meta: Any) -> Tuple[str, Optional[str], Dict[str, Any]]:
+    return dialogue.to_legacy_tuple(res, extra_meta={**extra_meta, "needs_dialogue_synthesis": True})
 
-    Optional params: type, topic, tone, destination, recipient, context, max_tokens, length, language, is_code.
-    """
+
+def generate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
+    """Generate content with date awareness and optional routing."""
     p = _as_params(params)
     query = _clean_str(query)
     content_type = _clean_str(p.get("type"), "content")
@@ -1520,11 +1519,7 @@ def generate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optiona
     expect_code = bool(p.get("is_code")) or bool(language and not _clean_str(p.get("recipient")))
 
     if not topic:
-        return (
-            f"What would you like the {content_type} to be about?",
-            None,
-            {"status": "missing_topic"},
-        )
+        return _cg_tuple(dialogue.needs_input_result("generate_content", ["topic"], {"content_type": content_type}), status="missing_topic")
 
     prompt = _build_generation_prompt(
         content_type=content_type,
@@ -1541,11 +1536,7 @@ def generate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optiona
         content = _generate_text(prompt, max_tokens=max_tokens, expect_code=expect_code)
     except GenerationError as exc:
         logger.warning("[Generate Content] Failed: %s", exc)
-        return (
-            f"Sorry, I couldn't generate the {content_type} right now. Please try again.",
-            None,
-            {"status": "error", "error": str(exc)},
-        )
+        return _cg_tuple(dialogue.error_result("generate_content", "GENERATION_FAILED", str(exc), data={"content_type": content_type}), status="error", error=str(exc))
 
     draft = DraftState(
         content=content,
@@ -1566,13 +1557,7 @@ def generate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optiona
         subject=_fallback_subject(topic, content_type),
         recipient=recipient,
     )
-    if result.handled:
-        spoken_reply = f"I've drafted your {content_type}. {result.message}"
-    else:
-        spoken_reply = f"I've drafted your {content_type}. Where would you like me to insert it, like {_get_destination_hint()}?"
-
-    return spoken_reply, None, {
-        "generated_content": content,
+    res_data = {
         "content_type": content_type,
         "topic": topic,
         "tone": tone,
@@ -1580,8 +1565,22 @@ def generate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optiona
         "routed": result.handled,
         "delivered": result.delivered,
         "route_method": result.method,
-        "showGeneratedPanel": True,
+        "route_code": result.code,
+        "clipboard_copied": result.clipboard_ok,
+        "available_destinations": _get_destination_hint(),
     }
+    return _cg_tuple(
+        dialogue.ok_result("content_generated", res_data),
+        generated_content=content,
+        content_type=content_type,
+        topic=topic,
+        tone=tone,
+        destination=destination or "pending",
+        routed=result.handled,
+        delivered=result.delivered,
+        route_method=result.method,
+        showGeneratedPanel=True,
+    )
 
 
 def regenerate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
@@ -1598,18 +1597,10 @@ def regenerate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optio
     if draft is None:
         if _clean_str(p.get("topic")):
             return generate_content(params, query, spoken)
-        return (
-            "I don't have a recent draft to revise. What would you like me to write?",
-            None,
-            {"status": "no_draft"},
-        )
+        return _cg_tuple(dialogue.error_result("regenerate_content", "NO_ACTIVE_DRAFT", "No recent draft exists", status="not_found"), status="no_draft")
 
     if not feedback:
-        return (
-            f"What changes would you like me to make to the {draft.content_type}?",
-            None,
-            {"status": "missing_feedback"},
-        )
+        return _cg_tuple(dialogue.needs_input_result("regenerate_content", ["feedback"], {"content_type": draft.content_type}), status="missing_feedback")
 
     content_type = _clean_str(p.get("type"), draft.content_type)
     previous = draft.content
@@ -1644,17 +1635,17 @@ def regenerate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optio
             )
     except GenerationError as exc:
         logger.warning("[Regenerate Content] Failed: %s", exc)
-        return (
-            f"Sorry, I couldn't revise the {content_type} right now. Your previous draft is still preserved.",
-            None,
-            {"status": "error", "error": str(exc)},
+        return _cg_tuple(
+            dialogue.error_result("regenerate_content", "REVISION_FAILED", str(exc), data={"content_type": content_type, "previous_preserved": True}),
+            status="error",
+            error=str(exc),
         )
 
     if _same_text(updated, previous):
-        return (
-            f"I tried, but the {content_type} came out the same. Could you tell me more specifically what to change?",
-            None,
-            {"status": "unchanged", "generated_content": previous},
+        return _cg_tuple(
+            dialogue.needs_input_result("regenerate_content", ["specific_changes"], {"content_type": content_type, "unchanged": True}),
+            status="unchanged",
+            generated_content=previous,
         )
 
     draft.content_type = content_type
@@ -1680,46 +1671,47 @@ def regenerate_content(params: Any, query: str, spoken: str) -> Tuple[str, Optio
     elif _get_auto_copy_revisions():
         copied = _copy_to_clipboard(updated)
 
-    hint = _get_destination_hint()
-    if result.handled:
-        spoken_reply = f"I've updated the {content_type}. {result.message}"
-    elif copied:
-        spoken_reply = (
-            f"I've updated the {content_type} and copied it to your clipboard. "
-            f"Want me to insert it into {hint}, or tweak it further?"
-        )
-    else:
-        spoken_reply = f"I've updated the {content_type}. Want me to insert it into {hint}, or tweak it further?"
-
-    return spoken_reply, None, {
-        "generated_content": updated,
+    res_data = {
         "content_type": content_type,
         "topic": draft.topic,
-        "tone": draft.tone,
         "feedback": feedback,
         "destination": draft.destination or "pending",
         "routed": result.handled,
         "delivered": result.delivered,
         "route_method": result.method,
-        "is_regenerated": True,
-        "showGeneratedPanel": True,
+        "route_code": result.code,
+        "copied_to_clipboard": copied or result.clipboard_ok,
+        "available_destinations": _get_destination_hint(),
     }
+    return _cg_tuple(
+        dialogue.ok_result("content_updated", res_data),
+        generated_content=updated,
+        content_type=content_type,
+        topic=draft.topic,
+        tone=draft.tone,
+        feedback=feedback,
+        destination=draft.destination or "pending",
+        routed=result.handled,
+        delivered=result.delivered,
+        route_method=result.method,
+        is_regenerated=True,
+        showGeneratedPanel=True,
+    )
 
 
 def revert_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
     """Undo the last revision, restoring the previous version of the active draft."""
     draft = _load_draft()
     if draft is None:
-        return "I don't have a recent draft to go back on.", None, {"status": "no_draft"}
+        return _cg_tuple(dialogue.error_result("revert_content", "NO_ACTIVE_DRAFT", "No recent draft exists", status="not_found"), status="no_draft")
 
     history = list(draft.history)
     if not history or history[-1] != draft.content:
         history.append(draft.content)
     if len(history) < 2:
-        return (
-            f"This is already the original {draft.content_type}; there's nothing earlier to go back to.",
-            None,
-            {"status": "no_history"},
+        return _cg_tuple(
+            dialogue.error_result("revert_content", "NO_EARLIER_VERSION", "Already at the original draft", status="not_found", data={"content_type": draft.content_type}),
+            status="no_history",
         )
 
     history.pop()
@@ -1728,18 +1720,17 @@ def revert_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[
     draft.timestamp = time.time()
     _save_draft(draft)
 
-    if _get_auto_copy_revisions():
-        _copy_to_clipboard(draft.content)
-
-    return f"I've restored the previous version of the {draft.content_type}.", None, {
-        "generated_content": draft.content,
-        "content_type": draft.content_type,
-        "topic": draft.topic,
-        "tone": draft.tone,
-        "destination": draft.destination or "pending",
-        "is_reverted": True,
-        "showGeneratedPanel": True,
-    }
+    copied = _copy_to_clipboard(draft.content) if _get_auto_copy_revisions() else False
+    return _cg_tuple(
+        dialogue.ok_result("content_reverted", {"content_type": draft.content_type, "topic": draft.topic, "copied_to_clipboard": copied}),
+        generated_content=draft.content,
+        content_type=draft.content_type,
+        topic=draft.topic,
+        tone=draft.tone,
+        destination=draft.destination or "pending",
+        is_reverted=True,
+        showGeneratedPanel=True,
+    )
 
 
 def insert_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str], Optional[Dict[str, Any]]]:
@@ -1753,15 +1744,10 @@ def insert_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[
     if not content and draft is not None:
         content, used_draft = draft.content, True
     if not content:
-        return (
-            "There isn't any generated content waiting to be inserted right now. Ask me to write something first!",
-            None,
-            None,
-        )
+        return _cg_tuple(dialogue.error_result("insert_content", "NO_CONTENT_TO_INSERT", "No generated content available", status="not_found"))
 
-    ask_where = f"Where would you like me to insert the content? You can say {_get_destination_hint()}."
     if not destination:
-        return ask_where, None, None
+        return _cg_tuple(dialogue.needs_input_result("insert_content", ["destination"], {"available_destinations": _get_destination_hint()}))
 
     if used_draft and draft is not None:
         content_type = _clean_str(p.get("type"), draft.content_type)
@@ -1791,18 +1777,29 @@ def insert_content(params: Any, query: str, spoken: str) -> Tuple[str, Optional[
         )
 
     if not result.handled:
-        return ask_where, None, None
+        return _cg_tuple(dialogue.needs_input_result("insert_content", ["destination"], {"available_destinations": _get_destination_hint()}))
 
     if used_draft and draft is not None and result.delivered:
         draft.destination = destination
         _save_draft(draft)
 
-    return result.message, None, {
-        "generated_content": content,
-        "destination": destination,
-        "status": "inserted" if result.delivered else "clipboard_fallback",
-        "route_method": result.method,
-    }
+    res = dialogue.ok_result(
+        "content_inserted" if result.delivered else "content_copied_fallback",
+        {
+            "destination": destination,
+            "delivered": result.delivered,
+            "route_method": result.method,
+            "route_code": result.code,
+            "clipboard_copied": result.clipboard_ok,
+        },
+    )
+    return _cg_tuple(
+        res,
+        generated_content=content,
+        destination=destination,
+        status="inserted" if result.delivered else "clipboard_fallback",
+        route_method=result.method,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1818,28 +1815,41 @@ def type_text(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str],
 
     resolved_action = _classify_destination(app).get("action") if app else "active_window"
     in_active_window = not app or resolved_action == "active_window"
-    name = _display_name(app) if (app and not in_active_window) else "the active window"
+    name = _display_name(app) if (app and not in_active_window) else "active_window"
 
     if not in_active_window:
         if not _launch_and_focus(app):
-            msg = f"I couldn't open {name}, so I didn't type anything."
-            if has_text and _copy_to_clipboard(raw_text):
-                msg += " The text is on your clipboard."
-            return msg, None, {"status": "error"}
+            copied = bool(has_text and _copy_to_clipboard(raw_text))
+            return _cg_tuple(
+                dialogue.error_result("type_text", "APP_LAUNCH_FAILED", f"Could not open {name}", data={"app": name, "copied_to_clipboard": copied}),
+                status="error",
+            )
     elif has_text:
         delay = _get_focus_delay()
         if delay > 0:
             time.sleep(delay)
 
     if not has_text:
-        return ("There's nothing to type." if in_active_window else f"Opened {name}."), None, {}
+        res = dialogue.needs_input_result("type_text", ["text"]) if in_active_window else dialogue.ok_result("app_opened", {"app": name})
+        return _cg_tuple(res)
 
     if not _insert_text(raw_text, "text"):
-        msg = "Something went wrong while inserting that."
-        if _copy_to_clipboard(raw_text):
-            msg += " I copied the text to your clipboard instead."
-        return msg, None, {"status": "error"}
-    return f"Inserted content into {name}.", None, {}
+        copied = _copy_to_clipboard(raw_text)
+        return _cg_tuple(
+            dialogue.error_result("type_text", "TEXT_INSERT_FAILED", f"Could not insert text into {name}", data={"target": name, "copied_to_clipboard": copied}),
+            status="error",
+        )
+
+    return _cg_tuple(dialogue.ok_result("text_inserted", {"target": name, "char_count": len(raw_text)}))
+
+
+def _naturalize_clipboard_reply(query: str, payload: Dict[str, Any]) -> str:
+    """Delegate clipboard status phrasing to the central dialogue layer."""
+    status = str(payload.get("status") or "success")
+    is_ok = status == "success"
+    err = None if is_ok else {"code": status.upper(), "details": str(payload.get("error") or "")}
+    res = dialogue.make_result(is_ok, "rewrite_clipboard", payload, status=status, error=err)
+    return dialogue.generate_reply(query or "rewrite clipboard", res, is_voice=True)
 
 
 def rewrite_clipboard(params: Any, query: str, spoken: str) -> Tuple[str, Optional[str], Dict[str, Any]]:
@@ -1852,18 +1862,12 @@ def rewrite_clipboard(params: Any, query: str, spoken: str) -> Tuple[str, Option
     source_text = _clean_str(raw_override) if raw_override is not None else _read_from_clipboard().strip()
 
     if not source_text:
-        return (
-            "Your clipboard is empty. Copy some text first, then tell me how you'd like it rewritten.",
-            None,
-            {"status": "empty_clipboard", "clipboard": ""},
-        )
+        meta: Dict[str, Any] = {"status": "empty_clipboard", "clipboard": ""}
+        return _naturalize_clipboard_reply(query, meta), None, meta
 
     if not instruction:
-        return (
-            "How would you like me to rewrite your clipboard text? For example, fix grammar, make it professional, or make it shorter.",
-            None,
-            {"status": "missing_instruction", "original_content": source_text},
-        )
+        meta = {"status": "missing_instruction", "original_content": source_text}
+        return _naturalize_clipboard_reply(query, meta), None, meta
 
     max_tokens = _coerce_int(p.get("max_tokens"), DEFAULT_MAX_TOKENS, MIN_TOKENS, MAX_TOKENS_CAP)
     expect_code = _looks_like_code(source_text)
@@ -1879,11 +1883,8 @@ def rewrite_clipboard(params: Any, query: str, spoken: str) -> Tuple[str, Option
         rewritten = _generate_text(prompt, max_tokens=max_tokens, expect_code=expect_code)
     except GenerationError as exc:
         logger.warning("[Rewrite Clipboard] Failed: %s", exc)
-        return (
-            "Sorry, I couldn't rewrite your clipboard text right now. Please try again.",
-            None,
-            {"status": "error", "error": str(exc)},
-        )
+        meta = {"status": "error", "error": str(exc)}
+        return _naturalize_clipboard_reply(query, meta), None, meta
 
     draft = DraftState(
         content=rewritten,
@@ -1898,13 +1899,9 @@ def rewrite_clipboard(params: Any, query: str, spoken: str) -> Tuple[str, Option
     _save_draft(draft)
 
     copied = _copy_to_clipboard(rewritten)
-    if copied:
-        reply = "I've rewritten your clipboard text and copied it back to your clipboard."
-    else:
-        reply = "I've rewritten the text, but couldn't copy it back to your clipboard."
-
-    return reply, None, {
+    meta = {
         "intent": "rewrite_clipboard",
+        "status": "success" if copied else "copy_failed",
         "generated_content": rewritten,
         "original_content": source_text,
         "instruction": instruction,
@@ -1913,3 +1910,13 @@ def rewrite_clipboard(params: Any, query: str, spoken: str) -> Tuple[str, Option
         "clipboard": rewritten if copied else source_text,
         "showGeneratedPanel": True,
     }
+    reply = _naturalize_clipboard_reply(
+        query,
+        {
+            "status": meta["status"],
+            "instruction": instruction,
+            "copied_to_clipboard": copied,
+            "char_count": len(rewritten),
+        },
+    )
+    return reply, None, meta

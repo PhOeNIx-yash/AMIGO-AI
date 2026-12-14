@@ -164,30 +164,30 @@ def search_events(query: str, days: int = 30) -> list[dict]:
 
 
 def get_calendar_summary_text() -> str:
-    """Return a text summary of today's events for the LLM to process."""
+    """Return a compact factual list of today's events for the LLM to process."""
     events = get_todays_events()
     if not events:
-        return "You have no events scheduled for today."
+        return ""
 
-    lines = [f"You have {len(events)} event{'s' if len(events) > 1 else ''} today:"]
+    lines = []
     for i, e in enumerate(events, 1):
         time_str = f"{e['start']} - {e['end']}"
-        loc = f" at {e['location']}" if e['location'] else ""
-        lines.append(f"  {i}. {e['subject']}{loc} ({time_str})")
+        loc = f" | {e['location']}" if e["location"] else ""
+        lines.append(f"{i}. {e['subject']}{loc} ({time_str})")
 
     return "\n".join(lines)
 
 
 def get_upcoming_summary_text(days: int = 7) -> str:
-    """Return a text summary of upcoming events for the LLM."""
+    """Return a compact factual list of upcoming events for the LLM."""
     events = get_upcoming_events(days=days)
     if not events:
-        return f"You have no events scheduled for the next {days} days."
+        return ""
 
-    lines = [f"You have {len(events)} event{'s' if len(events) > 1 else ''} in the next {days} days:"]
+    lines = []
     for i, e in enumerate(events, 1):
-        loc = f" at {e['location']}" if e['location'] else ""
-        lines.append(f"  {i}. {e['subject']}{loc} — {e['start']}")
+        loc = f" | {e['location']}" if e["location"] else ""
+        lines.append(f"{i}. {e['subject']}{loc} | {e['start']}")
 
     return "\n".join(lines)
 

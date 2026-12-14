@@ -116,18 +116,9 @@ function formatPromptDisplay(rawPrompt: string): string {
     const qMatch = rawPrompt.match(/User Question \/ Task:\s*(.+)$/s);
     if (qMatch && qMatch[1]) {
       const userQ = qMatch[1].trim();
-      const lowerQ = userQ.toLowerCase();
-      const lowerFn = filename.toLowerCase();
-      if (
-        lowerQ === `analyze ${lowerFn}` ||
-        (lowerQ.includes(lowerFn) &&
-          (lowerQ.startsWith("analyze") || lowerQ.startsWith("summarize")))
-      ) {
-        return `Analyze: ${filename}`;
-      }
-      return `${userQ} (${filename})`;
+      return userQ ? `${userQ} (${filename})` : filename;
     }
-    return `Analyze: ${filename}`;
+    return filename;
   }
   return rawPrompt;
 }
@@ -178,7 +169,7 @@ function renderHistoryMarkdown(
   isDark: boolean,
   accent: string
 ): React.ReactNode {
-  if (!content) return "Command executed successfully.";
+  if (!content) return "";
 
   const headingColor = isDark ? "text-white" : "text-slate-900";
   const parts = content.replace(/\r\n/g, "\n").split(/(```[\s\S]*?```)/g);

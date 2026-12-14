@@ -11,8 +11,6 @@ import {
   ArrowLeft,
   RotateCcw,
   Check,
-  Orbit,
-  Globe,
   Database,
   RefreshCw,
   Brain,
@@ -35,8 +33,6 @@ import {
   BackendConfig,
   ColorTheme,
   PluginMode,
-  VisualizerMode,
-  ThinkingOrbStyle,
 } from "../types";
 import { KineticHeading, TextAnimationStyle } from "./KineticText";
 import { COLOR_THEMES, GREETING_PRESETS } from "../data/presets";
@@ -53,7 +49,6 @@ import {
   deleteUserMemory,
 } from "../services/assistantApi";
 import { VoiceSettingsTab, VOICES_CATALOG } from "./VoiceSettingsTab";
-import { AMIGO_ORB_PRESETS, WEB_SEARCH_ORB_PRESETS } from "./OrbVisualizer";
 
 interface SettingsPageProps {
   isOpen: boolean;
@@ -62,12 +57,6 @@ interface SettingsPageProps {
   onToggleTheme: () => void;
   colorTheme: ColorTheme;
   onChangeColorTheme: (theme: ColorTheme) => void;
-  visualizerMode: VisualizerMode;
-  onChangeVisualizerMode: (mode: VisualizerMode) => void;
-  thinkingOrbStyle?: ThinkingOrbStyle;
-  onChangeThinkingOrbStyle?: (style: ThinkingOrbStyle) => void;
-  webSearchOrbStyle?: ThinkingOrbStyle;
-  onChangeWebSearchOrbStyle?: (style: ThinkingOrbStyle) => void;
   textAnimationStyle: TextAnimationStyle;
   onChangeTextAnimationStyle: (style: TextAnimationStyle) => void;
   greetingText: string;
@@ -153,12 +142,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
     onToggleTheme,
     colorTheme,
     onChangeColorTheme,
-    visualizerMode,
-    onChangeVisualizerMode,
-    thinkingOrbStyle = "orbits",
-    onChangeThinkingOrbStyle,
-    webSearchOrbStyle = "globe",
-    onChangeWebSearchOrbStyle,
     textAnimationStyle,
     onChangeTextAnimationStyle,
     greetingText,
@@ -583,9 +566,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
       }
       setConfirmingReset(false);
       onChangeColorTheme("beams");
-      onChangeVisualizerMode("orb");
-      onChangeThinkingOrbStyle?.("orbits");
-      onChangeWebSearchOrbStyle?.("globe");
       onChangeTextAnimationStyle("silk_blur");
       onChangePluginMode("fullscreen");
       setTranscriptionEngine("amigo-speech");
@@ -608,9 +588,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
     }, [
       confirmingReset,
       onChangeColorTheme,
-      onChangeVisualizerMode,
-      onChangeThinkingOrbStyle,
-      onChangeWebSearchOrbStyle,
       onChangeTextAnimationStyle,
       onChangePluginMode,
       onSaveBackendConfig,
@@ -864,113 +841,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                             );
                           })}
                         </div>
-                      </section>
-
-                      {/* Visualizer & Orbs */}
-                      <section className={`p-4 rounded-2xl border space-y-4 ${cardCls}`}>
-                        <div className="flex items-center justify-between gap-3">
-                          <div>
-                            <h2 className="text-sm font-semibold">Visualizer Style</h2>
-                            <p className={`text-xs ${mutedText}`}>Choose 3D Orb or fluid audio Ribbon</p>
-                          </div>
-                          <div
-                            className={`inline-flex p-1 rounded-xl border ${
-                              isDark ? "bg-black/30 border-white/10" : "bg-slate-100 border-slate-200"
-                            }`}
-                          >
-                            {(["orb", "ribbon"] as VisualizerMode[]).map((m) => (
-                              <button
-                                key={m}
-                                type="button"
-                                onClick={() => onChangeVisualizerMode(m)}
-                                className={`px-3.5 py-1 rounded-lg text-xs font-medium capitalize transition-colors ${
-                                  visualizerMode === m
-                                    ? "text-white shadow-sm"
-                                    : isDark
-                                      ? "text-slate-400 hover:text-white"
-                                      : "text-slate-600 hover:text-slate-900"
-                                }`}
-                                style={visualizerMode === m ? { backgroundColor: theme.primary } : undefined}
-                              >
-                                {m}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {onChangeThinkingOrbStyle && (
-                          <div className="space-y-2.5 pt-3 border-t border-inherit">
-                            <div className="flex items-center gap-1.5 text-xs font-semibold">
-                              <Orbit className="w-3.5 h-3.5" style={{ color: theme.primary }} />
-                              <span>Thinking Orb</span>
-                            </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
-                              {AMIGO_ORB_PRESETS.map((p) => {
-                                const active = thinkingOrbStyle === p.id;
-                                return (
-                                  <button
-                                    key={p.id}
-                                    type="button"
-                                    onClick={() => onChangeThinkingOrbStyle(p.id)}
-                                    className={`p-2.5 rounded-xl border text-left transition-transform duration-150 hover:scale-[1.015] active:scale-[0.97] ${
-                                      active ? "text-white border-transparent shadow-sm" : subtleBtn
-                                    }`}
-                                    style={
-                                      active
-                                        ? { background: theme.gradient, boxShadow: `0 4px 12px ${theme.glow}` }
-                                        : undefined
-                                    }
-                                  >
-                                    <div className="flex items-center justify-between gap-1">
-                                      <span className="text-xs font-semibold truncate">{p.name}</span>
-                                      {active && <Check className="w-3.5 h-3.5 shrink-0" />}
-                                    </div>
-                                    <div className={`text-[11px] truncate mt-0.5 ${active ? "text-white/80" : mutedText}`}>
-                                      {p.desc}
-                                    </div>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        {onChangeWebSearchOrbStyle && (
-                          <div className="space-y-2.5 pt-3 border-t border-inherit">
-                            <div className="flex items-center gap-1.5 text-xs font-semibold">
-                              <Globe className="w-3.5 h-3.5" style={{ color: theme.primary }} />
-                              <span>Web Search Orb</span>
-                            </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              {WEB_SEARCH_ORB_PRESETS.map((p) => {
-                                const active = webSearchOrbStyle === p.id;
-                                return (
-                                  <button
-                                    key={p.id}
-                                    type="button"
-                                    onClick={() => onChangeWebSearchOrbStyle(p.id)}
-                                    className={`p-2.5 rounded-xl border text-left transition-transform duration-150 hover:scale-[1.015] active:scale-[0.97] ${
-                                      active ? "text-white border-transparent shadow-sm" : subtleBtn
-                                    }`}
-                                    style={
-                                      active
-                                        ? { background: theme.gradient, boxShadow: `0 4px 12px ${theme.glow}` }
-                                        : undefined
-                                    }
-                                  >
-                                    <div className="flex items-center justify-between gap-1">
-                                      <span className="text-xs font-semibold truncate">{p.name}</span>
-                                      {active && <Check className="w-3.5 h-3.5 shrink-0" />}
-                                    </div>
-                                    <div className={`text-[11px] truncate mt-0.5 ${active ? "text-white/80" : mutedText}`}>
-                                      {p.desc}
-                                    </div>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
                       </section>
 
                       {/* Typography & Greeting */}

@@ -12,8 +12,8 @@ import logging
 import datetime
 from typing import Any, Callable, Dict, List, Optional
 from dataclasses import dataclass, field, fields
-from collections import defaultdict
 import psutil
+from amigo.core import dialogue
 
 logger = logging.getLogger("amigo.proactive")
 
@@ -285,22 +285,20 @@ class ProactiveIntelligence:
                 crit_thresh = self.config.get("battery_critical_threshold", 8)
                 low_thresh = self.config.get("battery_low_threshold", 15)
 
-                if battery.percent <= crit_thresh:
-                    if now - self.state.last_priority_alert_time >= priority_cooldown:
+                if battery.percent <= crit_thresh or battery.percent <= low_thresh:
+                    is_crit = battery.percent <= crit_thresh
+                    cooldown = priority_cooldown if is_crit else priority_cooldown * 2
+                    if now - self.state.last_priority_alert_time >= cooldown:
                         self.state.last_priority_alert_time = now
-                        self._send_notification(
-                            "battery_critical",
-                            f"Battery is down to {battery.percent}% and unplugged. Please plug in your charger.",
-                            level="critical",
-                            is_priority=True,
+                        ev = "battery_critical" if is_crit else "battery_low"
+                        msg = dialogue.format_event_notification(
+                            ev,
+                            {"battery_percent": round(battery.percent, 1), "plugged": False},
                         )
-                elif battery.percent <= low_thresh:
-                    if now - self.state.last_priority_alert_time >= priority_cooldown * 2:
-                        self.state.last_priority_alert_time = now
                         self._send_notification(
-                            "battery_low",
-                            f"Just a quick heads-up: battery is at {battery.percent}%. Consider charging soon.",
-                            level="warning",
+                            ev,
+                            msg,
+                            level="critical" if is_crit else "warning",
                             is_priority=True,
                         )
 
@@ -311,13 +309,13 @@ class ProactiveIntelligence:
                 if cpu > self.config.get("cpu_high_threshold", 92):
                     self._send_notification(
                         "system_cpu",
-                        f"System CPU is running high at {cpu:.0f}%.",
+                        dialogue.format_event_notification("system_cpu_high", {"cpu_percent": round(cpu)}),
                         level="warning",
                     )
                 elif ram.percent > self.config.get("ram_high_threshold", 95):
                     self._send_notification(
                         "system_ram",
-                        f"Memory usage is at {ram.percent:.0f}%. Consider closing unused apps.",
+                        dialogue.format_event_notification("system_ram_high", {"ram_percent": round(ram.percent)}),
                         level="warning",
                     )
 
@@ -363,9 +361,13 @@ class ProactiveIntelligence:
                             diff = (start_time - current_time).total_seconds() / 60
                             if 0 < diff <= 15:
                                 self._alerted_calendar_events.add(event_id)
+                                msg = dialogue.format_event_notification(
+                                    "calendar_event_upcoming",
+                                    {"minutes": int(diff), "subject": subject, "start": start_str},
+                                )
                                 self._send_notification(
                                     "calendar_soon",
-                                    f"Upcoming in {int(diff)} minutes: {subject}.",
+                                    msg,
                                     level="info",
                                     is_priority=True,
                                 )
@@ -687,7 +689,7 @@ class ProactiveIntelligence:
         if level == "suggestion":
             self.state.suggestions_this_hour += 1
 
-        logger.info(f"Proactive notification [{level}]: {message}")
+        logger.info("proactive_notification id=%s level=%s len=%d", notification_id, level, len(message or ""))
 
     def trigger_notification(
         self, message: str = None, level: str = "info", notification_id: str = "manual_trigger"
@@ -706,7 +708,7 @@ class ProactiveIntelligence:
             level=level,
             block_voice=True,
         )
-        logger.info(f"Proactive manual trigger [{level}]: {message}")
+        logger.info("proactive_manual_trigger id=%s level=%s len=%d", notification_id, level, len(message or ""))
         return message
 
     def record_user_action(self, action: str, context: Dict = None) -> None:
@@ -823,8 +825,8 @@ _focus_state: dict = {
 }
 
 
-def start_focus_session(duration_minutes: int = 30, goal: str = "Focus") -> str:
-    """Start a focus session with gentle nudges if the user drifts."""
+def start_focus_session(duration_minutes: int = 30, goal: str = "Focus") -> dict:
+    """Start a focus session and return structured session state."""
     global _focus_state
     mins = max(1, int(duration_minutes))
     now = time.time()
@@ -833,9 +835,9 @@ def start_focus_session(duration_minutes: int = 30, goal: str = "Focus") -> str:
         "start_time": now,
         "end_time": now + mins * 60,
         "duration_minutes": mins,
-        "goal": goal or "Focus Session",
+        "goal": (goal or "").strip() or "Focus",
     }
-    return f"Focus mode active for {mins} minutes on '{_focus_state['goal']}'. You've got this!"
+    return dict(_focus_state)
 
 
 def get_focus_status() -> dict:
@@ -845,43 +847,81 @@ def get_focus_status() -> dict:
     return dict(_focus_state)
 
 
-def generate_morning_briefing() -> tuple[str, list[str]]:
-    """Generate a morning briefing with weather, schedule, reminders, and system status."""
+def get_morning_briefing_data() -> dict:
+    """Collect factual morning briefing data (reminders, battery, weather, calendar)."""
     from amigo.core.reminder_timer import load_reminders
-    items = []
 
-    # 1. Reminders due today
     rems = load_reminders()
     today_rems = []
     today_str = datetime.date.today().isoformat()
     for r in rems:
         if not r.get("done") and today_str in str(r.get("target_time", "")):
-            today_rems.append(r.get("message", "Task"))
-    if today_rems:
-        items.append(f"Due today: {', '.join(today_rems[:3])}")
-    else:
-        items.append("No immediate reminders due this morning.")
+            today_rems.append({
+                "id": r.get("id"),
+                "message": r.get("message", ""),
+                "target_time": r.get("target_time"),
+            })
 
-    # 2. Battery / Power
+    battery_info = None
     try:
         batt = psutil.sensors_battery()
         if batt:
-            pct = round(batt.percent)
-            plugged = "plugged in" if batt.power_plugged else "on battery"
-            items.append(f"Battery: {pct}% ({plugged})")
+            battery_info = {
+                "percent": round(batt.percent),
+                "plugged": bool(batt.power_plugged),
+            }
     except Exception:
         pass
 
-    # 3. Weather
-    try:
-        from amigo.services.weather import get_weather_forecast
-        w = get_weather_forecast("today")
-        if w and isinstance(w, dict) and w.get("summary"):
-            items.insert(0, str(w["summary"])[:60])
-        else:
-            items.insert(0, "Weather forecast is pleasant for today.")
-    except Exception:
-        items.insert(0, "Have a productive and focused day ahead.")
+    weather_info = None
+    if isinstance(getattr(get_proactive_intelligence(), "_latest_weather", None), dict):
+        w = get_proactive_intelligence()._latest_weather
+        if w:
+            weather_info = dict(w)
+    if weather_info is None:
+        try:
+            from amigo.services.weather import get_weather_data
+            w = get_weather_data()
+            if isinstance(w, dict) and w.get("success"):
+                weather_info = {
+                    "city": w.get("city", ""),
+                    "condition": w.get("condition", ""),
+                    "temp_c": w.get("temp_c"),
+                }
+        except Exception:
+            pass
 
-    summary = f"Good morning! You have {len(today_rems)} task{'s' if len(today_rems) != 1 else ''} scheduled for today."
+    upcoming_events = []
+    try:
+        from amigo.services.calendar_integration import get_todays_events, is_outlook_available
+        if is_outlook_available():
+            upcoming_events = get_todays_events()[:5]
+    except Exception:
+        pass
+
+    return {
+        "reminders_due_today": today_rems,
+        "reminders_count": len(today_rems),
+        "battery": battery_info,
+        "weather": weather_info,
+        "events_today": upcoming_events,
+    }
+
+
+def generate_morning_briefing() -> tuple[str, list[str]]:
+    """Return a structured briefing payload and factual items for dialogue synthesis."""
+    data = get_morning_briefing_data()
+    items: list[str] = []
+    if w := data.get("weather"):
+        items.append(f"{w.get('city', '')}: {w.get('condition', '')}, {w.get('temp_c', '')}°C".strip(": ,"))
+    for rem in data.get("reminders_due_today", [])[:3]:
+        if rem.get("message"):
+            items.append(str(rem["message"]))
+    if b := data.get("battery"):
+        items.append(f"{b['percent']}%")
+    summary = dialogue.generate_reply(
+        "morning briefing",
+        dialogue.ok_result("morning_briefing", data),
+        is_voice=True,
+    )
     return summary, items

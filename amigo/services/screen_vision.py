@@ -14,6 +14,7 @@ import tempfile
 import threading
 from PIL import Image
 
+from amigo.core import dialogue
 from amigo.services import hands
 
 logger = logging.getLogger("amigo.screen_vision")
@@ -169,30 +170,44 @@ def inspect_screen(question: str = "") -> dict:
     q = (question or "What is currently on my screen?").strip()
 
     reply = ""
+    analysis_error = ""
     try:
         from amigo.core.llm_agent import get_ai_response, sanitize_for_tts
         raw = get_ai_response(q, doc_context=screen_context, is_voice=True)
         reply = sanitize_for_tts(raw) if raw else ""
     except Exception as e:
-        reply = f"I captured your screen ({window_title}), but had trouble analyzing it: {e}"
-    if not reply:
-        reply = f"I can see {window_title or 'your screen'}" + (f" with text: {screen_text[:200]}" if screen_text else ".")
+        analysis_error = str(e)
 
     return {
-        "reply": reply or "I inspected your screen.",
+        "success": True,
+        "reply": reply,
         "window_title": window_title,
+        "app": hands_info.get("app", ""),
         "screen_text": screen_text,
         "screenshot_path": save_path,
         "hands_used": hands_used,
         "controls": controls,
         "url": hands_info.get("url", ""),
+        "error": analysis_error or None,
     }
 
 
 def answer_screen_question(question: str) -> str:
     """Capture/inspect the screen via `hands` and return a spoken explanation."""
     res = inspect_screen(question)
-    return res.get("reply", "I analyzed your screen.")
+    if res.get("reply"):
+        return str(res["reply"])
+    structured = dialogue.ok_result(
+        "screen_inspected",
+        {
+            "window_title": res.get("window_title"),
+            "app": res.get("app"),
+            "url": res.get("url"),
+            "screen_text": (res.get("screen_text") or "")[:600],
+            "controls_count": len(res.get("controls") or []),
+        },
+    )
+    return dialogue.generate_reply(question or "What is on my screen?", structured, is_voice=True)
 
 
 def analyze_image(image_input, question: str = "Describe what you see in this image in detail.") -> str:
@@ -209,8 +224,29 @@ def analyze_image(image_input, question: str = "Describe what you see in this im
                 from amigo.core.llm_agent import query_local_llm, sanitize_for_tts
                 prompt = f"[Extracted Image Text]:\n{ocr_text[:2000]}\n\nQuestion: {question}"
                 reply = query_local_llm(prompt, max_tokens=250)
-                return sanitize_for_tts(reply) if reply else "I read the text in this image."
+                cleaned = sanitize_for_tts(reply) if reply else ""
+                if cleaned:
+                    return cleaned
+                return dialogue.generate_reply(
+                    question,
+                    dialogue.ok_result("image_ocr_extracted", {"text": ocr_text[:1000]}),
+                    is_voice=True,
+                )
+            return dialogue.generate_reply(
+                question,
+                dialogue.error_result("image_analysis", "NO_READABLE_TEXT", "No readable text found in image"),
+                is_voice=True,
+            )
     except Exception as e:
-        logger.debug(f"[Analyze Image] OCR note: {e}")
+        logger.debug("image_analysis_failed error=%s", e)
+        return dialogue.generate_reply(
+            question,
+            dialogue.error_result("image_analysis", "IMAGE_ANALYSIS_FAILED", str(e)),
+            is_voice=True,
+        )
 
-    return "I was unable to analyze this image."
+    return dialogue.generate_reply(
+        question,
+        dialogue.error_result("image_analysis", "IMAGE_UNAVAILABLE", "Image could not be loaded"),
+        is_voice=True,
+    )

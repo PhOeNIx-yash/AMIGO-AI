@@ -261,11 +261,12 @@ export async function processVoiceCommand(
       const rawData = await response.json();
       return normalizeBackendResponse(rawData, prompt);
     }
+    const errText = (await response.text()).slice(0, 200);
+    throw new Error(errText || `Backend returned HTTP ${response.status}`);
   } catch (err) {
-    console.warn("Backend request failed, falling back to local normalizer:", err);
+    console.warn("Backend request failed:", err);
+    throw err instanceof Error ? err : new Error("Failed to connect to Amigo backend.");
   }
-
-  return generateDynamicResponse(prompt);
 }
 
 /**
@@ -356,34 +357,43 @@ export function normalizeBackendResponse(raw: any, originalPrompt: string): Assi
         }))
       : [];
 
-    // Auto-synthesize timer/stopwatch card if backend omitted actionCards
+    // Auto-synthesize timer/stopwatch card only from structured backend metadata/params
     if (
       actionCards.length === 0 &&
       (raw.intent === "set_timer" ||
+        raw.intent === "update_timer" ||
         raw.intent === "timer" ||
         raw.intent === "stopwatch")
     ) {
       const isStopwatch = raw.intent === "stopwatch";
-      const seconds = parseSecondsFromPrompt(originalPrompt);
-      const mins = Math.floor(seconds / 60);
-      const secs = seconds % 60;
-      actionCards = [
-        {
-          id: `act-timer-${Date.now()}`,
-          type: isStopwatch ? "stopwatch" : "timer",
-          title: isStopwatch ? "Stopwatch" : "Countdown Timer",
-          subtitle: isStopwatch ? "Active Stopwatch" : `${mins}m ${secs}s countdown`,
-          selected: true,
-          badge: isStopwatch ? "Stopwatch" : "Timer",
-          payload: {
-            tool: isStopwatch ? "stopwatch" : "set_timer",
-            duration_seconds: seconds,
-            seconds,
-            mode: isStopwatch ? "stopwatch" : "timer",
-            label: isStopwatch ? "Stopwatch" : "Timer",
+      const seconds = Number(
+        raw.metadata?.seconds ||
+          raw.metadata?.duration_seconds ||
+          raw.params?.seconds ||
+          0
+      );
+      if (seconds > 0 || isStopwatch) {
+        const mins = Math.floor(seconds / 60);
+        const secs = Math.round(seconds % 60);
+        const label = raw.metadata?.label || raw.params?.label || (isStopwatch ? "Stopwatch" : "Timer");
+        actionCards = [
+          {
+            id: `act-timer-${Date.now()}`,
+            type: isStopwatch ? "stopwatch" : "timer",
+            title: String(label),
+            subtitle: isStopwatch ? "Active Stopwatch" : `${mins}m ${secs}s`,
+            selected: true,
+            badge: isStopwatch ? "Stopwatch" : "Timer",
+            payload: {
+              tool: raw.intent || "set_timer",
+              duration_seconds: seconds,
+              seconds,
+              mode: isStopwatch ? "stopwatch" : "timer",
+              label: String(label),
+            },
           },
-        },
-      ];
+        ];
+      }
     }
 
     const cleanSpeech = stripReasoningTags(raw.speechReply || raw.text || raw.message || raw.reply || "");
@@ -398,8 +408,8 @@ export function normalizeBackendResponse(raw: any, originalPrompt: string): Assi
       contactMatches: Array.isArray(raw.contactMatches) ? raw.contactMatches : undefined,
       executionSummary: {
         status: raw.executionSummary?.status || "completed",
-        headline: raw.executionSummary?.headline || "Executed Task",
-        details: stripReasoningTags(raw.executionSummary?.details || cleanSpeech || "Task processed successfully."),
+        headline: raw.executionSummary?.headline || raw.displayTitle || originalPrompt,
+        details: stripReasoningTags(raw.executionSummary?.details || cleanSpeech || ""),
         secondaryDetails: raw.executionSummary?.secondaryDetails,
         rawOutput: raw.executionSummary?.rawOutput || raw,
       },
@@ -441,83 +451,13 @@ export function normalizeBackendResponse(raw: any, originalPrompt: string): Assi
     contactMatches: Array.isArray(raw.contacts) ? raw.contacts : undefined,
     executionSummary: {
       status: raw.status || "completed",
-      headline: raw.headline || "Task Completed",
-      details: speech || "Backend returned response.",
+      headline: raw.headline || raw.title || originalPrompt,
+      details: speech || "",
       secondaryDetails: raw.secondaryDetails || (raw.data ? JSON.stringify(raw.data, null, 2) : undefined),
       rawOutput: raw,
     },
     url: raw.url,
     metadata: raw,
-  };
-}
-
-function parseSecondsFromPrompt(prompt: string): number {
-  let p = prompt.toLowerCase();
-  const wordMap: Record<string, number> = {
-    zero: 0, a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5,
-    six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
-    thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17,
-    eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50,
-    sixty: 60, seventy: 70, eighty: 80, ninety: 90, hundred: 100,
-    half: 0.5, quarter: 0.25,
-  };
-
-  p = p.replace(/\bhalf\s+(?:an?\s+)?hours?\b/g, "30 minutes");
-  p = p.replace(/\bquarter\s+(?:of\s+an?\s+)?hours?\b/g, "15 minutes");
-  p = p.replace(/\bhalf\s+(?:a\s+)?minutes?\b/g, "30 seconds");
-
-  for (const [w, n] of Object.entries(wordMap)) {
-    p = p.replace(new RegExp(`\\b${w}\\b`, "g"), String(n));
-  }
-
-  let total = 0;
-  let matched = false;
-
-  const patterns: [RegExp, number][] = [
-    [/(\d+(?:\.\d+)?)\s*(?:days?|d)\b/g, 86400],
-    [/(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|h)\b/g, 3600],
-    [/(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|m)\b/g, 60],
-    [/(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|sec|s)\b/g, 1],
-  ];
-
-  for (const [regex, multiplier] of patterns) {
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(p)) !== null) {
-      total += parseFloat(match[1]) * multiplier;
-      matched = true;
-    }
-  }
-
-  if (matched && total > 0) return Math.round(total);
-
-  const cleanNum = p.replace(/[^\d.]/g, "");
-  if (cleanNum && !isNaN(Number(cleanNum))) {
-    return Math.round(Number(cleanNum));
-  }
-
-  return 60;
-}
-
-function generateDynamicResponse(prompt: string): AssistantResponse {
-  return {
-    speechReply: `Processing: "${prompt}".`,
-    displayTitle: prompt,
-    intent: "general_action",
-    requiresDisambiguation: false,
-    actionCards: [
-      {
-        id: `act-${Date.now()}`,
-        type: "general",
-        title: prompt,
-        subtitle: "Voice Assistant Action",
-        selected: true,
-      },
-    ],
-    executionSummary: {
-      status: "completed",
-      headline: "Command Processed",
-      details: `Processed: "${prompt}".`,
-    },
   };
 }
 

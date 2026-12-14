@@ -2,9 +2,7 @@ import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 
 import { motion, AnimatePresence } from "motion/react";
 import {
   AssistantState,
-  VisualizerMode,
   ColorTheme,
-  ThinkingOrbStyle,
   AssistantResponse,
   ContactItem,
   PluginMode,
@@ -105,30 +103,6 @@ export default function App() {
       if (saved && (COLOR_THEMES as any)[saved] && saved !== "violet") return saved as ColorTheme;
     }
     return "beams";
-  });
-
-  const [visualizerMode, setVisualizerMode] = useState<VisualizerMode>(() => {
-    if (typeof window !== "undefined") {
-      const saved = localStorage.getItem("windows11_voice_assistant_visualizer_mode");
-      if (saved) return saved as VisualizerMode;
-    }
-    return "orb";
-  });
-
-  const [thinkingOrbStyle, setThinkingOrbStyle] = useState<ThinkingOrbStyle>(() => {
-    if (typeof window !== "undefined") {
-      const saved = localStorage.getItem("windows11_voice_assistant_thinking_orb_style");
-      if (saved) return saved as ThinkingOrbStyle;
-    }
-    return "orbits";
-  });
-
-  const [webSearchOrbStyle, setWebSearchOrbStyle] = useState<ThinkingOrbStyle>(() => {
-    if (typeof window !== "undefined") {
-      const saved = localStorage.getItem("windows11_voice_assistant_web_search_orb_style");
-      if (saved) return saved as ThinkingOrbStyle;
-    }
-    return "globe";
   });
 
 
@@ -257,18 +231,6 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem("windows11_voice_assistant_color_theme", colorTheme); } catch (e) { }
   }, [colorTheme]);
-
-  useEffect(() => {
-    try { localStorage.setItem("windows11_voice_assistant_visualizer_mode", visualizerMode); } catch (e) { }
-  }, [visualizerMode]);
-
-  useEffect(() => {
-    try { localStorage.setItem("windows11_voice_assistant_thinking_orb_style", thinkingOrbStyle); } catch (e) { }
-  }, [thinkingOrbStyle]);
-
-  useEffect(() => {
-    try { localStorage.setItem("windows11_voice_assistant_web_search_orb_style", webSearchOrbStyle); } catch (e) { }
-  }, [webSearchOrbStyle]);
 
 
   useEffect(() => {
@@ -399,7 +361,6 @@ export default function App() {
         theme: isDark ? "dark" : "light",
         soundEnabled,
         colorTheme,
-        visualizerMode,
         textAnimationStyle,
         pluginMode,
         greetingText,
@@ -427,17 +388,9 @@ export default function App() {
       const qMatch = raw.match(/User Question \/ Task:\s*(.+)$/s);
       if (qMatch && qMatch[1]) {
         const userQ = qMatch[1].trim();
-        const lowerQ = userQ.toLowerCase();
-        const lowerFn = filename.toLowerCase();
-        if (
-          lowerQ === `analyze ${lowerFn}` ||
-          (lowerQ.includes(lowerFn) && (lowerQ.startsWith("analyze") || lowerQ.startsWith("summarize")))
-        ) {
-          return `Analyze: ${filename}`;
-        }
-        return `${userQ} (${filename})`;
+        return userQ ? `${userQ} (${filename})` : filename;
       }
-      return `Analyze: ${filename}`;
+      return filename;
     }
     return raw;
   };
@@ -503,7 +456,6 @@ export default function App() {
         if (typeof ui.isDark === "boolean") setIsDark(ui.isDark);
         if (typeof ui.soundEnabled === "boolean") setSoundEnabled(ui.soundEnabled);
         if (ui.colorTheme && (COLOR_THEMES as any)[ui.colorTheme]) setColorTheme(ui.colorTheme);
-        if (ui.visualizerMode) setVisualizerMode(ui.visualizerMode);
         if (ui.textAnimationStyle) setTextAnimationStyle(ui.textAnimationStyle);
         if (ui.pluginMode) setPluginMode(ui.pluginMode);
         if (ui.greetingText) setGreetingText(ui.greetingText);
@@ -834,6 +786,17 @@ export default function App() {
                   },
                 };
                 setHistory((prev) => [entry, ...prev]);
+              }
+            } else if (data.type === "reminder_triggered" || data.type === "timer_triggered") {
+              const labelOrMsg = data.message || data.label || (data.duration_seconds ? `${data.duration_seconds}s` : data.type);
+              if (labelOrMsg) {
+                setDisplayText(String(labelOrMsg));
+                setState((current) => {
+                  if (current === "action_card" || current === "contact_picker" || current === "generated_content") {
+                    return current;
+                  }
+                  return "completed";
+                });
               }
             } else if (data.type === "history_cleared") {
               setHistory([]);
@@ -1336,8 +1299,6 @@ export default function App() {
               onToggleSound={handleToggleSound}
               colorTheme={colorTheme}
               onChangeColorTheme={setColorTheme}
-              visualizerMode={visualizerMode}
-              onChangeVisualizerMode={setVisualizerMode}
               textAnimationStyle={textAnimationStyle}
               onChangeTextAnimationStyle={setTextAnimationStyle}
               onReset={handleReset}
@@ -1370,12 +1331,6 @@ export default function App() {
                     onToggleTheme={() => setIsDark(!isDark)}
                     colorTheme={colorTheme}
                     onChangeColorTheme={setColorTheme}
-                    visualizerMode={visualizerMode}
-                    onChangeVisualizerMode={setVisualizerMode}
-                    thinkingOrbStyle={thinkingOrbStyle}
-                    onChangeThinkingOrbStyle={setThinkingOrbStyle}
-                    webSearchOrbStyle={webSearchOrbStyle}
-                    onChangeWebSearchOrbStyle={setWebSearchOrbStyle}
                     textAnimationStyle={textAnimationStyle}
                     onChangeTextAnimationStyle={setTextAnimationStyle}
                     greetingText={greetingText}
@@ -1493,14 +1448,11 @@ export default function App() {
                                 title={state === "idle" ? "Click orb to cycle greeting" : undefined}
                               >
                                 <OrbVisualizer
-                                  mode={visualizerMode}
                                   state={state}
                                   colorTheme={colorTheme}
                                   isDark={isDark}
                                   compact={isCompact}
                                   isPaused={showBackendModal || showSettings || showHistory}
-                                  thinkingOrbStyle={thinkingOrbStyle}
-                                  webSearchOrbStyle={webSearchOrbStyle}
                                   activeIntent={liveIntent || assistantData?.intent}
                                   activePrompt={activePrompt}
                                   onClick={state === "idle" ? handleShuffleGreeting : undefined}

@@ -175,37 +175,78 @@ class TestToolRegistry(SafeOSTestCase):
         prompt = llm_agent.format_clarification_prompt("open_app", "web_search", "open the weather app")
         lower = prompt.lower()
 
-        self.assertIn("open an application", lower)
+        self.assertIn("launch an installed windows application", lower)
         self.assertIn("search the web", lower)
 
 
 
 class TestReminderTimer(unittest.TestCase):
-    """Tests for reminder timer (unchanged)."""
-    
+    """Tests for reminder timer structured events and follow-up updates."""
+
     def test_reminder_dedup_does_not_swallow_distinct_reminders(self):
+        import json
         from amigo.core import reminder_timer
+
         with reminder_timer._reminders_lock:
             reminder_timer._scheduled_reminders.clear()
 
         try:
-            with patch.object(reminder_timer, "save_reminders"):
-                r1 = reminder_timer.handle_set_reminder({"message": "call mom", "time": "in 10 minutes"})
-                r2 = reminder_timer.handle_set_reminder({"message": "call mom's doctor", "time": "in 10 minutes"})
-                self.assertIn("remind you", r1.lower())
-                self.assertIn("remind you", r2.lower())
-                self.assertNotEqual(r2, "That reminder is already scheduled.")
+            with patch.object(reminder_timer, "save_reminders", return_value=True):
+                r1 = json.loads(reminder_timer.handle_set_reminder({"message": "call mom", "time": "in 10 minutes"}))
+                r2 = json.loads(reminder_timer.handle_set_reminder({"message": "call mom's doctor", "time": "in 10 minutes"}))
+                self.assertEqual(r1["event"], "reminder_set")
+                self.assertEqual(r2["event"], "reminder_set")
+                self.assertEqual(r1["data"]["message"], "call mom")
+                self.assertEqual(r2["data"]["message"], "call mom's doctor")
+                self.assertEqual(len(reminder_timer._scheduled_reminders), 2)
         finally:
             with reminder_timer._reminders_lock:
                 reminder_timer._scheduled_reminders.clear()
 
+    def test_update_timer_modifies_active_timer_and_context(self):
+        import json
+        from amigo.core import reminder_timer
+
+        with reminder_timer._reminders_lock:
+            reminder_timer._active_timers.clear()
+            for ev in reminder_timer._timer_cancel_events.values():
+                ev.set()
+            reminder_timer._timer_cancel_events.clear()
+
+        try:
+            created = json.loads(reminder_timer.handle_set_timer({"duration": "10m", "label": "tea"}))
+            self.assertEqual(created["event"], "timer_set")
+            timer_id = created["data"]["id"]
+            self.assertEqual(created["data"]["duration_sec"], 600.0)
+
+            ctx = llm_agent.build_turn_runtime_context("Actually, make it 20")
+            self.assertIn("[Active Timers & Reminders]:", ctx)
+            self.assertIn(timer_id, ctx)
+
+            updated = json.loads(reminder_timer.handle_update_timer({"duration": "20m"}))
+            self.assertEqual(updated["event"], "timer_updated")
+            self.assertEqual(updated["data"]["timer"]["id"], timer_id)
+            self.assertEqual(updated["data"]["timer"]["duration_sec"], 1200.0)
+            self.assertEqual(updated["data"]["previous_duration_sec"], 600.0)
+        finally:
+            reminder_timer.shutdown_reminders()
+            with reminder_timer._reminders_lock:
+                reminder_timer._active_timers.clear()
+                reminder_timer._timer_cancel_events.clear()
+
 
 class TestCalculatenumbers(unittest.TestCase):
-    """Tests for calculator (unchanged)."""
-    
+    """Tests for deterministic & LLM-backed math calculation."""
+
     def test_spoken_math_multiplication_x(self):
         from amigo.utils import calculate as Calculatenumbers
-        res = Calculatenumbers.Calc("what is 4 x 5")
+        res = Calculatenumbers.Calc("4 x 5")
+        self.assertEqual(res, "20")
+
+    def test_natural_language_math_delegates_to_llm(self):
+        from amigo.utils import calculate as Calculatenumbers
+        with patch.object(Calculatenumbers, "_get_query_local_llm", return_value=lambda *a, **kw: "20"):
+            res = Calculatenumbers.Calc("what is 4 x 5")
         self.assertEqual(res, "20")
 
 
@@ -230,7 +271,8 @@ class TestContentGeneratorClipboard(SafeOSTestCase):
         with patch.object(content_generator, "_read_from_clipboard", return_value="i has a quick question about tomorow"), \
              patch.object(content_generator, "_generate_text", return_value="I have a quick question about tomorrow.") as mock_gen, \
              patch.object(content_generator, "_copy_to_clipboard", return_value=True) as mock_copy, \
-             patch.object(content_generator, "_save_draft", return_value=True):
+             patch.object(content_generator, "_save_draft", return_value=True), \
+             patch.object(content_generator, "_naturalize_clipboard_reply", return_value="Done, updated your clipboard."):
             reply, url, meta = tool_registry.execute_tool(
                 "rewrite_clipboard",
                 {"instruction": "fix grammar"},
@@ -239,7 +281,7 @@ class TestContentGeneratorClipboard(SafeOSTestCase):
             )
 
         self.assertIsNone(url)
-        self.assertIn("copied it back to your clipboard", reply.lower())
+        self.assertEqual(reply, "Done, updated your clipboard.")
         mock_gen.assert_called_once()
         mock_copy.assert_called_once_with("I have a quick question about tomorrow.")
         self.assertEqual(meta["intent"], "rewrite_clipboard")
@@ -250,7 +292,8 @@ class TestContentGeneratorClipboard(SafeOSTestCase):
     def test_rewrite_clipboard_empty_clipboard_clarifies(self):
         from amigo.services import content_generator
         with patch.object(content_generator, "_read_from_clipboard", return_value="   "), \
-             patch.object(content_generator, "_generate_text") as mock_gen:
+             patch.object(content_generator, "_generate_text") as mock_gen, \
+             patch.object(content_generator, "_naturalize_clipboard_reply", return_value="Clipboard is empty."):
             reply, _url, meta = content_generator.rewrite_clipboard(
                 {"instruction": "fix grammar"},
                 query="fix grammar",
@@ -258,13 +301,14 @@ class TestContentGeneratorClipboard(SafeOSTestCase):
             )
 
         mock_gen.assert_not_called()
-        self.assertIn("empty", reply.lower())
+        self.assertEqual(reply, "Clipboard is empty.")
         self.assertEqual(meta["status"], "empty_clipboard")
 
     def test_rewrite_clipboard_missing_instruction_clarifies(self):
         from amigo.services import content_generator
         with patch.object(content_generator, "_read_from_clipboard", return_value="Some copied text"), \
-             patch.object(content_generator, "_generate_text") as mock_gen:
+             patch.object(content_generator, "_generate_text") as mock_gen, \
+             patch.object(content_generator, "_naturalize_clipboard_reply", return_value="How should I rewrite it?"):
             reply, _url, meta = content_generator.rewrite_clipboard(
                 {},
                 query="",
@@ -272,8 +316,165 @@ class TestContentGeneratorClipboard(SafeOSTestCase):
             )
 
         mock_gen.assert_not_called()
-        self.assertIn("how would you like", reply.lower())
+        self.assertEqual(reply, "How should I rewrite it?")
         self.assertEqual(meta["status"], "missing_instruction")
+
+
+class TestDialogueAndStructuredArchitecture(SafeOSTestCase):
+    """Tests for central dialogue engine, structured ToolResult contract, and zero hardcoded leakage."""
+
+    def test_dialogue_generate_reply_grounds_on_tool_result_and_passes_language_context(self):
+        from amigo.core import dialogue
+
+        captured = {}
+
+        def fake_llm(messages, **kwargs):
+            captured["messages"] = messages
+            return "10 minute ka timer set kar diya hai."
+
+        res = dialogue.ok_result("timer_set", {"id": "abc123", "duration_sec": 600, "label": ""})
+        reply = dialogue.generate_reply("10 minute ka timer laga do", res, llm_fn=fake_llm, is_voice=True)
+
+        self.assertEqual(reply, "10 minute ka timer set kar diya hai.")
+        user_prompt = captured["messages"][-1]["content"]
+        self.assertIn("10 minute ka timer laga do", user_prompt)
+        self.assertIn("600", user_prompt)
+        self.assertIn("timer_set", user_prompt)
+
+    def test_dialogue_never_fabricates_success_when_tool_fails(self):
+        from amigo.core import dialogue
+
+        err_res = dialogue.error_result("open_app", "APP_NOT_FOUND", "Application 'nonexistent_app' not found", status="not_found")
+        reply = dialogue.generate_reply("open nonexistent_app", err_res)
+        self.assertIn("nonexistent_app", reply)
+        self.assertNotIn("{", reply)
+
+    def test_process_turn_synthesizes_from_structured_tool_and_saves_memory(self):
+        from amigo.core import dialogue, rag_engine
+
+        spoken_calls = []
+        replied_calls = []
+        with patch.object(rag_engine, "get_recent_conversations", return_value=[]), \
+             patch.object(tool_registry, "get_agent_action", return_value=[{"tool": "calculate", "params": {"expression": "6 * 7"}}]), \
+             patch.object(llm_agent, "add_to_memory") as mock_mem, \
+             patch.object(dialogue, "_is_llm_available", return_value=True), \
+             patch.object(dialogue, "_default_llm_query", return_value="6 times 7 is 42."):
+            result, speech_dispatched = dialogue.process_turn(
+                "what is 6 times 7",
+                is_voice=True,
+                on_reply=replied_calls.append,
+                on_speak=lambda text, req_id, meta, tool: spoken_calls.append((text, tool)),
+            )
+
+        self.assertTrue(speech_dispatched)
+        self.assertEqual(result["tool"], "calculate")
+        self.assertEqual(result["response"], "6 times 7 is 42.")
+        self.assertEqual(result["metadata"]["results"][0]["data"]["result"], "42")
+        self.assertEqual(spoken_calls, [("6 times 7 is 42.", "calculate")])
+        self.assertEqual(len(replied_calls), 1)
+        mock_mem.assert_called_once()
+
+    def test_os_settings_missing_value_does_not_trigger_confirmation(self):
+        from amigo.services import os_settings
+
+        res = os_settings.change_setting_structured("bluetooth", value=None, confirmed=False)
+        self.assertFalse(res["success"])
+        self.assertNotEqual(res["status"], "requires_confirmation")
+
+    def test_tool_execute_error_returns_structured_failure_not_canned_apology(self):
+        def boom(params, query, spoken):
+            raise RuntimeError("device offline")
+
+        with patch.dict(tool_registry.UI_TOOL_HANDLERS, {"_test_boom": boom}):
+            spoken, url, meta = tool_registry.execute_tool("_test_boom", {}, query="run test")
+
+        self.assertEqual(spoken, "")
+        self.assertIsNone(url)
+        self.assertFalse(meta["tool_result"]["success"])
+        self.assertEqual(meta["tool_result"]["error"]["code"], "TOOL_EXECUTION_FAILED")
+        self.assertIn("device offline", meta["tool_result"]["error"]["details"])
+
+    def test_no_legacy_hardcoded_english_feedback_phrases_in_amigo(self):
+        import os
+
+        forbidden = [
+            "Timer set successfully.",
+            "Opening File Explorer.",
+            "You're offline right now, so ",
+            "Sorry, I couldn't complete that.",
+            "I couldn't understand that.",
+            "There's nothing waiting for confirmation right now.",
+            "Should I turn ",
+            "The value is not answerable.",
+            "Weather forecast is pleasant for today.",
+        ]
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        amigo_dir = os.path.join(root, "amigo")
+        for dirpath, _dirs, filenames in os.walk(amigo_dir):
+            if "__pycache__" in dirpath:
+                continue
+            for fn in filenames:
+                if not fn.endswith(".py"):
+                    continue
+                full = os.path.join(dirpath, fn)
+                with open(full, "r", encoding="utf-8") as f:
+                    text = f.read()
+                for phrase in forbidden:
+                    self.assertNotIn(phrase, text, f"Forbidden hardcoded phrase {phrase!r} found in {full}")
+
+    def test_server_assistant_process_and_reminders_api(self):
+        import json
+        from amigo.core import dialogue, reminder_timer
+        from amigo.ui import server
+
+        client = server.app.test_client()
+        with patch.object(tool_registry, "get_agent_action", return_value=[{"tool": "set_timer", "params": {"duration": "5m", "label": "tea"}}]), \
+             patch.object(dialogue, "_is_llm_available", return_value=True), \
+             patch.object(dialogue, "_default_llm_query", return_value="Started a 5-minute tea timer."), \
+             patch.object(server, "speak"), \
+             patch.object(llm_agent, "add_to_memory"):
+            resp = client.post("/api/assistant/process", json={"prompt": "set a 5 minute tea timer", "isVoice": True})
+            self.assertEqual(resp.status_code, 200)
+            body = json.loads(resp.data)
+            self.assertEqual(body["intent"], "set_timer")
+            self.assertEqual(body["speechReply"], "Started a 5-minute tea timer.")
+            self.assertTrue(len(body["actionCards"]) >= 1)
+            self.assertEqual(body["actionCards"][0]["type"], "timer")
+            self.assertEqual(body["actionCards"][0]["payload"]["seconds"], 300.0)
+
+        reminder_timer.shutdown_reminders()
+        with reminder_timer._reminders_lock:
+            reminder_timer._active_timers.clear()
+            reminder_timer._timer_cancel_events.clear()
+
+    def test_content_generator_returns_structured_metadata_without_canned_prose(self):
+        from amigo.services import content_generator
+
+        with patch.object(content_generator, "_generate_text", return_value="Hello team,\nSee you at 10am."), \
+             patch.object(content_generator, "_save_draft"):
+            reply, url, meta = content_generator.generate_content(
+                {"type": "email", "topic": "team meeting"},
+                query="draft an email about team meeting",
+                spoken="",
+            )
+
+        self.assertEqual(reply, "")
+        self.assertIsNone(url)
+        self.assertTrue(meta["needs_dialogue_synthesis"])
+        self.assertEqual(meta["tool_result"]["action"], "content_generated")
+        self.assertTrue(meta["tool_result"]["success"])
+        self.assertIn("Hello team", meta["generated_content"])
+
+    def test_proactive_briefing_does_not_fabricate_weather_when_unavailable(self):
+        from amigo.core import proactive_intelligence
+        from amigo.core import reminder_timer
+
+        with patch.object(reminder_timer, "load_reminders", return_value=[]), \
+             patch("amigo.services.weather.get_weather_data", return_value={"success": False}):
+            data = proactive_intelligence.get_morning_briefing_data()
+
+        self.assertIsNone(data["weather"])
+        self.assertEqual(data["reminders_count"], 0)
 
 
 if __name__ == "__main__":

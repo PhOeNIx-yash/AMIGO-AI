@@ -397,109 +397,47 @@ def _extract_detail(params: Any, fallback: str) -> str:
 
 
 def _execute_standalone_query(query: str) -> None:
-    """
-    Standalone execution pipeline (used only when the Flask UI server is not loaded in-process).
-    Uses tool_registry.execute_actions generically with zero hardcoded tool-name checks.
-    """
-    from amigo.core import llm_agent, rag_engine
-    from amigo.utils import tool_registry
+    """Standalone execution pipeline using the central `dialogue.process_turn` engine."""
+    from amigo.core import dialogue
 
-    default_tool = getattr(tool_registry, "DEFAULT_TOOL", "chat")
-    multi_tool = getattr(tool_registry, "MULTI_COMMAND_TOOL", "multi_command")
-
-    history = rag_engine.get_recent_conversations(CONFIG.voice_history_limit)
-    raw_actions = tool_registry.get_agent_action(query, conversation_history=history)
-    if isinstance(raw_actions, dict):
-        actions = [raw_actions]
-    elif isinstance(raw_actions, list):
-        actions = [a for a in raw_actions if isinstance(a, dict)]
-    else:
-        actions = []
-
-    first_tool = str(actions[0].get("tool") or default_tool) if actions else default_tool
-    first_params = actions[0].get("params", {}) if actions and isinstance(actions[0].get("params"), dict) else {}
-
-    _broadcast(
-        "intent_detected",
-        {
-            "intent": first_tool.lower(),
-            "tool": first_tool.lower(),
-            "params": first_params,
-            "label": _format_label(first_tool),
-            "detail": _extract_detail(first_params, query),
-        },
-    )
-
-    exec_results = tool_registry.execute_actions(actions, query=query, conversation_history=history) if actions else []
-
-    spoken_parts: list[str] = []
-    last_tool = first_tool
-    last_params = first_params
-    last_remember = ""
-    last_url: str | None = None
-    merged_meta: dict[str, Any] = {}
-
-    for act, (res_spoken, res_url, meta) in zip(actions, exec_results):
-        tool = str(act.get("tool") or default_tool)
-        params = act.get("params", {}) if isinstance(act.get("params"), dict) else {}
-        prefix = str(act.get("speak_prefix") or "")
-        if act.get("remember"):
-            last_remember = str(act["remember"])
-        last_tool, last_params = tool, params
-
-        if isinstance(meta, dict):
-            merged_meta.update(meta)
-        if res_url:
-            last_url = res_url
-
-        body = str(res_spoken or act.get("speak") or "").strip()
-        piece = f"{prefix.strip()} {body}".strip() if (prefix.strip() and body) else (body or prefix.strip())
-        if piece and piece not in spoken_parts:
-            spoken_parts.append(piece)
-
-    primary_tool = multi_tool if len(actions) > 1 else last_tool
-    raw_reply = "\n\n".join(spoken_parts).strip()
-
-    if not raw_reply:
-        raw_reply = llm_agent.get_ai_response(
-            query,
-            use_memory=True,
-            is_voice=True,
-            conversation_history=history,
-            max_tokens=CONFIG.fallback_max_tokens,
+    def _on_intent(first_tool: str, first_params: dict[str, Any], _actions: list[dict[str, Any]]) -> None:
+        _broadcast(
+            "intent_detected",
+            {
+                "intent": first_tool.lower(),
+                "tool": first_tool.lower(),
+                "params": first_params,
+                "label": _format_label(first_tool),
+                "detail": _extract_detail(first_params, query),
+            },
         )
 
-    clean_reply = llm_agent._strip_reasoning(raw_reply, fallback_to_thought=True)[0].strip() or raw_reply.strip()
-    logger.info("[Hotkey Wake] Responding: %r", clean_reply)
-
-    try:
-        llm_agent.add_to_memory(
-            user_query=query,
-            assistant_reply=clean_reply,
-            tool=primary_tool,
-            params=last_params,
-            remember=last_remember,
-            url=last_url,
+    def _on_reply(payload: dict[str, Any]) -> None:
+        clean_reply = str(payload.get("response") or "").strip()
+        logger.info("hotkey_reply_ready tool=%s len=%d", payload.get("tool"), len(clean_reply))
+        _broadcast(
+            "chat_message",
+            {
+                "sender": "assistant",
+                "text": clean_reply,
+                "tool": payload.get("tool", "chat"),
+                "user_query": query,
+                "url": payload.get("url"),
+            },
         )
-    except Exception as exc:
-        logger.warning("[Hotkey Wake] Memory save note: %s", exc)
 
-    _broadcast(
-        "chat_message",
-        {
-            "sender": "assistant",
-            "text": clean_reply,
-            "tool": primary_tool,
-            "user_query": query,
-            "url": last_url,
-        },
-    )
-
-    silent_tools = {str(t).lower() for t in (getattr(tool_registry, "SILENT_TOOLS", ()) or ())}
-    is_silent = bool(merged_meta.get("silent")) or primary_tool.lower() in silent_tools
-    if clean_reply and not is_silent:
+    def _on_speak(reply_text: str, _req_id: str, _meta: dict[str, Any], _tool: str) -> None:
         _broadcast("state_change", {"state": "speaking"})
-        _safe_speak(clean_reply, block=True)
+        _safe_speak(reply_text, block=True)
+
+    dialogue.process_turn(
+        query,
+        is_voice=True,
+        history_limit=CONFIG.voice_history_limit,
+        on_intent=_on_intent,
+        on_reply=_on_reply,
+        on_speak=_on_speak,
+    )
 
 
 # ── Wake Event Handler ─────────────────────────────────────────

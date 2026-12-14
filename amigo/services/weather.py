@@ -3,12 +3,14 @@ Weather Lookup Module for Amigo Voice Assistant.
 Keyless weather service using Open-Meteo (fast, reliable) with wttr.in fallback. Zero API keys.
 """
 
+import threading
 import time
 from urllib.parse import quote
 import requests
 
 # 5-minute in-memory cache to prevent duplicate network calls across tools & widgets
 _WEATHER_CACHE: dict[str, tuple[float, dict]] = {}
+_WEATHER_CACHE_LOCK = threading.Lock()
 _CACHE_TTL = 300.0  # 5 minutes
 
 _WMO_CODES: dict[int, tuple[str, str]] = {
@@ -124,17 +126,19 @@ def get_weather_data(city=""):
     cache_key = city_clean.lower()
     now = time.time()
 
-    if cache_key in _WEATHER_CACHE:
-        cached_time, cached_data = _WEATHER_CACHE[cache_key]
-        if now - cached_time < _CACHE_TTL:
-            return cached_data
+    with _WEATHER_CACHE_LOCK:
+        if cache_key in _WEATHER_CACHE:
+            cached_time, cached_data = _WEATHER_CACHE[cache_key]
+            if now - cached_time < _CACHE_TTL:
+                return cached_data
 
     # 1. Primary: Open-Meteo (fast & reliable when city is known)
     if city_clean:
         try:
             om_res = _fetch_open_meteo(city_clean)
             if om_res:
-                _WEATHER_CACHE[cache_key] = (now, om_res)
+                with _WEATHER_CACHE_LOCK:
+                    _WEATHER_CACHE[cache_key] = (now, om_res)
                 return om_res
         except Exception:
             pass
@@ -210,7 +214,8 @@ def get_weather_data(city=""):
                 "min_c": min_c,
                 "max_c": max_c,
             }
-            _WEATHER_CACHE[cache_key] = (now, res)
+            with _WEATHER_CACHE_LOCK:
+                _WEATHER_CACHE[cache_key] = (now, res)
             return res
     except Exception as e:
         return {
@@ -232,21 +237,21 @@ def get_weather_data(city=""):
 
 
 def get_weather(city):
-    """
-    Fetches weather for a city without any API keys using Open-Meteo / wttr.in.
-    """
+    """Fetch weather for a city and synthesize natural output via dialogue layer."""
+    from amigo.core import dialogue
+
     if not city:
-        return "Please specify a city to check the weather."
+        res = dialogue.needs_input_result("weather_lookup", ["city"])
+        return dialogue.generate_reply("weather", res)
 
     data = get_weather_data(city)
     if data.get("success"):
-        return (
-            f"The weather in {data['city']} is {data['condition']}. "
-            f"The temperature is {data['temp_c']} degrees Celsius with {data['humidity']} percent humidity."
+        res = dialogue.ok_result("weather_fetched", data)
+    else:
+        res = dialogue.error_result(
+            "weather_lookup",
+            "WEATHER_UNAVAILABLE",
+            str(data.get("error") or ""),
+            data={"city": city},
         )
-    return f"Could not retrieve weather details for {city} right now."
-
-
-def weather_command(query):
-    """Return weather info string for the given city or query."""
-    return get_weather((query or "").strip())
+    return dialogue.generate_reply(f"weather in {city}", res)

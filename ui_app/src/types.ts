@@ -1,5 +1,3 @@
-export type VisualizerMode = "ribbon" | "orb";
-
 export type ThinkingOrbStyle =
   | "globe"
   | "orbits"

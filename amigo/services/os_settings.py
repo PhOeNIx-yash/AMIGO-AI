@@ -42,7 +42,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -51,6 +50,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from amigo.core import dialogue
 
 log = logging.getLogger("os_automation")  # same logger/handler as os_automation.py
 
@@ -106,16 +106,7 @@ def _fmt_num(n) -> str:
 
 
 def _human_seconds(sec: float) -> str:
-    sec = int(round(sec))
-    if sec == 0:
-        return "never"
-    if sec % 3600 == 0:
-        h = sec // 3600
-        return f"{h} hour{'s' if h != 1 else ''}"
-    if sec % 60 == 0:
-        m = sec // 60
-        return f"{m} minute{'s' if m != 1 else ''}"
-    return f"{sec} seconds"
+    return f"{int(round(sec))}s"
 
 
 def _is_admin() -> bool:
@@ -163,23 +154,29 @@ def _tokens(text) -> list[str]:
 
 
 class _Lang:
-    """Vocabulary from the catalog's "language" block (edit it to add other languages)."""
+    """Deterministic schema tokens and time units (no conversational filler word lists)."""
+
+    _DEFAULT_TIME_UNITS = {
+        "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
+        "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+        "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+    }
 
     def __init__(self, data: dict):
-        def words(key):
-            return frozenset(w.lower() for w in data.get(key, [])
-                             if isinstance(w, str) and len(_tokens(w)) == 1)
-
-        self.on, self.off, self.toggle = words("on"), words("off"), words("toggle")
-        self.up, self.down, self.never = words("up"), words("down"), words("never")
-        self.relative, self.fillers = words("relative"), words("fillers")
-        src = data.get("power_source", {})
-        self.ac = frozenset(w.lower() for w in src.get("ac", []))
-        self.dc = frozenset(w.lower() for w in src.get("dc", []))
-        self.time_units = {k.lower(): int(v) for k, v in data.get("time_units", {}).items()}
+        self.on = frozenset({"on", "true", "1", "yes", "enable", "enabled"})
+        self.off = frozenset({"off", "false", "0", "no", "disable", "disabled"})
+        self.toggle = frozenset({"toggle", "switch"})
+        self.up = frozenset({"up", "increase", "higher"})
+        self.down = frozenset({"down", "decrease", "lower"})
+        self.never = frozenset({"never"})
+        self.relative = frozenset()
+        self.fillers = frozenset()
+        self.ac = frozenset({"ac", "plugged"})
+        self.dc = frozenset({"dc", "battery"})
+        raw_units = data.get("time_units", {}) if isinstance(data, dict) else {}
+        self.time_units = {**self._DEFAULT_TIME_UNITS, **{k.lower(): int(v) for k, v in raw_units.items()}}
         self.modifiers = self.up | self.down | self.never
-        self.stop = (self.fillers | self.on | self.off | self.toggle | self.relative
-                     | self.ac | self.dc)
+        self.stop = self.on | self.off | self.toggle | self.ac | self.dc
 
 
 _state: dict[str, Any] = {"lang": None, "settings": None, "discovery": {}, "power": (0.0, [])}
@@ -847,7 +844,7 @@ class Setting:
         if not scored or scored[0][0][0] < OPTION_COVER:
             return None, None
         if len(scored) > 1 and scored[1][0][0] >= OPTION_COVER and abs(scored[1][0][1] - scored[0][0][1]) < 1e-9:
-            return None, f"more than one {self.name} matches that"
+            return None, "AMBIGUOUS_OPTION"
         return scored[0][1], None
 
     def can_resolve(self, req: Request, opt: str | None) -> bool:
@@ -872,29 +869,28 @@ class Setting:
         if self.kind == "toggle":
             state = opt
             if state and req.polarity == "off":
-                state = "off" if state == "on" else "on"   # "turn off mute" -> unmuted
+                state = "off" if state == "on" else "on"
             elif state is None:
                 state = req.polarity
             if state is None:
-                return None, f"Should I turn {self.name} on or off?"
+                return None, "NEEDS_ON_OFF"
             if state == "toggle":
                 cur = self.read()
                 if cur not in ("on", "off"):
-                    return None, f"I can't tell if {self.name} is on, so please say on or off."
+                    return None, "NEEDS_ON_OFF_UNREADABLE"
                 state = "off" if cur == "on" else "on"
             return state, None
         if self.kind == "choice":
             options = self.options()
             if not options:
-                return None, f"I couldn't list the choices for {self.name}."
+                return None, "OPTIONS_UNAVAILABLE"
             if opt and not self.dynamic:
-                if req.polarity == "off" and len(options) == 2:  # "turn off dark mode"
+                if req.polarity == "off" and len(options) == 2:
                     opt = next(v for v, _ in options if v != opt)
                 return opt, None
             state, err = self._match_option(req, options)
             if state is None:
-                labels = ", ".join(l for _, l in options[:6])
-                return None, (err or f"Which {self.name}? For example: {labels}.")
+                return None, err or "NEEDS_CHOICE"
             return state, None
         return None, None
 
@@ -909,7 +905,7 @@ class Setting:
         if req.direction and (req.number is None or req.relative):
             cur = self.read(req.source)
             if cur is None:
-                return None, f"I can't read the current {self.name}, so please give me a number."
+                return None, "NEEDS_NUMBER_UNREADABLE"
             step = self._native(req.number, req) if req.number is not None else self.step
             val = cur + (step if req.direction == "up" else -step)
         elif req.number is not None:
@@ -917,7 +913,7 @@ class Setting:
         elif req.never or (req.polarity == "off" and self.min is not None and self.min <= 0):
             val = 0
         else:
-            return None, f"What value should I set {self.name} to?"
+            return None, "NEEDS_NUMBER"
         if self.min is not None:
             val = max(self.min, val)
         if self.max is not None:
@@ -995,7 +991,7 @@ class Setting:
             return _human_seconds(n)
         if self.unit_kind == "minutes":
             return _human_seconds(n * 60)
-        return f"{_fmt_num(n)}{' percent' if self.unit == 'percent' else (' ' + self.unit if self.unit else '')}"
+        return f"{_fmt_num(n)}{'%' if self.unit == 'percent' else (' ' + self.unit if self.unit else '')}"
 
     def to_dict(self) -> dict:
         return {"id": self.id, "name": self.name, "kind": self.kind,
@@ -1045,12 +1041,12 @@ class PowerSetting(Setting):
     def describe(self):
         fresh = {x["guid"]: x for x in _parse_power(_power_text())}.get(self.d["guid"], self.d)
         parts = []
-        for key, label in (("ac", "plugged in"), ("dc", "on battery")):
+        for key, label in (("ac", "AC"), ("dc", "battery")):
             v = fresh.get(key)
             if v is None:
                 continue
-            parts.append(f"{self.label_of(f'{v:03d}') if self.kind == 'choice' else self._fmt_number(v)} {label}")
-        return " and ".join(parts) or None
+            parts.append(f"{self.label_of(f'{v:03d}') if self.kind == 'choice' else self._fmt_number(v)} ({label})")
+        return ", ".join(parts) or None
 
 
 # --------------------------------------------------------------------------- #
@@ -1133,17 +1129,17 @@ def _ui_change(req: Request, state: str | None) -> tuple[bool, str]:
     try:
         import uiautomation as auto
     except ImportError:
-        return False, "For settings without a direct API I need: pip install uiautomation"
+        return False, "UIAUTOMATION_UNAVAILABLE"
     query = " ".join(req.subject) or req.raw
     lang = _lang()
     try:
         auto.SetGlobalSearchTimeout(UI_TIMEOUT)
-        os.startfile("ms-settings:")  # generic Settings home; the page is found via its own search
+        os.startfile("ms-settings:")
         time.sleep(UI_OPEN_DELAY)
         win = auto.GetForegroundControl().GetTopLevelControl()
         box = win.EditControl(searchDepth=UI_MAX_DEPTH)
         if not box.Exists(UI_TIMEOUT, 0.5):
-            return False, "I opened Settings but couldn't find its search box."
+            return False, "SETTINGS_SEARCH_UNAVAILABLE"
         box.Click(simulateMove=False)
         box.SendKeys("{Ctrl}a{Delete}", waitTime=0.1)
         box.SendKeys(query, interval=0.02, waitTime=UI_STEP_DELAY)
@@ -1159,7 +1155,7 @@ def _ui_change(req: Request, state: str | None) -> tuple[bool, str]:
             names = [name]
             if _tokens(name) and all(t in lang.on | lang.off for t in _tokens(name)):
                 try:
-                    names.append(ctl.GetParentControl().Name or "")  # label sits on the parent
+                    names.append(ctl.GetParentControl().Name or "")
                 except Exception:
                     pass
             sc = max((_fscore(q, _phrase_tokens([n])[0]) for q in want for n in names if _tokens(n)),
@@ -1167,7 +1163,7 @@ def _ui_change(req: Request, state: str | None) -> tuple[bool, str]:
             if sc > best_sc:
                 best, best_sc = ctl, sc
         if best is None or best_sc < MATCH_CUTOFF:
-            return False, "I opened the closest Settings page but couldn't find that control."
+            return False, "SETTINGS_CONTROL_NOT_FOUND"
 
         label = best.Name or query
         tp = best.GetTogglePattern()
@@ -1175,33 +1171,33 @@ def _ui_change(req: Request, state: str | None) -> tuple[bool, str]:
             is_on = tp.ToggleState == 1
             want_on = {"on": True, "off": False}.get(state or req.polarity or "")
             if want_on is None and (state or req.polarity) != "toggle":
-                return False, f"Should I turn {label} on or off?"
+                return False, f"NEEDS_ON_OFF:{label}"
             if want_on is None or want_on != is_on:
                 tp.Toggle()
                 time.sleep(0.3)
             now_on = best.GetTogglePattern().ToggleState == 1
-            return True, f"{label} is now {'on' if now_on else 'off'}."
+            return True, f"UI_TOGGLED:{label}:{'on' if now_on else 'off'}"
         rp = best.GetRangeValuePattern()
         if rp and req.number is not None:
             rp.SetValue(max(rp.Minimum, min(rp.Maximum, req.number)))
-            return True, f"{label} set to {_fmt_num(req.number)}."
-        return False, f"I found {label} in Settings but it needs a choice I can't make automatically."
+            return True, f"UI_NUMBER_SET:{label}:{_fmt_num(req.number)}"
+        return False, f"SETTINGS_CHOICE_REQUIRED:{label}"
     except Exception as exc:
         log.warning("UI fallback failed: %s", exc)
-        return False, "I couldn't operate the Settings app for that."
+        return False, "SETTINGS_UI_FAILED"
 
 
-def _fallback_ui(req: Request, why: str, state: str | None = None) -> tuple[bool, str]:
+def _fallback_ui(req: Request, reason_code: str, state: str | None = None) -> tuple[bool, str]:
     if not (UI_FALLBACK and _IS_WINDOWS):
-        return False, why
-    ok, msg = _ui_change(req, state)
-    return ok, msg if ok else f"{why} {msg}"
+        return False, reason_code
+    ok, code = _ui_change(req, state)
+    return ok, code if ok else f"{reason_code}:{code}"
 
 
 # --------------------------------------------------------------------------- #
 # Engine
 # --------------------------------------------------------------------------- #
-def _best(req: Request) -> tuple[list[Match], str | None]:
+def _best(req: Request) -> tuple[list[Match], list[str] | None]:
     settings = _catalog_settings()
     ranked = _rank(req, settings)
     if not ranked or ranked[0].score < CONFIDENT_SCORE:
@@ -1216,16 +1212,16 @@ def _best(req: Request) -> tuple[list[Match], str | None]:
     else:
         close = [m for m in ranked[:4] if m.score >= top.score - AMBIGUITY_MARGIN]
     names_seen, distinct = set(), []
-    for m in close:  # same-named duplicates are not a real ambiguity
+    for m in close:
         if m.setting.name.lower() not in names_seen:
             names_seen.add(m.setting.name.lower())
             distinct.append(m)
     if len(distinct) > 1:
         viable = [m for m in distinct if m.setting.can_resolve(req, m.option)]
-        if len(viable) == 1:  # only one of them can actually act on what was said
+        if len(viable) == 1:
             return [viable[0]] + [m for m in ranked if m is not viable[0]], None
         pool = viable or distinct
-        return ranked, "Did you mean " + " or ".join(m.setting.name for m in pool[:3]) + "?"
+        return ranked, [m.setting.name for m in pool[:3]]
     return ranked, None
 
 
@@ -1242,74 +1238,155 @@ def _verified(st: Setting, state, number, now) -> bool:
     return True
 
 
-def _change(setting, value, confirmed) -> tuple[bool, str]:
+def _change_structured(setting, value, confirmed) -> dict[str, Any]:
     req = _parse(setting, value)
     if not req.subject:
-        return False, "Which setting should I change?"
-    ranked, ambiguity = _best(req)
+        return dialogue.needs_input_result("change_setting", ["setting"])
+    ranked, candidates = _best(req)
     if not ranked or ranked[0].score < MATCH_CUTOFF:
-        return _fallback_ui(req, "I don't have a direct way to change that.")
-    if ambiguity:
-        return False, ambiguity
+        ok, code = _fallback_ui(req, "SETTING_NOT_SUPPORTED")
+        if ok:
+            return dialogue.ok_result("setting_changed", {"setting": req.raw, "method": "ui", "code": code})
+        return dialogue.error_result("change_setting", "SETTING_NOT_FOUND", f"Unsupported setting: {req.raw}", status="not_found")
+    if candidates:
+        return dialogue.clarify_result("change_setting", candidates, {"query": req.raw})
+
     top = ranked[0]
     st = top.setting
 
     if st.admin and not _is_admin():
-        return False, f"Changing {st.name} needs administrator rights. Please run Amigo as administrator."
+        return dialogue.error_result(
+            "change_setting",
+            "ADMIN_REQUIRED",
+            f"{st.name} requires administrator privileges",
+            status="blocked",
+            data={"setting_id": st.id, "setting": st.name},
+        )
     if st.confirm and not confirmed:
-        return False, f"{st.name} is a sensitive setting. Please confirm and I'll change it."
+        return dialogue.confirm_result(
+            "change_setting",
+            st.name,
+            {"setting_id": st.id, "setting": st.name, "value": value},
+        )
 
     state = number = text = None
     if st.kind in ("toggle", "choice"):
         state, err = st.pick_state(req, top.option)
         if err:
-            return False, err
+            if err in ("NEEDS_ON_OFF", "NEEDS_ON_OFF_UNREADABLE", "NEEDS_CHOICE", "AMBIGUOUS_OPTION"):
+                opts = [l for _, l in st.options()[:6]] if st.kind == "choice" else ["on", "off"]
+                return dialogue.needs_input_result(
+                    "change_setting",
+                    ["value"],
+                    {"setting_id": st.id, "setting": st.name, "kind": st.kind, "options": opts, "reason": err},
+                )
+            return dialogue.error_result("change_setting", err, f"Cannot determine value for {st.name}", data={"setting": st.name})
     elif st.kind == "number":
         number, err = st.number_for(req)
         if err:
-            return False, err
+            return dialogue.needs_input_result(
+                "change_setting",
+                ["value"],
+                {"setting_id": st.id, "setting": st.name, "kind": st.kind, "min": st.min, "max": st.max, "reason": err},
+            )
     elif st.kind == "text":
         text = os.path.expandvars(os.path.expanduser((req.value or "").strip().strip('"')))
         if not text:
-            return False, f"What should I set {st.name} to?"
+            return dialogue.needs_input_result("change_setting", ["value"], {"setting_id": st.id, "setting": st.name})
         if st.spec.get("must_exist") and not os.path.exists(text):
-            return False, f"I can't find {text}."
+            return dialogue.error_result("change_setting", "PATH_NOT_FOUND", f"Path does not exist: {text}", status="not_found", data={"setting": st.name, "path": text})
 
     try:
         st.write(state=state, number=number, text=text, source=req.source)
     except Exception as exc:
         log.warning("Direct change of %s failed: %s", st.id, exc)
-        return _fallback_ui(req, f"I couldn't change {st.name} directly.", state)
+        ok, code = _fallback_ui(req, "DIRECT_WRITE_FAILED", state)
+        if ok:
+            return dialogue.ok_result("setting_changed", {"setting_id": st.id, "setting": st.name, "method": "ui", "code": code})
+        return dialogue.error_result("change_setting", "SETTING_WRITE_FAILED", str(exc), data={"setting": st.name, "code": code})
 
     _run_after(st.after)
     time.sleep(VERIFY_DELAY)
-    if not _verified(st, state, number, st.read(req.source)):
-        return False, (f"Windows accepted the change, but {st.name} still reads "
-                       f"{st.describe()}. It may need a sign-out or restart.")
+    current_val = st.read(req.source)
+    if not _verified(st, state, number, current_val):
+        return dialogue.error_result(
+            "change_setting",
+            "SETTING_VERIFICATION_FAILED",
+            f"Setting still reads {st.describe()}; sign-out or restart may be required",
+            data={"setting_id": st.id, "setting": st.name, "current": st.describe()},
+        )
 
+    payload: dict[str, Any] = {
+        "setting_id": st.id,
+        "setting": st.name,
+        "kind": st.kind,
+        "is_on": bool(state == "on") if st.kind == "toggle" else None,
+    }
     if st.kind == "toggle":
-        msg = f"{st.name} is now {state}."
+        payload["value"] = state
     elif st.kind == "choice":
-        msg = f"{st.name} set to {st.label_of(state)}."
+        payload["value"] = state
+        payload["label"] = st.label_of(state)
     elif st.kind == "number":
-        msg = f"{st.name} set to {st._fmt_number(number)}"
-        msg += {"ac": " when plugged in.", "dc": " on battery."}.get(req.source or "", ".")
+        payload["value"] = number
+        payload["formatted_value"] = st._fmt_number(number)
+        if req.source:
+            payload["power_source"] = req.source
     elif st.kind == "text":
-        msg = f"{st.name} updated."
-    else:
-        msg = f"Done: {st.name}."
+        payload["value"] = text
     if st.note:
-        msg += f" {st.note}"
-    return True, msg
+        payload["note"] = st.note
+
+    return dialogue.ok_result("setting_changed", payload)
+
+
+def change_setting_structured(setting: str, value: str | None = None, confirmed: bool = False) -> dict[str, Any]:
+    """Change a Windows setting and return a canonical structured `ToolResult`."""
+    try:
+        return _change_structured(setting, value, confirmed)
+    except Exception as exc:
+        log.error("change_setting(%r, %r) failed: %s", setting, value, exc)
+        return dialogue.error_result("change_setting", "SETTING_CHANGE_FAILED", str(exc), data={"setting": str(setting)})
+
+
+def get_setting_structured(setting: str) -> dict[str, Any]:
+    """Query a Windows setting and return a canonical structured `ToolResult`."""
+    try:
+        req = _parse(setting)
+        if not req.subject:
+            return dialogue.needs_input_result("get_setting", ["setting"])
+        ranked, candidates = _best(req)
+        if not ranked or ranked[0].score < MATCH_CUTOFF:
+            return dialogue.error_result("get_setting", "SETTING_NOT_FOUND", f"Unknown setting: {setting}", status="not_found")
+        if candidates:
+            return dialogue.clarify_result("get_setting", candidates, {"query": req.raw})
+        st = ranked[0].setting
+        val = st.read()
+        desc = st.describe()
+        if desc is None and val is None:
+            return dialogue.error_result("get_setting", "SETTING_UNREADABLE", f"Cannot read {st.name}", data={"setting_id": st.id, "setting": st.name})
+        is_on = bool(val == "on" or val is True)
+        return dialogue.ok_result(
+            "setting_read",
+            {
+                "setting_id": st.id,
+                "setting": st.name,
+                "kind": st.kind,
+                "value": val,
+                "description": desc,
+                "is_on": is_on,
+            },
+        )
+    except Exception as exc:
+        log.error("get_setting_state(%r) failed: %s", setting, exc)
+        return dialogue.error_result("get_setting", "SETTING_READ_FAILED", str(exc), data={"setting": str(setting)})
 
 
 def change_setting(setting: str, value: str | None = None, confirmed: bool = False) -> tuple[bool, str]:
-    """Changes a Windows setting by plain-language name. Returns (ok, message to speak)."""
-    try:
-        return _change(setting, value, confirmed)
-    except Exception as exc:
-        log.error("change_setting(%r, %r) failed: %s", setting, value, exc)
-        return False, f"I couldn't change {setting}."
+    """Change a Windows setting and return `(ok, message)`."""
+    res = change_setting_structured(setting, value=value, confirmed=confirmed)
+    msg = dialogue.generate_reply(f"{setting} {value or ''}".strip(), res, is_voice=True)
+    return bool(res.get("success")), msg
 
 
 def toggle_setting(setting: str) -> tuple[bool, str]:
@@ -1317,33 +1394,18 @@ def toggle_setting(setting: str) -> tuple[bool, str]:
 
 
 def get_setting(setting: str) -> tuple[bool, str]:
-    """Reads a setting's current value. Returns (ok, message to speak)."""
+    """Read a setting's current value. Returns `(ok, message)`."""
     ok, _, desc = get_setting_state(setting)
     return ok, desc
 
 
 def get_setting_state(setting: str) -> tuple[bool, bool, str]:
-    """
-    Directly queries setting status from the driver.
-    Returns (ok: bool, is_enabled: bool, display_description: str).
-    """
-    try:
-        req = _parse(setting)
-        ranked, ambiguity = _best(req)
-        if not ranked or ranked[0].score < MATCH_CUTOFF:
-            return False, False, "I don't know that setting."
-        if ambiguity:
-            return False, False, ambiguity
-        st = ranked[0].setting
-        val = st.read()
-        desc = st.describe()
-        if desc is None and val is None:
-            return False, False, f"I can't read {st.name} on this system."
-        is_on = bool(val == "on" or val is True)
-        return True, is_on, f"{st.name} is {desc}."
-    except Exception as exc:
-        log.error("get_setting_state(%r) failed: %s", setting, exc)
-        return False, False, f"I couldn't read {setting}."
+    """Directly query setting status. Returns `(ok, is_enabled, display_description)`."""
+    res = get_setting_structured(setting)
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    is_on = bool(data.get("is_on"))
+    msg = dialogue.generate_reply(str(setting or ""), res, is_voice=True)
+    return bool(res.get("success")), is_on, msg
 
 
 def list_settings(query: str | None = None) -> list[dict]:
@@ -1362,10 +1424,7 @@ def list_settings(query: str | None = None) -> list[dict]:
 def validate_catalog() -> list[str]:
     """Static checks of the JSON catalog files. Returns a list of problems ([] = clean)."""
     problems: list[str] = []
-    language, specs, discovery = _read_catalog_files()
-    for key in ("on", "off", "fillers"):
-        if not language.get(key):
-            problems.append(f"language.{key} is empty")
+    _language, specs, discovery = _read_catalog_files()
     seen: set[str] = set()
     for spec in specs:
         sid = spec.get("id", "?")
@@ -1480,10 +1539,10 @@ def resolve_setting(setting: str) -> tuple[str, str]:
 
 
 def open_setting(setting: str) -> str:
-    """Resolve and launch a Windows Settings page via ms-settings: URI."""
+    """Resolve and launch a Windows Settings page via ms-settings: URI; returns resolved label."""
     label, uri = resolve_setting(setting)
     try:
         os.startfile(uri)
     except AttributeError:
         subprocess.Popen(["explorer.exe", uri])
-    return f"Opened {label} settings."
+    return label

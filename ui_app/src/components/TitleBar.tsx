@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import { Sparkles, History, Settings, MessageSquare } from "lucide-react";
-import { ColorTheme, PluginMode, VisualizerMode, ViewMode } from "../types";
+import { ColorTheme, PluginMode, ViewMode } from "../types";
 import { COLOR_THEMES } from "../data/presets";
 import { runtimeConfig } from "../config/runtimeConfig";
 import { TextAnimationStyle } from "./KineticText";
@@ -25,8 +25,6 @@ export interface TitleBarProps {
   soundEnabled?: boolean;
   onToggleSound?: () => void;
   onChangeColorTheme?: (theme: ColorTheme) => void;
-  visualizerMode?: VisualizerMode;
-  onChangeVisualizerMode?: (mode: VisualizerMode) => void;
   textAnimationStyle?: TextAnimationStyle;
   onChangeTextAnimationStyle?: (style: TextAnimationStyle) => void;
   onReset?: () => void;

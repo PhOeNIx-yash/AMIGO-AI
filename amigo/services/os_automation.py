@@ -1,4 +1,4 @@
-﻿"""
+"""
 OS automation layer for the Amigo voice assistant (Windows-first).
 
 Design notes
@@ -26,12 +26,10 @@ import logging
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import threading
 import time
-from typing import Any
 
 try:
     import winreg
@@ -716,6 +714,23 @@ def empty_recycle_bin():
     raise OSError(f"SHEmptyRecycleBinW returned 0x{res:08X}")
 
 
+@_guarded("shutting down system")
+def shutdown_pc(delay=None):
+    """Schedules a system shutdown (default delay allows cancel_shutdown())."""
+    _require_windows()
+    seconds = _to_int(delay, DEFAULT_RESTART_DELAY) if delay is not None else DEFAULT_RESTART_DELAY
+    seconds = max(0, min(MAX_SHUTDOWN_DELAY, seconds))
+    exe = _system_exe("shutdown")
+    r = _run_hidden([exe, "/s", "/t", str(seconds)])
+    if r.returncode == ERROR_SHUTDOWN_IN_PROGRESS:
+        _run_hidden([exe, "/a"])
+        r = _run_hidden([exe, "/s", "/t", str(seconds)])
+    if r.returncode != 0:
+        raise OSError(f"shutdown exited {r.returncode}: {(r.stderr or r.stdout).strip()}")
+    log.info("Scheduled system shutdown in %d seconds", seconds)
+    return True
+
+
 @_guarded("restarting system")
 def restart_pc(delay=None):
     """Schedules a system restart (default delay allows cancel_shutdown())."""
@@ -1083,13 +1098,13 @@ except Exception as _settings_err:
     log.warning("Settings engine unavailable: %s", _settings_err)
 
     def change_setting(setting, value=None, confirmed=False):
-        return False, "The settings engine isn't available."
+        return False, "SETTINGS_UNAVAILABLE"
 
     def get_setting(setting):
-        return False, "The settings engine isn't available."
+        return False, "SETTINGS_UNAVAILABLE"
 
     def toggle_setting(setting):
-        return False, "The settings engine isn't available."
+        return False, "SETTINGS_UNAVAILABLE"
 
     def list_settings(query=None):
         return []

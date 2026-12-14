@@ -204,23 +204,23 @@ def search_emails(query: str, max_results: int = 5) -> list[dict]:
 
 
 def get_email_summary_text(count: int = 5) -> str:
-    """Return a text summary of recent emails for the LLM to process."""
+    """Return a compact factual list of recent emails for the LLM to process."""
     emails = get_recent_emails(count)
     if not emails:
-        return "No emails found in your inbox."
+        return ""
 
     lines = []
     for i, e in enumerate(emails, 1):
-        status = "📩" if not e["is_read"] else "✉️"
-        lines.append(f"{i}. {status} From: {e['sender']} | Subject: {e['subject']} | {e['date'][:10]}")
+        state = "unread" if not e["is_read"] else "read"
+        lines.append(f"{i}. [{state}] {e['sender']} | {e['subject']} | {e['date'][:10]}")
         if e["body_preview"]:
-            lines.append(f"   Preview: {e['body_preview'][:150]}")
+            lines.append(f"   {e['body_preview'][:150]}")
 
     return "\n".join(lines)
 
 
-def draft_email(to: str = "", subject: str = "", body: str = "") -> str:
-    """Create an email draft in Outlook (does NOT send). Returns status message."""
+def draft_email_structured(to: str = "", subject: str = "", body: str = "") -> dict:
+    """Create an email draft in Outlook (never auto-sends) and return structured status."""
     try:
         import win32com.client
         app = win32com.client.Dispatch("Outlook.Application")
@@ -231,12 +231,30 @@ def draft_email(to: str = "", subject: str = "", body: str = "") -> str:
             mail.Subject = subject
         if body:
             mail.Body = body
-        mail.Save()  # Save as draft
-        mail.Display()  # Show the compose window
-        return f"Email draft created{' to ' + to if to else ''}. Review and send when ready."
+        mail.Save()
+        mail.Display()
+        return {
+            "success": True,
+            "action": "email_drafted",
+            "data": {"to": to, "subject": subject, "client": "Outlook"},
+            "error": None,
+        }
     except Exception as e:
-        logger.error("[Mail] Draft error: %s", e)
-        return "Could not create email draft. Make sure Outlook is running."
+        logger.error("outlook_draft_failed error=%s", e)
+        return {
+            "success": False,
+            "action": "email_drafted",
+            "data": {"to": to, "subject": subject, "client": "Outlook"},
+            "error": {"code": "OUTLOOK_DRAFT_FAILED", "details": str(e)},
+        }
+
+
+def draft_email(to: str = "", subject: str = "", body: str = "") -> str:
+    """Create an email draft in Outlook (does NOT send)."""
+    from amigo.core import dialogue
+
+    res = draft_email_structured(to=to, subject=subject, body=body)
+    return dialogue.generate_reply(f"draft email {to} {subject}".strip(), res)
 
 
 def index_emails_to_rag(rag_engine, count: int = 50) -> int:

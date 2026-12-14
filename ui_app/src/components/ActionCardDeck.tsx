@@ -227,128 +227,78 @@ const FluidCardShell: React.FC<FluidCardShellProps> = React.memo(
     const rectRef = useRef<DOMRect | null>(null);
     const rafRef = useRef<number | null>(null);
     const prefersReducedMotion = useReducedMotion();
+    const entranceDelay = prefersReducedMotion ? 0 : Math.min(index * 0.055, 0.22);
 
-    useEffect(() => {
-      return () => {
-        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-      };
+    useEffect(() => () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     }, []);
 
-    const handlePointerEnter = useCallback(() => {
-      if (cardRef.current) {
-        rectRef.current = cardRef.current.getBoundingClientRect();
-      }
-    }, []);
-
-    const handlePointerMove = useCallback(
-      (e: React.PointerEvent<HTMLDivElement>) => {
-        if (prefersReducedMotion || e.pointerType === "touch") return;
-        const el = cardRef.current;
-        if (!el) return;
-        const clientX = e.clientX;
-        const clientY = e.clientY;
-        if (rafRef.current !== null) return;
-
-        rafRef.current = requestAnimationFrame(() => {
-          rafRef.current = null;
-          const rect = rectRef.current ?? el.getBoundingClientRect();
-          rectRef.current = rect;
-          el.style.setProperty("--mx", `${clientX - rect.left}px`);
-          el.style.setProperty("--my", `${clientY - rect.top}px`);
-        });
-      },
-      [prefersReducedMotion]
-    );
-
-    const handlePointerLeave = useCallback(() => {
-      rectRef.current = null;
-    }, []);
-
-    const entranceDelay = prefersReducedMotion ? 0 : Math.min(index * 0.045, 0.18);
+    const handlePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+      if (prefersReducedMotion || event.pointerType === "touch" || !cardRef.current) return;
+      const element = cardRef.current;
+      const { clientX, clientY } = event;
+      if (rafRef.current !== null) return;
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        const rect = rectRef.current ?? element.getBoundingClientRect();
+        rectRef.current = rect;
+        element.style.setProperty("--pointer-x", `${clientX - rect.left}px`);
+        element.style.setProperty("--pointer-y", `${clientY - rect.top}px`);
+      });
+    }, [prefersReducedMotion]);
 
     return (
       <motion.div
         ref={cardRef}
-        onPointerEnter={handlePointerEnter}
-        onPointerMove={handlePointerMove}
-        onPointerLeave={handlePointerLeave}
-        initial={
-          prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 14, scale: 0.975 }
-        }
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={
-          prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -8, scale: 0.975 }
-        }
-        whileHover={prefersReducedMotion ? undefined : { y: -2 }}
-        transition={
-          prefersReducedMotion
-            ? { duration: 0.12 }
-            : {
-                ...fluidSpring,
-                delay: entranceDelay,
-                opacity: { duration: 0.22, delay: entranceDelay },
-              }
-        }
-        style={{
-          background: backgroundOverride
-            ? backgroundOverride
-            : isDark
-              ? `linear-gradient(145deg, rgba(255,255,255,0.075) 0%, rgba(16,18,28,0.82) 52%, rgba(9,10,16,0.92) 100%)`
-              : `linear-gradient(145deg, rgba(255,255,255,0.97) 0%, rgba(248,250,252,0.92) 100%)`,
-          boxShadow: isDark
-            ? `0 18px 46px -10px rgba(0,0,0,0.58), 0 0 0 1px rgba(255,255,255,0.09), inset 0 1px 0 rgba(255,255,255,0.12)`
-            : `0 14px 34px -8px rgba(15,23,42,0.10), 0 0 0 1px rgba(15,23,42,0.07), inset 0 1px 0 rgba(255,255,255,0.98)`,
+        onPointerEnter={() => {
+          rectRef.current = cardRef.current?.getBoundingClientRect() ?? null;
         }}
-        className={`group relative overflow-hidden rounded-2xl backdrop-blur-xl transition-shadow duration-300 ${
+        onPointerMove={handlePointerMove}
+        onPointerLeave={() => { rectRef.current = null; }}
+        layout
+        initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 22, scale: 0.965, filter: "blur(8px)" }}
+        animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
+        exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -12, scale: 0.975, filter: "blur(5px)" }}
+        whileHover={prefersReducedMotion ? undefined : { y: -3, scale: 1.006 }}
+        transition={prefersReducedMotion ? { duration: 0.12 } : {
+          ...fluidSpring,
+          delay: entranceDelay,
+          opacity: { duration: 0.3, delay: entranceDelay },
+          filter: { duration: 0.32, delay: entranceDelay },
+        }}
+        style={{
+          background: backgroundOverride ?? (isDark
+            ? "linear-gradient(145deg, rgba(25,29,46,.96), rgba(10,12,22,.98) 68%)"
+            : "linear-gradient(145deg, rgba(255,255,255,.99), rgba(244,247,252,.97))"),
+          boxShadow: isDark
+            ? `0 24px 70px -28px rgba(0,0,0,.88), 0 0 0 1px ${withAlpha(accent,.24)}, inset 0 1px 0 rgba(255,255,255,.12)`
+            : `0 20px 54px -30px rgba(15,23,42,.32), 0 0 0 1px ${withAlpha(accent,.2)}, inset 0 1px 0 #fff`,
+        }}
+        className={`group relative isolate overflow-hidden rounded-[1.65rem] border backdrop-blur-2xl ${
           compact ? "p-3.5 sm:p-4" : "p-4 sm:p-5"
-        } ${isDark ? "text-slate-100" : "text-slate-900"}`}
+        } ${isDark ? "border-white/[.09] text-slate-100" : "border-slate-200/80 text-slate-900"}`}
       >
-        {/* Top specular luminous edge */}
-        <div
-          className="pointer-events-none absolute inset-x-8 top-0 h-px opacity-85"
-          style={{
-            background: `linear-gradient(90deg, transparent, ${withAlpha(accent, 0.85)}, transparent)`,
-          }}
+        {/* Animated ambient lighting, clipped to the card surface. */}
+        <motion.div
+          aria-hidden="true"
+          className="pointer-events-none absolute -right-20 -top-24 h-64 w-64 rounded-full blur-3xl"
+          style={{ background: `radial-gradient(circle, ${withAlpha(accent, isDark ? .28 : .18)}, transparent 68%)` }}
+          animate={prefersReducedMotion ? { opacity: .65 } : { x: [0, -18, 0], y: [0, 16, 0], scale: [1, 1.16, 1], opacity: [.42, .78, .42] }}
+          transition={{ duration: 9, repeat: prefersReducedMotion ? 0 : Infinity, ease: "easeInOut" }}
         />
-
-        {/* Ambient accent corner tint */}
-        <div
-          className="pointer-events-none absolute -right-14 -top-14 h-36 w-36 rounded-full opacity-35 blur-2xl transition-opacity duration-300 group-hover:opacity-55"
-          style={{
-            background: `radial-gradient(circle, ${withAlpha(accent, isDark ? 0.36 : 0.22)}, transparent 70%)`,
-          }}
-        />
-
-        {/* Interactive pointer-follow interior spotlight (zero React re-renders) */}
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 opacity-[.16]"
+          style={{ backgroundImage: `linear-gradient(${withAlpha(accent,.13)} 1px, transparent 1px), linear-gradient(90deg, ${withAlpha(accent,.13)} 1px, transparent 1px)`, backgroundSize: "34px 34px", maskImage: "linear-gradient(135deg, black, transparent 72%)" }} />
         {!prefersReducedMotion && (
-          <>
-            <div
-              className="pointer-events-none absolute inset-0 opacity-0 transition-opacity duration-300 group-hover:opacity-100"
-              style={{
-                background: `radial-gradient(280px circle at var(--mx, 50%) var(--my, 50%), ${withAlpha(
-                  accent,
-                  isDark ? 0.14 : 0.09
-                )}, transparent 70%)`,
-              }}
-            />
-            {/* Interactive border sheen */}
-            <div
-              className="pointer-events-none absolute inset-0 rounded-2xl opacity-0 transition-opacity duration-300 group-hover:opacity-100"
-              style={{
-                padding: "1px",
-                background: `radial-gradient(220px circle at var(--mx, 50%) var(--my, 50%), ${withAlpha(
-                  accent,
-                  isDark ? 0.55 : 0.42
-                )}, transparent 72%)`,
-                WebkitMask:
-                  "linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0)",
-                WebkitMaskComposite: "xor",
-                maskComposite: "exclude",
-              }}
-            />
-          </>
+          <motion.div aria-hidden="true" className="pointer-events-none absolute -inset-[120%] opacity-0 group-hover:opacity-100"
+            style={{ background: `conic-gradient(from 0deg, transparent 0 35%, ${withAlpha(accent,.12)} 45%, transparent 55% 100%)` }}
+            animate={{ rotate: 360 }} transition={{ duration: 12, repeat: Infinity, ease: "linear" }} />
         )}
-
+        <div aria-hidden="true" className="pointer-events-none absolute inset-x-8 top-0 h-px"
+          style={{ background: `linear-gradient(90deg, transparent, ${withAlpha(accent,.95)}, transparent)` }} />
+        {!prefersReducedMotion && (
+          <div aria-hidden="true" className="pointer-events-none absolute inset-0 opacity-0 transition-opacity duration-300 group-hover:opacity-100"
+            style={{ background: `radial-gradient(300px circle at var(--pointer-x,50%) var(--pointer-y,50%), ${withAlpha(accent, isDark ? 0.17 : 0.1)}, transparent 72%)` }} />
+        )}
         <div className="relative z-10">{children}</div>
       </motion.div>
     );
@@ -3098,23 +3048,30 @@ export const ActionCardDeck: React.FC<ActionCardDeckProps> = React.memo(
     };
 
     return (
-      <div
-        className={`w-full ${
-          compact
-            ? "space-y-2.5"
-            : "max-w-xl mx-auto mt-4 mb-2 space-y-3 pointer-events-auto z-30"
+      <motion.section
+        aria-label="Amigo live activities"
+        layout
+        className={`relative w-full pointer-events-auto ${
+          compact ? "space-y-3" : "mx-auto mt-4 mb-3 max-w-xl space-y-4 z-30"
         }`}
       >
         <AnimatePresence mode="popLayout" initial={false}>
           {cards.map((card, index) => (
-            <div key={card.id}>
+            <motion.div
+              key={card.id}
+              layout
+              initial={{ opacity: 0, y: 18, scale: .97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: .98 }}
+              transition={{ type: "spring", stiffness: 360, damping: 30, mass: .8 }}
+            >
               <CardErrorBoundary isDark={isDark}>
                 {renderCard(card, index)}
               </CardErrorBoundary>
-            </div>
+            </motion.div>
           ))}
         </AnimatePresence>
-      </div>
+      </motion.section>
     );
   }
 );

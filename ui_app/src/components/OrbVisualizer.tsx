@@ -2,12 +2,11 @@ import React, { useEffect, useRef, useMemo, useState, useCallback } from "react"
 import { Orb, type OrbState, type OrbVariant } from "@yogesharc/thinking-orbs";
 import { torus, cube } from "@yogesharc/thinking-orbs/shapes";
 import { mesh, dashes } from "@yogesharc/thinking-orbs/renders";
-import { AssistantState, ColorTheme, VisualizerMode, ThinkingOrbStyle } from "../types";
+import { AssistantState, ColorTheme, ThinkingOrbStyle } from "../types";
 import { COLOR_THEMES } from "../data/presets";
 import { audioBus } from "../utils/audioBus";
 
 export interface OrbVisualizerProps {
-  mode?: VisualizerMode;
   state: AssistantState;
   colorTheme: ColorTheme;
   isDark: boolean;
@@ -21,34 +20,6 @@ export interface OrbVisualizerProps {
 }
 
 export type CanvasVisualizerProps = OrbVisualizerProps;
-
-export const AMIGO_ORB_PRESETS: {
-  id: ThinkingOrbStyle;
-  name: string;
-  orbState: OrbState;
-  desc: string;
-}[] = [
-  { id: "orbits", name: "Cosmic Orbits", orbState: "working", desc: "3D planetary particle orbits" },
-  { id: "rubik", name: "Puzzle Matrix", orbState: "reasoning", desc: "3D geometric reasoning cube matrix" },
-  { id: "morph", name: "Morphing Core", orbState: "compacting", desc: "3D topological squeeze-and-fuse geometry" },
-  { id: "ring", name: "Harmonic Rings", orbState: "working", desc: "3D quantum torus concentric orbital ring" },
-  { id: "web", name: "Neural Web", orbState: "reasoning", desc: "3D synaptic constellation neural network mesh" },
-  { id: "globe", name: "Radar Globe", orbState: "searching", desc: "3D scanning coordinate sphere with radar sweep" },
-];
-
-export const WEB_SEARCH_ORB_PRESETS: {
-  id: ThinkingOrbStyle;
-  name: string;
-  orbState: OrbState;
-  desc: string;
-}[] = [
-  { id: "globe", name: "Radar Globe", orbState: "searching", desc: "3D scanning coordinate sphere with radar sweep" },
-  { id: "web", name: "Neural Web", orbState: "searching", desc: "3D synaptic constellation with packet routing" },
-  { id: "orbits", name: "Satellite Orbits", orbState: "working", desc: "3D planetary orbital tracking bands" },
-  { id: "rubik", name: "Index Matrix", orbState: "reasoning", desc: "3D segmented search index matrix" },
-];
-
-export const THINKING_ORB_PRESETS = AMIGO_ORB_PRESETS;
 
 export const STYLE_TO_ORB_STATE: Record<ThinkingOrbStyle, OrbState> = {
   globe: "searching",

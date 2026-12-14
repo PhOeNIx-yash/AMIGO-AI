@@ -6,8 +6,6 @@ Coordinates voice/type input, LLM agent action dispatching, and Supertonic 3 (44
 
 import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-import queue
-import re
 import sys
 import threading
 import time
@@ -22,20 +20,13 @@ try:
 except Exception:
     _sd = None
 
-from amigo.core.llm_agent import add_to_memory, get_ai_response_stream, load_memory, get_quick_feedback
+from amigo.core import dialogue
 from amigo.services.app_opener import ensure_built
-from amigo.core.llm_agent import get_active_model_info, get_clipboard_text, init_local_llm, sanitize_for_tts
-from amigo.core.llm_agent import get_agent_action, get_agent_actions
+from amigo.core.llm_agent import get_active_model_info, init_local_llm, sanitize_for_tts
 from amigo.core.reminder_timer import init_reminders
-from amigo.services.web_search import search_web, format_for_llm, scrape_web_info
-from amigo.utils.tool_registry import execute_tool
 from amigo.utils.tts import (
     speak as tts_speak,
     stop_speaking,
-    is_speaking,
-    set_voice,
-    get_voice_catalog,
-    get_active_voice,
     transcribe_audio_data,
     is_stt_available,
 )
@@ -97,43 +88,6 @@ def speak(text: str, interruption_event: threading.Event | None = None) -> None:
     tts_speak(clean_text, block=True)
 
 
-def speak_stream(sentence_generator, interruption_event: threading.Event | None = None) -> str:
-    """Streams sentence generation with barge-in voice interruption."""
-    if interruption_event is None:
-        interruption_event = threading.Event()
-
-    monitor = BargeInMonitor(interruption_event)
-    monitor.start()
-    collected = []
-    first_printed = False
-
-    try:
-        for sentence in sentence_generator:
-            if interruption_event.is_set():
-                break
-            clean_text = sanitize_for_tts(sentence)
-            if not clean_text:
-                continue
-
-            collected.append(clean_text)
-            if not first_printed:
-                print(f"Amigo: {clean_text}", end=" ", flush=True)
-                first_printed = True
-            else:
-                print(f"{clean_text}", end=" ", flush=True)
-
-            # Queue non-blocking so LLM generation & TTS synthesis of next sentence pipeline with playback
-            tts_speak(clean_text, block=False)
-
-        if first_printed:
-            print(flush=True)
-        while is_speaking() and not interruption_event.is_set():
-            interruption_event.wait(0.05)
-        return " ".join(collected).strip()
-    finally:
-        monitor.stop()
-
-
 _recognizer = sr.Recognizer()
 _recognizer.energy_threshold = 350
 _recognizer.dynamic_energy_threshold = True
@@ -172,61 +126,29 @@ def take_command(timeout=8, phrase_time_limit=15) -> str:
         return "None"
 
 
-def _execute_action(action: dict, query: str, spoken_so_far: list, interruption_event: threading.Event | None = None) -> str:
-    """Executes a single tool action and returns spoken text."""
-    tool = action.get("tool", "chat")
-    params = action.get("params", {})
-    spoken = action.get("speak", "")
-
-    if interruption_event and interruption_event.is_set():
-        return ""
-
-    # Streaming conversation / live web search answer (skip 2nd pass if router already produced spoken reply for chat)
-    if (tool == "chat" and not spoken) or (tool == "web_search" and not spoken):
-        snippets = scrape_web_info(params.get("query", query)) if tool == "web_search" else None
-        gen = get_ai_response_stream(query, web_context=snippets, interruption_event=interruption_event)
-        spoken = speak_stream(gen, interruption_event=interruption_event)
-    elif tool == "chat" and spoken:
-        speak(spoken, interruption_event=interruption_event)
-    else:
-        spoken, url, meta = execute_tool(tool, params, query=query, spoken=spoken)
-        if spoken:
-            speak(spoken, interruption_event=interruption_event)
-        if tool == "exit":
-            exit(0)
-
-    return spoken
-
-
 def process_agent_query(query: str) -> None:
-    """Processes user voice query through agent actions and stores context in memory."""
-    history = rag_engine.get_recent_conversations(4)
-    clipboard_used = bool(get_clipboard_text())
-
-    # Get both tool actions and final LLM response
-    actions, final_response = get_agent_actions(query, conversation_history=history)
-
-    combined_spoken = []
-    last_tool = "chat"
+    """Process user query through the central dialogue engine with barge-in TTS."""
     interruption_event = threading.Event()
+    monitor = BargeInMonitor(interruption_event)
 
-    for action in actions:
-        if interruption_event.is_set():
-            break
-        spoken = _execute_action(action, query, combined_spoken, interruption_event=interruption_event)
-        if spoken:
-            combined_spoken.append(spoken)
-        last_tool = action.get("tool", "chat")
+    def _on_speak(reply_text: str, _req_id: str, _meta: dict, primary_tool: str) -> None:
+        if not reply_text or interruption_event.is_set():
+            return
+        monitor.start()
+        try:
+            speak(reply_text, interruption_event=interruption_event)
+        finally:
+            monitor.stop()
+        if primary_tool == "exit":
+            raise SystemExit(0)
 
-    # Use the LLM's final response if available, otherwise fall back to combined tool responses
-    if final_response and final_response.strip():
-        final_reply = final_response.strip()
-    else:
-        final_reply = " ".join(combined_spoken).strip()
-    
-    if not final_reply:
-        final_reply = get_quick_feedback(f"finished {last_tool.replace('_', ' ')}")
-    add_to_memory(query, final_reply, tool=last_tool, clipboard_used=clipboard_used)
+    result, _ = dialogue.process_turn(
+        query,
+        is_voice=True,
+        on_speak=_on_speak,
+    )
+    if result.get("tool") == "exit":
+        raise SystemExit(0)
 
 
 if __name__ == "__main__":
@@ -248,7 +170,7 @@ if __name__ == "__main__":
     print(f"\n[ AMIGO AI ] Initializing Local AI Engine ({_model_info['name']})...")
     init_local_llm()
     ensure_built()
-    init_reminders(speak_callback=speak)
+    init_reminders(speak_callback=speak, response_formatter=dialogue.format_event_notification)
 
     print("[ AMIGO ] Initializing RAG memory engine...", flush=True)
     rag_engine.init_rag()
@@ -260,7 +182,7 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"    Hotkey service note: {e}")
 
-    speak("Amigo Voice Assistant activated.")
+    speak(dialogue.format_event_notification("assistant_started", {"mode": mode}))
 
     while True:
         try:
@@ -277,8 +199,8 @@ if __name__ == "__main__":
             if query and query.lower() != "none":
                 process_agent_query(query)
 
-        except KeyboardInterrupt:
-            speak("Goodbye!")
+        except (KeyboardInterrupt, SystemExit):
+            speak(dialogue.format_event_notification("assistant_stopped", {}))
             break
         except Exception as e:
             print(f"[Error]: {e}")

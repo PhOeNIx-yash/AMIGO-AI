@@ -1,12 +1,12 @@
-"""
-reminder_timer.py — Reliable, Zero-Hardcoded-Words Timers & Reminders Engine for Amigo.
-- Zero hardcoded English phrase/word-replacement tables.
-- Interruptible timers via threading.Event (cancelled timers never fire late).
-- Targeted cancellation & rescheduling by ID or fuzzy message match (never accidentally wipes all reminders).
-- Atomic JSON persistence and multi-day date formatting.
-"""
+"""Amigo timer/reminder service.
 
-import datetime
+Voice/UI wording is delegated to an optional response formatter so the assistant
+can localize and phrase feedback dynamically. Public handler names and string
+return values remain compatible with existing Amigo integrations.
+"""
+from __future__ import annotations
+
+import datetime as dt
 import difflib
 import json
 import logging
@@ -14,561 +14,657 @@ import os
 import re
 import subprocess
 import threading
-import time
 import uuid
-from typing import Callable, Dict, List, Optional
+import xml.sax.saxutils as xml_utils
+from pathlib import Path
+from typing import Callable, Optional
 
-import dateutil.parser
+try:
+    from dateutil import parser as date_parser
+except ImportError:  # Keep the module importable; ISO/relative parsing still works.
+    date_parser = None
 
 logger = logging.getLogger("amigo.reminder_timer")
 
-_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-REMINDERS_FILE = os.path.join(_PROJECT_ROOT, "amigo_reminders.json")
-if not os.path.exists(REMINDERS_FILE) and os.path.exists(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "amigo_reminders.json")
-):
-    REMINDERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "amigo_reminders.json")
+_DEFAULT_ROOT = Path(__file__).resolve().parent.parent.parent
+_DEFAULT_FILE = _DEFAULT_ROOT / "amigo_reminders.json"
+_LOCAL_FILE = Path(__file__).resolve().with_name("amigo_reminders.json")
+REMINDERS_FILE = str(_DEFAULT_FILE if _DEFAULT_ROOT != Path(_DEFAULT_ROOT.anchor) else _LOCAL_FILE)
 
 _speak_callback: Optional[Callable[[str], None]] = None
 _broadcast_callback: Optional[Callable[[str, dict], None]] = None
-
-_active_timers: Dict[str, dict] = {}
-_timer_cancel_events: Dict[str, threading.Event] = {}
-_scheduled_reminders: List[dict] = []
-_reminders_lock = threading.Lock()
+_response_formatter: Optional[Callable[[str, dict], str]] = None
+_active_timers: dict[str, dict] = {}
+_timer_cancel_events: dict[str, threading.Event] = {}
+_scheduled_reminders: list[dict] = []
+_reminders_lock = threading.RLock()
 _scheduler_running = False
+_scheduler_thread: Optional[threading.Thread] = None
+_scheduler_wakeup = threading.Event()
+_last_triggered_reminder: Optional[dict] = None
 
-_RE_DURATION_TOKEN = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])\w*", re.IGNORECASE)
-_RE_PURE_NUMBER = re.compile(r"^\s*\d+(?:\.\d+)?\s*$")
-_RE_CLOCK_TIME = re.compile(r"\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(?:am|pm)\b", re.IGNORECASE)
+_DURATION_TOKEN = re.compile(r"(\d+(?:\.\d+)?)\s*([dhms])(?:[a-z]*)", re.IGNORECASE)
+_CLOCK_TIME = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?\s*$|^\s*\d{1,2}\s*[ap]m\s*$", re.I)
 
 
-# ---------------------------------------------------------------------------
-# Desktop Notification
-# ---------------------------------------------------------------------------
+def configure(
+    *,
+    speak_callback: Optional[Callable[[str], None]] = None,
+    broadcast_callback: Optional[Callable[[str, dict], None]] = None,
+    response_formatter: Optional[Callable[[str, dict], str]] = None,
+    reminders_file: Optional[str] = None,
+) -> None:
+    """Configure voice/event adapters. The formatter receives (event, data)."""
+    global _speak_callback, _broadcast_callback, _response_formatter, REMINDERS_FILE
+    _speak_callback = speak_callback
+    _broadcast_callback = broadcast_callback
+    _response_formatter = response_formatter
+    if reminders_file:
+        REMINDERS_FILE = str(Path(reminders_file).expanduser().resolve())
+
+
+def _response(event: str, data: Optional[dict] = None, fallback: str = "") -> str:
+    payload = data or {}
+    if _response_formatter:
+        try:
+            value = _response_formatter(event, payload)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        except Exception:
+            logger.exception("Response formatter failed for %s", event)
+    # Machine-readable fallback: let Amigo's dialogue/LLM layer generate wording.
+    return json.dumps({"event": event, "data": payload}, ensure_ascii=False, default=str)
+
+
+def _notify_event(event: str, payload: dict, speech: Optional[str] = None) -> None:
+    if _broadcast_callback:
+        try:
+            _broadcast_callback(event, payload)
+        except Exception:
+            logger.exception("Broadcast callback failed for %s", event)
+    if speech and _speak_callback:
+        try:
+            _speak_callback(speech)
+        except Exception:
+            logger.exception("Speech callback failed for %s", event)
+
 
 def show_desktop_notification(title: str, message: str) -> None:
-    """Shows a native Windows toast notification asynchronously."""
-    def _notify():
+    """Display a Windows toast without interpolating user text as PowerShell code."""
+    if os.name != "nt":
+        return
+
+    def _notify() -> None:
         try:
-            safe_t = str(title).replace('"', '`"').replace("'", "''")
-            safe_m = str(message).replace('"', '`"').replace("'", "''")
+            title_xml = xml_utils.escape(str(title))
+            message_xml = xml_utils.escape(str(message))
+            toast_xml = (
+                '<toast><visual><binding template="ToastGeneric">'
+                f'<text>{title_xml}</text><text>{message_xml}</text>'
+                '</binding></visual></toast>'
+            )
+            import base64
+            encoded = base64.b64encode(toast_xml.encode("utf-8")).decode("ascii")
             ps = (
-                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
-                "ContentType = WindowsRuntime] > $null; "
-                "$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(1); "
-                f'$t.GetElementsByTagName("text")[0].AppendChild($t.CreateTextNode("{safe_t}")) > $null; '
-                f'$t.GetElementsByTagName("text")[1].AppendChild($t.CreateTextNode("{safe_m}")) > $null; '
-                '[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("Amigo Assistant")'
-                ".Show([Windows.UI.Notifications.ToastNotification]::new($t));"
+                "$xml=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "'));"
+                "$doc=New-Object Windows.Data.Xml.Dom.XmlDocument; $doc.LoadXml($xml);"
+                "$toast=[Windows.UI.Notifications.ToastNotification]::new($doc);"
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Amigo').Show($toast)"
             )
             subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=4,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False,
             )
         except Exception:
-            pass
+            logger.exception("Desktop notification failed")
 
-    threading.Thread(target=_notify, daemon=True).start()
+    threading.Thread(target=_notify, daemon=True, name="amigo-toast").start()
 
 
-# ---------------------------------------------------------------------------
-# Structural Duration & Datetime Parsing (Zero Word Lists)
-# ---------------------------------------------------------------------------
-
-def parse_relative_seconds(text: str) -> Optional[float]:
-    """
-    Parses structured/unit duration strings (e.g. '10s', '5m', '1h 30m', '2d', or raw seconds '45')
-    without hardcoded English word-substitution dictionaries.
-    """
-    if text is None:
+def parse_relative_seconds(value: object) -> Optional[float]:
+    """Parse numeric seconds or a complete sequence of d/h/m/s duration tokens."""
+    if value is None:
         return None
-    raw = str(text).strip()
-    if not raw:
+    raw = str(value).strip()
+    if not raw or _CLOCK_TIME.fullmatch(raw):
         return None
-
-    # Ignore clock timestamps like "5:30" or "5 pm" so they are not misread as durations
-    if _RE_CLOCK_TIME.search(raw):
+    try:
+        if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+            seconds = float(raw)
+            return seconds if seconds > 0 else None
+    except ValueError:
         return None
 
+    matches = list(_DURATION_TOKEN.finditer(raw))
+    if not matches:
+        return None
+    # Permit whitespace and commas between tokens, but reject unparsed words/numbers.
+    cursor = 0
     total = 0.0
-    matched = False
-    for num, unit_char in _RE_DURATION_TOKEN.findall(raw):
-        try:
-            val = float(num)
-            u = unit_char.lower()
-            mult = 86400.0 if u == "d" else (3600.0 if u == "h" else (60.0 if u == "m" else 1.0))
-            total += val * mult
-            matched = True
-        except ValueError:
-            pass
-
-    if matched and total > 0:
-        return total
-
-    if _RE_PURE_NUMBER.match(raw):
-        try:
-            val = float(raw)
-            return val if val > 0 else None
-        except ValueError:
-            pass
-
-    return None
-
-
-def parse_target_datetime(time_str: str, now: Optional[datetime.datetime] = None) -> Optional[datetime.datetime]:
-    """
-    Parses ISO-8601 timestamps, relative offsets ('20m', '+1h'), or clock times ('17:30', '5:30 PM')
-    using dateutil without hardcoded English keyword stripping.
-    """
-    if not time_str:
+    multipliers = {"d": 86400.0, "h": 3600.0, "m": 60.0, "s": 1.0}
+    for match in matches:
+        gap = raw[cursor:match.start()]
+        if gap and not re.fullmatch(r"[\s,]+", gap):
+            return None
+        total += float(match.group(1)) * multipliers[match.group(2).lower()]
+        cursor = match.end()
+    if raw[cursor:] and not re.fullmatch(r"[\s,]+", raw[cursor:]):
         return None
-    now = now or datetime.datetime.now()
+    return total if total > 0 else None
+
+
+def _local_naive(value: dt.datetime) -> dt.datetime:
+    if value.tzinfo is not None:
+        return value.astimezone().replace(tzinfo=None)
+    return value
+
+
+def parse_target_datetime(time_str: object, now: Optional[dt.datetime] = None) -> Optional[dt.datetime]:
+    """Parse ISO timestamps, relative durations, or natural-language date/time."""
+    if time_str is None:
+        return None
+    now = _local_naive(now or dt.datetime.now())
     text = str(time_str).strip()
     if not text:
         return None
-
-    # 1. Pure relative duration offset (e.g., "20m", "+30m", "1h 15m")
-    offset_candidate = text.lstrip("+").strip()
-    if dur := parse_relative_seconds(offset_candidate):
-        return now + datetime.timedelta(seconds=dur)
-
-    # 2. ISO-8601 or structured date/time parsing
+    offset = parse_relative_seconds(re.sub(r"^\s*(?:\+|in\s+)", "", text, flags=re.IGNORECASE).strip())
+    if offset is not None:
+        return now + dt.timedelta(seconds=offset)
     try:
-        dt = dateutil.parser.isoparse(text)
-        if dt.tzinfo is not None:
-            dt = dt.astimezone().replace(tzinfo=None)
-        return dt
-    except Exception:
+        parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return _local_naive(parsed)
+    except ValueError:
         pass
-
+    if date_parser is None:
+        return None
     try:
-        has_explicit_date = bool(re.search(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}", text))
-        dt = dateutil.parser.parse(text, default=now, fuzzy=True)
-        # If no explicit calendar date was given and the parsed clock time has already passed today, roll to next day
-        if not has_explicit_date and dt <= now and (now - dt).total_seconds() > 60:
-            dt += datetime.timedelta(days=1)
-        return dt
-    except Exception:
+        explicit_date = bool(re.search(r"\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b", text))
+        parsed = _local_naive(date_parser.parse(text, default=now, fuzzy=False))
+        if not explicit_date and parsed <= now:
+            parsed += dt.timedelta(days=1)
+        return parsed
+    except (ValueError, OverflowError, TypeError):
         return None
 
 
 def _format_duration(seconds: float) -> str:
-    total = max(1, int(round(seconds)))
-    hrs, rem = divmod(total, 3600)
-    mins, secs = divmod(rem, 60)
+    total = max(1, int(round(float(seconds))))
+    hours, remainder = divmod(total, 3600)
+    minutes, seconds = divmod(remainder, 60)
     parts = []
-    if hrs:
-        parts.append(f"{hrs}h" if (mins or secs) else f"{hrs} hour{'s' if hrs != 1 else ''}")
-    if mins:
-        parts.append(f"{mins}m" if (hrs or secs) else f"{mins} minute{'s' if mins != 1 else ''}")
-    if secs:
-        parts.append(f"{secs}s" if (hrs or mins) else f"{secs} second{'s' if secs != 1 else ''}")
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if seconds or not parts:
+        parts.append(f"{seconds}s")
     return " ".join(parts)
 
 
-def _format_target_when(target_dt: datetime.datetime, now: Optional[datetime.datetime] = None) -> str:
-    now = now or datetime.datetime.now()
-    time_str = target_dt.strftime("%I:%M %p").lstrip("0")
-    day_diff = (target_dt.date() - now.date()).days
-    if day_diff == 0:
-        return f"at {time_str}"
-    if day_diff <= 6:
-        return f"on {target_dt.strftime('%A')} at {time_str}"
-    return f"on {target_dt.strftime('%b %d')} at {time_str}"
+def load_reminders() -> list[dict]:
+    try:
+        with open(REMINDERS_FILE, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    except FileNotFoundError:
+        return []
+    except (OSError, json.JSONDecodeError):
+        logger.exception("Could not load reminders from %s", REMINDERS_FILE)
+        return []
 
 
-# ---------------------------------------------------------------------------
-# Atomic Persistence
-# ---------------------------------------------------------------------------
-
-def load_reminders() -> List[dict]:
-    if os.path.exists(REMINDERS_FILE):
+def save_reminders(reminders: list[dict]) -> bool:
+    """Atomically persist reminders; return False instead of silently losing errors."""
+    destination = Path(REMINDERS_FILE)
+    temporary = destination.with_name(destination.name + f".{uuid.uuid4().hex}.tmp")
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(reminders, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+        return True
+    except OSError:
+        logger.exception("Could not save reminders to %s", destination)
         try:
-            with open(REMINDERS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                return data if isinstance(data, list) else []
-        except Exception:
+            temporary.unlink(missing_ok=True)
+        except OSError:
             pass
-    return []
+        return False
 
 
-def save_reminders(reminders: List[dict]) -> None:
-    os.makedirs(os.path.dirname(REMINDERS_FILE), exist_ok=True)
-    tmp_path = f"{REMINDERS_FILE}.tmp"
-    for _ in range(3):
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(reminders, f, indent=2)
-            os.replace(tmp_path, REMINDERS_FILE)
-            return
-        except Exception:
-            time.sleep(0.05)
+def _parse_stored_time(item: dict) -> Optional[dt.datetime]:
+    try:
+        return _local_naive(dt.datetime.fromisoformat(str(item["target_time"])))
+    except (KeyError, TypeError, ValueError):
+        return None
 
-
-_last_triggered_reminder: Optional[dict] = None
-
-
-# ---------------------------------------------------------------------------
-# Scheduler Loop & Lifecycle
-# ---------------------------------------------------------------------------
 
 def _run_scheduler_loop() -> None:
     global _scheduled_reminders, _last_triggered_reminder
     while _scheduler_running:
-        try:
-            now = datetime.datetime.now()
-            triggered = []
-            with _reminders_lock:
-                remaining = []
-                for r in _scheduled_reminders:
-                    try:
-                        if now >= datetime.datetime.fromisoformat(r["target_time"]):
-                            triggered.append(r)
-                        else:
-                            remaining.append(r)
-                    except Exception:
-                        pass
-                if triggered:
-                    _scheduled_reminders = remaining
-                    save_reminders(_scheduled_reminders)
-
-            for r in triggered:
-                _last_triggered_reminder = dict(r)
-                msg = r.get("message", "Reminder!")
-                alert = f"Reminder: {msg}"
-                print(f"\n[REMINDER ALERT] {alert}", flush=True)
-                show_desktop_notification("Amigo Reminder", msg)
-                if _broadcast_callback:
-                    _broadcast_callback("reminder_triggered", {"id": r.get("id"), "message": msg})
-                if _speak_callback:
-                    _speak_callback(alert)
-
-            time.sleep(1.0)
-        except Exception:
-            time.sleep(2.0)
+        due: list[dict] = []
+        now = dt.datetime.now()
+        with _reminders_lock:
+            remaining = []
+            for reminder in _scheduled_reminders:
+                target = _parse_stored_time(reminder)
+                if target is None:
+                    logger.warning("Discarding malformed reminder record: %r", reminder)
+                elif target <= now:
+                    due.append(reminder)
+                else:
+                    remaining.append(reminder)
+            if due:
+                _scheduled_reminders = remaining
+                save_reminders(_scheduled_reminders)
+        for reminder in due:
+            _last_triggered_reminder = dict(reminder)
+            message = str(reminder.get("message", ""))
+            payload = {"id": reminder.get("id"), "message": message, "target_time": reminder.get("target_time")}
+            # Reminder text is user-authored content, not a fixed assistant phrase.
+            spoken = _response_formatter("reminder_triggered", payload) if _response_formatter else message
+            show_desktop_notification("Amigo", message)
+            _notify_event("reminder_triggered", payload, spoken)
+        _scheduler_wakeup.wait(0.5)
+        _scheduler_wakeup.clear()
 
 
-def init_reminders(speak_callback=None, broadcast_callback=None) -> None:
-    global _speak_callback, _broadcast_callback, _scheduler_running, _scheduled_reminders
-    _speak_callback = speak_callback
-    _broadcast_callback = broadcast_callback
+def init_reminders(speak_callback=None, broadcast_callback=None, response_formatter=None) -> None:
+    """Load future reminders and start exactly one scheduler thread."""
+    global _speak_callback, _broadcast_callback, _response_formatter
+    global _scheduler_running, _scheduler_thread, _scheduled_reminders
+    _speak_callback = speak_callback or _speak_callback
+    _broadcast_callback = broadcast_callback or _broadcast_callback
+    _response_formatter = response_formatter or _response_formatter
     with _reminders_lock:
         stored = load_reminders()
-        now = datetime.datetime.now()
-        valid = []
-        for r in stored:
-            try:
-                if datetime.datetime.fromisoformat(r["target_time"]) > now:
-                    valid.append(r)
-            except Exception:
-                continue
-        _scheduled_reminders = valid
+        now = dt.datetime.now()
+        # Keep overdue but valid reminders: the scheduler should deliver them
+        # after startup rather than silently deleting them while Amigo was closed.
+        _scheduled_reminders = [r for r in stored if _parse_stored_time(r) is not None]
         if len(_scheduled_reminders) != len(stored):
             save_reminders(_scheduled_reminders)
-    if not _scheduler_running:
-        _scheduler_running = True
-        threading.Thread(target=_run_scheduler_loop, daemon=True, name="amigo-reminder-scheduler").start()
+        if not _scheduler_running or not (_scheduler_thread and _scheduler_thread.is_alive()):
+            _scheduler_running = True
+            _scheduler_thread = threading.Thread(target=_run_scheduler_loop, daemon=True, name="amigo-reminder-scheduler")
+            _scheduler_thread.start()
+    _scheduler_wakeup.set()
 
 
-# ---------------------------------------------------------------------------
-# Tool Handlers
-# ---------------------------------------------------------------------------
+def shutdown_reminders(wait: bool = False) -> None:
+    """Stop the scheduler and cancel active timers (useful during app shutdown)."""
+    global _scheduler_running
+    _scheduler_running = False
+    _scheduler_wakeup.set()
+    with _reminders_lock:
+        for event in _timer_cancel_events.values():
+            event.set()
+    if wait and _scheduler_thread and _scheduler_thread is not threading.current_thread():
+        _scheduler_thread.join(timeout=2)
 
-def handle_set_timer(params: dict, query: str = "") -> str:
-    """Starts an interruptible countdown timer from structured parameters."""
+
+def handle_set_timer(params: Optional[dict] = None, query: str = "") -> str:
     params = params if isinstance(params, dict) else {}
     label = str(params.get("label") or "").strip()
+    duration = _resolve_duration_from_params(params, query=query, label=label)
+    if duration is None or duration <= 0 or duration >= 10 * 365 * 86400:
+        return _response("timer_duration_required", {"label": label}, "")
 
-    dur: Optional[float] = None
-    if params.get("seconds") is not None:
+    timer_id = uuid.uuid4().hex[:8]
+    cancel_event = threading.Event()
+    end_time = dt.datetime.now() + dt.timedelta(seconds=duration)
+    clean_label = label if parse_relative_seconds(label) is None else ""
+    timer = {"id": timer_id, "label": clean_label, "duration_sec": duration, "end_time": end_time.isoformat()}
+    with _reminders_lock:
+        _active_timers[timer_id] = timer
+        _timer_cancel_events[timer_id] = cancel_event
+
+    _spawn_timer_worker(timer_id, duration, clean_label, cancel_event)
+    return _response("timer_set", timer, "")
+
+
+def _resolve_duration_from_params(params: dict, query: str = "", label: str = "") -> Optional[float]:
+    raw_seconds = params.get("seconds")
+    if raw_seconds is not None:
         try:
-            sec_val = float(params["seconds"])
-            if sec_val > 0:
-                dur = sec_val
-        except (ValueError, TypeError):
+            candidate = float(raw_seconds)
+            if 0 < candidate < 10 * 365 * 86400:
+                return candidate
+        except (TypeError, ValueError):
             pass
+    for candidate in (params.get("duration"), query, label):
+        parsed = parse_relative_seconds(candidate)
+        if parsed is not None and 0 < parsed < 10 * 365 * 86400:
+            return parsed
+    return None
 
-    if dur is None:
-        dur = (
-            parse_relative_seconds(str(params.get("duration") or ""))
-            or parse_relative_seconds(query)
-            or parse_relative_seconds(label)
-        )
 
-    if not dur or dur <= 0:
-        return "How long should I set the timer for?"
-
-    timer_id = str(uuid.uuid4())[:8]
-    dur_str = _format_duration(dur)
-    cancel_ev = threading.Event()
-    clean_label = label if (label and parse_relative_seconds(label) is None) else ""
-
-    def _worker():
-        cancelled = cancel_ev.wait(timeout=dur)
+def _spawn_timer_worker(timer_id: str, duration: float, clean_label: str, cancel_event: threading.Event) -> None:
+    def worker() -> None:
+        cancelled = cancel_event.wait(duration)
         with _reminders_lock:
+            current = _active_timers.get(timer_id)
+            if current is None or _timer_cancel_events.get(timer_id) is not cancel_event:
+                return
             _active_timers.pop(timer_id, None)
             _timer_cancel_events.pop(timer_id, None)
         if cancelled:
             return
-        alert = f"Your {dur_str}{f' {clean_label}' if clean_label else ''} timer is up!"
-        print(f"\n[TIMER ALERT] {alert}", flush=True)
-        show_desktop_notification("Amigo Timer", alert)
-        if _broadcast_callback:
-            _broadcast_callback("timer_triggered", {"id": timer_id, "duration": dur, "label": clean_label})
-        if _speak_callback:
-            _speak_callback(alert)
+        payload = {"id": timer_id, "duration_seconds": duration, "label": clean_label}
+        spoken = _response_formatter("timer_triggered", payload) if _response_formatter else None
+        notification_text = spoken or (f"{clean_label} ({_format_duration(duration)})" if clean_label else _format_duration(duration))
+        show_desktop_notification("Amigo", notification_text)
+        _notify_event("timer_triggered", payload, spoken)
 
-    with _reminders_lock:
-        _timer_cancel_events[timer_id] = cancel_ev
-        _active_timers[timer_id] = {
-            "id": timer_id,
-            "label": clean_label,
-            "duration_sec": dur,
-            "end_time": (datetime.datetime.now() + datetime.timedelta(seconds=dur)).isoformat(),
-        }
-
-    threading.Thread(target=_worker, daemon=True, name=f"amigo-timer-{timer_id}").start()
-    label_suffix = f" for {clean_label}" if clean_label else ""
-    return f"Timer set for {dur_str}{label_suffix}."
+    threading.Thread(target=worker, daemon=True, name=f"amigo-timer-{timer_id}").start()
 
 
-def handle_set_reminder(params: dict, query: str = "") -> str:
-    """Schedules or reschedules a persistent reminder for a future time."""
+def handle_update_timer(params: Optional[dict] = None, query: str = "") -> str:
+    """Update an active timer's duration and/or label by ID, label match, or single active timer."""
     params = params if isinstance(params, dict) else {}
-    time_raw = str(params.get("time") or "").strip()
-    msg = str(params.get("message") or "").strip()
-
-    if not time_raw:
-        return "When would you like me to remind you?"
-    if not msg:
-        return "What would you like me to remind you about?"
-
-    target_dt = parse_target_datetime(time_raw)
-    if not target_dt:
-        return "When would you like me to remind you?"
-
-    rem_id = str(uuid.uuid4())[:8]
-    item = {"id": rem_id, "message": msg, "target_time": target_dt.isoformat()}
+    target_id = str(params.get("id") or params.get("timer_id") or "").strip()
+    topic = str(params.get("query") or params.get("target_label") or "").strip()
+    new_label_raw = params.get("new_label") if params.get("new_label") is not None else params.get("label")
+    new_label = str(new_label_raw).strip() if new_label_raw is not None else None
+    new_duration = _resolve_duration_from_params(params, query=query, label="")
 
     with _reminders_lock:
-        norm_msg = msg.lower()
+        if not _active_timers:
+            return _response("timer_not_found", {}, "")
+
+        chosen: Optional[dict] = None
+        if target_id:
+            chosen = _active_timers.get(target_id)
+            if chosen is None:
+                return _response("timer_not_found", {"id": target_id}, "")
+        elif topic:
+            timers = list(_active_timers.values())
+            idx = _best_match_index(timers, topic, "label")
+            if idx < 0:
+                return _response("schedule_match_ambiguous_or_missing", {"query": topic, "timers": timers}, "")
+            chosen = timers[idx]
+        elif len(_active_timers) == 1:
+            chosen = next(iter(_active_timers.values()))
+        else:
+            # Prefer most recently created timer only if one clearly stands out? Better to ask when ambiguous.
+            return _response("timer_update_ambiguous", {"timers": [dict(t) for t in _active_timers.values()]}, "")
+
+        if new_duration is None and new_label is None:
+            return _response("timer_update_details_required", {"timer": dict(chosen)}, "")
+
+        tid = chosen["id"]
+        prev_duration = chosen.get("duration_sec")
+        prev_label = chosen.get("label", "")
+        final_duration = new_duration if new_duration is not None else float(prev_duration or 0)
+        if final_duration <= 0 or final_duration >= 10 * 365 * 86400:
+            return _response("timer_duration_required", {"id": tid}, "")
+
+        final_label = (
+            (new_label if parse_relative_seconds(new_label) is None else "")
+            if new_label is not None
+            else str(prev_label or "")
+        )
+
+        old_event = _timer_cancel_events.pop(tid, None)
+        if old_event:
+            old_event.set()
+
+        cancel_event = threading.Event()
+        end_time = dt.datetime.now() + dt.timedelta(seconds=final_duration)
+        updated_timer = {
+            "id": tid,
+            "label": final_label,
+            "duration_sec": final_duration,
+            "end_time": end_time.isoformat(),
+        }
+        _active_timers[tid] = updated_timer
+        _timer_cancel_events[tid] = cancel_event
+
+    _spawn_timer_worker(tid, final_duration, final_label, cancel_event)
+    return _response(
+        "timer_updated",
+        {
+            "timer": updated_timer,
+            "previous_duration_sec": prev_duration,
+            "previous_label": prev_label,
+        },
+        "",
+    )
+
+
+def handle_update_reminder(params: Optional[dict] = None) -> str:
+    """Update a pending reminder's time and/or message by ID, fuzzy match, or single active reminder."""
+    global _scheduled_reminders
+    params = params if isinstance(params, dict) else {}
+    target_id = str(params.get("id") or params.get("reminder_id") or "").strip()
+    topic = str(params.get("query") or params.get("message") or "").strip()
+    raw_time = str(params.get("time") or params.get("new_time") or "").strip()
+    new_message_raw = params.get("new_message")
+    new_message = str(new_message_raw).strip() if new_message_raw is not None else None
+
+    new_target_dt: Optional[dt.datetime] = None
+    if raw_time:
+        new_target_dt = parse_target_datetime(raw_time)
+        if new_target_dt is None or new_target_dt <= dt.datetime.now():
+            return _response("reminder_time_invalid", {"time": raw_time}, "")
+
+    with _reminders_lock:
+        if not _scheduled_reminders:
+            return _response("schedule_not_found", {}, "")
+
+        idx = -1
+        if target_id:
+            idx = next((i for i, r in enumerate(_scheduled_reminders) if str(r.get("id")) == target_id), -1)
+            if idx < 0:
+                return _response("schedule_not_found", {"id": target_id}, "")
+        elif topic:
+            idx = _best_match_index(_scheduled_reminders, topic, "message")
+            if idx < 0:
+                return _response("schedule_match_ambiguous_or_missing", {"query": topic}, "")
+        elif len(_scheduled_reminders) == 1:
+            idx = 0
+        else:
+            return _response("reminder_update_ambiguous", {"reminders": [dict(r) for r in _scheduled_reminders]}, "")
+
+        prev = dict(_scheduled_reminders[idx])
+        if new_target_dt is None and not new_message:
+            return _response("reminder_update_details_required", {"reminder": prev}, "")
+
+        updated_item = dict(prev)
+        if new_target_dt is not None:
+            updated_item["target_time"] = new_target_dt.isoformat()
+        if new_message:
+            updated_item["message"] = new_message
+
+        updated_list = [dict(r) for r in _scheduled_reminders]
+        updated_list[idx] = updated_item
+        if not save_reminders(updated_list):
+            return _response("reminder_save_failed", {"reminder": prev}, "")
+        _scheduled_reminders = updated_list
+    _scheduler_wakeup.set()
+    return _response("reminder_updated", {"reminder": updated_item, "previous": prev}, "")
+
+
+def handle_set_reminder(params: Optional[dict] = None, query: str = "") -> str:
+    global _scheduled_reminders
+    params = params if isinstance(params, dict) else {}
+    raw_time = str(params.get("time") or "").strip()
+    message = str(params.get("message") or "").strip()
+    if not raw_time:
+        return _response("reminder_time_required", {}, "")
+    if not message:
+        return _response("reminder_message_required", {"time": raw_time}, "")
+    target = parse_target_datetime(raw_time)
+    if target is None or target <= dt.datetime.now():
+        return _response("reminder_time_invalid", {"time": raw_time}, "")
+
+    reminder = {"id": uuid.uuid4().hex[:8], "message": message, "target_time": target.isoformat()}
+    with _reminders_lock:
         for existing in _scheduled_reminders:
-            try:
-                e_time = datetime.datetime.fromisoformat(existing["target_time"])
-                e_msg = str(existing.get("message", "")).strip().lower()
-                is_same_msg = (norm_msg == e_msg) or (
-                    len(norm_msg) > 5 and difflib.SequenceMatcher(None, norm_msg, e_msg).ratio() >= 0.88
-                )
-                if is_same_msg and abs((e_time - target_dt).total_seconds()) <= 120:
-                    return f"That reminder is already scheduled {_format_target_when(e_time)}."
-            except Exception:
-                pass
-
-        _scheduled_reminders.append(item)
-        save_reminders(_scheduled_reminders)
-
-    return f"I will remind you to {msg} {_format_target_when(target_dt)}."
+            existing_time = _parse_stored_time(existing)
+            existing_message = str(existing.get("message", "")).strip().casefold()
+            same_message = message.casefold() == existing_message
+            if same_message and existing_time and abs((existing_time - target).total_seconds()) <= 120:
+                return _response("reminder_duplicate", {"existing": existing}, "")
+        updated = [*_scheduled_reminders, reminder]
+        if not save_reminders(updated):
+            return _response("reminder_save_failed", {"message": message, "time": target.isoformat()}, "")
+        _scheduled_reminders = updated
+    _scheduler_wakeup.set()
+    return _response("reminder_set", reminder, "")
 
 
-def handle_snooze_reminder(params: dict | None = None, duration_seconds: float = 600.0) -> str:
-    """Snooze a triggered or active reminder for a given duration (default 10 minutes)."""
+def handle_snooze_reminder(params: Optional[dict] = None, duration_seconds: float = 600.0) -> str:
     global _last_triggered_reminder, _scheduled_reminders
     params = params if isinstance(params, dict) else {}
-
-    # Extract requested duration from parameters
-    dur_secs = 0.0
-    if "duration_seconds" in params:
+    duration = None
+    try:
+        if params.get("duration_seconds") is not None:
+            duration = float(params["duration_seconds"])
+    except (TypeError, ValueError):
+        duration = None
+    if not duration or duration <= 0:
+        duration = parse_relative_seconds(params.get("duration"))
+    if not duration or duration <= 0:
         try:
-            dur_secs = float(params["duration_seconds"])
-        except (ValueError, TypeError):
-            dur_secs = 0.0
-    if dur_secs <= 0.0 and "duration" in params:
-        parsed = parse_relative_seconds(str(params["duration"]))
-        if parsed:
-            dur_secs = parsed
-    if dur_secs <= 0.0:
-        dur_secs = max(10.0, float(duration_seconds))
+            duration = float(duration_seconds)
+        except (TypeError, ValueError):
+            duration = 600.0
+    if duration <= 0 or duration >= 10 * 365 * 86400:
+        return _response("snooze_duration_invalid", {}, "")
 
-    reminder_id = str(params.get("reminder_id") or "").strip()
-
+    reminder_id = str(params.get("reminder_id") or params.get("id") or "").strip()
     with _reminders_lock:
-        target: Optional[dict] = None
-        if reminder_id:
-            for r in _scheduled_reminders:
-                if str(r.get("id")) == reminder_id:
-                    target = r
-                    break
-        if not target and _last_triggered_reminder:
-            target = dict(_last_triggered_reminder)
-        elif not target and _scheduled_reminders:
-            target = dict(_scheduled_reminders[0])
-        elif not target:
-            stored = load_reminders()
-            if stored:
-                target = dict(stored[-1])
-
-        target_msg = target.get("message", "Reminder") if target else "Reminder"
-        target_dt = datetime.datetime.now() + datetime.timedelta(seconds=dur_secs)
-        new_id = target.get("id") if target else str(uuid.uuid4())[:8]
-
-        item = {
-            "id": new_id,
-            "message": target_msg,
-            "target_time": target_dt.isoformat(),
-            "created_at": datetime.datetime.now().isoformat(),
-        }
-
-        # Deduplicate and append
-        _scheduled_reminders = [r for r in _scheduled_reminders if str(r.get("id")) != str(new_id)]
-        _scheduled_reminders.append(item)
-        save_reminders(_scheduled_reminders)
+        target = next((r for r in _scheduled_reminders if str(r.get("id")) == reminder_id), None) if reminder_id else None
+        if target is None:
+            target = dict(_last_triggered_reminder) if _last_triggered_reminder else None
+        if target is None:
+            return _response("snooze_target_missing", {}, "")
+        updated_item = dict(target)
+        updated_item["target_time"] = (dt.datetime.now() + dt.timedelta(seconds=duration)).isoformat()
+        updated_item["snoozed_at"] = dt.datetime.now().isoformat()
+        updated = [r for r in _scheduled_reminders if str(r.get("id")) != str(target.get("id"))]
+        updated.append(updated_item)
+        if not save_reminders(updated):
+            return _response("reminder_save_failed", {"reminder": target}, "")
+        _scheduled_reminders = updated
         _last_triggered_reminder = None
-
-    dur_str = _format_duration(dur_secs)
-    res = f"Snoozed '{target_msg}' for {dur_str}."
-    show_desktop_notification("Reminder Snoozed", res)
-    return res
+    _scheduler_wakeup.set()
+    return _response("reminder_snoozed", {"reminder": updated_item, "duration_seconds": duration}, "")
 
 
 def handle_list_reminders() -> str:
-    """Lists all active timers and pending reminders."""
-    with _reminders_lock:
-        timers = list(_active_timers.values())
-        reminders = list(_scheduled_reminders)
-
-    if not timers and not reminders:
-        return "You have no active timers or reminders."
-
-    items = []
-    now = datetime.datetime.now()
-    for t in timers:
-        rem = max(0, int((datetime.datetime.fromisoformat(t["end_time"]) - now).total_seconds()))
-        lbl = f" '{t['label']}'" if t.get("label") else ""
-        items.append(f"Timer{lbl} ({_format_duration(rem)} remaining)")
-    for r in reminders:
-        dt = datetime.datetime.fromisoformat(r["target_time"])
-        items.append(f"Reminder to {r['message']} {_format_target_when(dt)}")
-
-    return "Here are your active schedules: " + ", ".join(items) + "."
+    data = get_active_data()
+    if not data["timers"] and not data["reminders"]:
+        return _response("schedule_list_empty", data, "")
+    now = dt.datetime.now()
+    timers = []
+    for timer in data["timers"]:
+        try:
+            remaining = max(0.0, (dt.datetime.fromisoformat(timer["end_time"]) - now).total_seconds())
+        except (KeyError, TypeError, ValueError):
+            remaining = 0.0
+        timers.append({**timer, "remaining_seconds": remaining})
+    return _response("schedule_list", {"timers": timers, "reminders": data["reminders"]}, "")
 
 
-def _best_match_index(items: List[dict], query: str, text_key: str) -> int:
-    q_low = query.strip().lower()
-    if not q_low or not items:
+def _best_match_index(items: list[dict], query: str, text_key: str, threshold: float = 0.72) -> int:
+    query_norm = query.strip().casefold()
+    if not query_norm:
         return -1
-    best_idx = -1
-    best_score = 0.0
-    for idx, item in enumerate(items):
-        cand = str(item.get(text_key) or "").strip().lower()
-        if not cand:
+    scores = []
+    for index, item in enumerate(items):
+        candidate = str(item.get(text_key) or "").strip().casefold()
+        if not candidate:
             continue
-        if q_low == cand or q_low in cand or cand in q_low:
-            score = 1.0
-        else:
-            score = difflib.SequenceMatcher(None, q_low, cand).ratio()
-        if score > best_score:
-            best_score = score
-            best_idx = idx
-    return best_idx if best_score >= 0.55 else -1
+        score = 1.0 if query_norm == candidate else difflib.SequenceMatcher(None, query_norm, candidate).ratio()
+        if query_norm in candidate or candidate in query_norm:
+            score = max(score, 0.9)
+        scores.append((score, index))
+    scores.sort(reverse=True)
+    if not scores or scores[0][0] < threshold:
+        return -1
+    # Avoid silently cancelling the wrong item when two matches are close.
+    if len(scores) > 1 and scores[0][0] - scores[1][0] < 0.08:
+        return -1
+    return scores[0][1]
 
 
-def handle_cancel_reminder(params: dict | None = None) -> str:
-    """
-    Safely cancels a specific reminder/timer by ID or fuzzy query match.
-    Only clears all schedules when `all=True` is explicitly provided (never wipes on accidental trigger).
-    """
+def handle_cancel_reminder(params: Optional[dict] = None) -> str:
+    global _scheduled_reminders
     params = params if isinstance(params, dict) else {}
     target_id = str(params.get("id") or params.get("reminder_id") or "").strip()
-    query_topic = str(params.get("query") or params.get("message") or "").strip()
-    cancel_all = bool(params.get("all") is True or query_topic.lower() == "all")
+    topic = str(params.get("query") or params.get("message") or "").strip()
+    cancel_all = params.get("all") is True
 
     with _reminders_lock:
-        if not _active_timers and not _scheduled_reminders:
-            return "You have no active timers or reminders."
-
-        # 1. Cancel by explicit ID
         if target_id:
             if target_id in _active_timers:
+                event = _timer_cancel_events.pop(target_id, None)
                 _active_timers.pop(target_id, None)
-                if ev := _timer_cancel_events.pop(target_id, None):
-                    ev.set()
-                return "Timer cancelled."
-            before = len(_scheduled_reminders)
-            _scheduled_reminders[:] = [r for r in _scheduled_reminders if str(r.get("id")) != target_id]
-            if len(_scheduled_reminders) < before:
-                save_reminders(_scheduled_reminders)
-                return "Reminder cancelled."
-            return "I couldn't find a reminder with that ID."
+                if event:
+                    event.set()
+                return _response("timer_cancelled", {"id": target_id}, "")
+            updated = [r for r in _scheduled_reminders if str(r.get("id")) != target_id]
+            if len(updated) != len(_scheduled_reminders):
+                if not save_reminders(updated):
+                    return _response("reminder_save_failed", {"id": target_id}, "")
+                _scheduled_reminders = updated
+                return _response("reminder_cancelled", {"id": target_id}, "")
+            return _response("schedule_not_found", {"id": target_id}, "")
 
-        # 2. Explicit cancel-all
         if cancel_all:
             count = len(_active_timers) + len(_scheduled_reminders)
-            for ev in _timer_cancel_events.values():
-                ev.set()
+            for event in _timer_cancel_events.values():
+                event.set()
             _timer_cancel_events.clear()
             _active_timers.clear()
-            _scheduled_reminders.clear()
-            save_reminders([])
-            return f"Cancelled {count} active timer(s) and reminder(s)."
+            if not save_reminders([]):
+                return _response("reminder_save_failed", {"operation": "cancel_all"}, "")
+            _scheduled_reminders = []
+            return _response("schedules_cancelled", {"count": count}, "")
 
-        # 3. Cancel specific reminder or timer by fuzzy topic match
-        if query_topic:
-            rem_idx = _best_match_index(_scheduled_reminders, query_topic, "message")
-            if rem_idx >= 0:
-                removed = _scheduled_reminders.pop(rem_idx)
-                save_reminders(_scheduled_reminders)
-                return f"Cancelled reminder to {removed.get('message', '')}."
+        if topic:
+            reminder_index = _best_match_index(_scheduled_reminders, topic, "message")
+            if reminder_index >= 0:
+                removed = _scheduled_reminders[reminder_index]
+                updated = _scheduled_reminders[:reminder_index] + _scheduled_reminders[reminder_index + 1:]
+                if not save_reminders(updated):
+                    return _response("reminder_save_failed", {"id": removed.get("id")}, "")
+                _scheduled_reminders = updated
+                return _response("reminder_cancelled", {"reminder": removed}, "")
+            timers = list(_active_timers.values())
+            timer_index = _best_match_index(timers, topic, "label")
+            if timer_index >= 0:
+                timer_id = timers[timer_index]["id"]
+                event = _timer_cancel_events.pop(timer_id, None)
+                _active_timers.pop(timer_id, None)
+                if event:
+                    event.set()
+                return _response("timer_cancelled", {"id": timer_id, "timer": timers[timer_index]}, "")
+            return _response("schedule_match_ambiguous_or_missing", {"query": topic}, "")
 
-            timer_list = list(_active_timers.values())
-            t_idx = _best_match_index(timer_list, query_topic, "label")
-            if t_idx >= 0:
-                tid = timer_list[t_idx]["id"]
-                _active_timers.pop(tid, None)
-                if ev := _timer_cancel_events.pop(tid, None):
-                    ev.set()
-                return "Timer cancelled."
-
-            return f"I couldn't find an active reminder or timer matching '{query_topic}'."
-
-        # 4. Safe fallback if neither id, query, nor all=True was given (prevents accidental wipe)
-        if len(_scheduled_reminders) == 1 and not _active_timers:
-            only = _scheduled_reminders[0]
-            return f"Did you want to cancel your reminder to {only.get('message', '')}?"
-        return "Which reminder or timer would you like to cancel?"
+        return _response("cancel_target_required", get_active_data(), "")
 
 
 def get_active_data() -> dict:
     with _reminders_lock:
-        return {"timers": list(_active_timers.values()), "reminders": list(_scheduled_reminders)}
+        return {"timers": [dict(item) for item in _active_timers.values()],
+                "reminders": [dict(item) for item in _scheduled_reminders]}
 
 
 def toggle_reminder_done(reminder_id: str) -> bool:
     """Toggles the completed state of a reminder."""
+    global _scheduled_reminders
     with _reminders_lock:
-        stored = load_reminders()
-        found = False
-        target_done = False
-        for rem in stored:
-            if str(rem.get("id")) == str(reminder_id):
-                rem["done"] = not rem.get("done", False)
-                target_done = rem["done"]
-                found = True
-                break
-        if not found:
-            for rem in _scheduled_reminders:
-                if str(rem.get("id")) == str(reminder_id):
-                    rem["done"] = not rem.get("done", False)
-                    target_done = rem["done"]
-                    found = True
-                    break
-        if found:
-            save_reminders(stored if stored else _scheduled_reminders)
-            for rem in _scheduled_reminders:
-                if str(rem.get("id")) == str(reminder_id):
-                    rem["done"] = target_done
-                    break
-            return True
+        updated = [dict(item) for item in _scheduled_reminders]
+        for item in updated:
+            if str(item.get("id")) == str(reminder_id):
+                item["done"] = not bool(item.get("done", False))
+                if not save_reminders(updated):
+                    return False
+                _scheduled_reminders = updated
+                return True
         return False
