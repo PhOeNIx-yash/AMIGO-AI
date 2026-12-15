@@ -40,9 +40,3 @@ ui_app/npm-debug.log*
 # ── Checkpoints (local backups) ────────────────────────────────
 .checkpoints/
 skills.md
-
-# ── Rust Source & Build Artifacts ──────────────────────────────
-**/target/
-roamies-win-extract/hands-win/
-roamies-win-extract/voice-win/
-roamies-win-extract/tauri-win-ref/

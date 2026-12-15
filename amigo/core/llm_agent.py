@@ -163,7 +163,6 @@ def _setup_cuda_dll_directory() -> None:
 
 
 import amigo.core.rag_engine as rag_engine
-from amigo.utils.network_utils import is_internet_connected
 
 logger = logging.getLogger("amigo.llm_agent")
 _setup_cuda_dll_directory()
@@ -173,7 +172,6 @@ _thread_local = threading.local()
 _inference_lock = threading.Lock()
 _llm_lock = threading.Lock()
 _CONFIG_LOCK = threading.Lock()
-_internet_cache_lock = threading.Lock()
 _screen_state_lock = threading.Lock()
 _mode_lock = threading.Lock()
 
@@ -213,7 +211,6 @@ class AgentSettings(BaseModel):
     min_mmproj_bytes: int = Field(default_factory=lambda: _env_int("AMIGO_MIN_MMPROJ_BYTES", 50_000_000))
     model_retry_seconds: float = Field(default_factory=lambda: _env_float("AMIGO_MODEL_RETRY_SECONDS", 60.0))
     models_cache_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_MODELS_CACHE_TTL", 5.0))
-    internet_cache_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_INTERNET_CACHE_TTL", 30.0))
     profile_cache_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_PROFILE_CACHE_TTL", 60.0))
     turn_context_ttl: float = Field(default_factory=lambda: _env_float("AMIGO_TURN_CONTEXT_TTL", 4.0))
     native_memory_max_facts: int = Field(default_factory=lambda: _env_int("AMIGO_NATIVE_MEMORY_MAX_FACTS", 20))
@@ -228,8 +225,6 @@ class AgentSettings(BaseModel):
     text_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_TEXT_MAX_TOKENS", 1024))
     thinking_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_THINKING_MAX_TOKENS", 1024))
     stream_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_STREAM_MAX_TOKENS", 512))
-    naturalize_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_NATURALIZE_MAX_TOKENS", 80))
-    naturalize_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_NATURALIZE_TEMPERATURE", 0.6))
     creative_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_CREATIVE_TEMPERATURE", 0.3))
     precise_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_PRECISE_TEMPERATURE", 0.15))
     top_p: float = Field(default_factory=lambda: _env_float("AMIGO_TOP_P", 0.95))
@@ -253,12 +248,6 @@ class ModelSpec(BaseModel):
 
 
 SETTINGS = AgentSettings()
-
-_internet_status_cache: dict[str, Any] = {
-    "status": "Connected (Online)",
-    "online": True,
-    "timestamp": 0.0,
-}
 
 _RE_THINK_OPEN = re.compile(r"<think>", flags=re.IGNORECASE)
 _RE_THINK_CLOSE = re.compile(r"</think>", flags=re.IGNORECASE)
@@ -284,7 +273,7 @@ _STATIC_VOICE_SYSTEM_PROMPT = (
     "- Never mention internal tool names, function names, commands with underscores, or system schemas in your responses; speak naturally.\n"
     "- Never deflect with multi-choice question menus. Answer directly with what you know.\n"
     "- Never claim you opened, launched, changed, or executed an OS/file/app action unless a tool actually ran and reported that result.\n"
-    "- Never invent, guess, or repeat fabricated song lyrics, verbatim quotes, statistics, or unverified facts. If you do not know exact lyrics or facts with certainty, say honestly that you cannot verify them.\n"
+    "- Never invent, guess, or repeat fabricated song lyrics, verbatim quotes, statistics, or unverified facts. Never guess or fabricate personal details (degrees, qualifications, grades, ID numbers, phone numbers, or dates) unless explicitly stated in <native_memory> or [Retrieved Local Context]. If you do not know with certainty, say so honestly.\n"
     "- Only reference 'available documents' or 'in your files' if the user specifically asked about their personal files.\n"
     "- For riddles, physics puzzles, and logical word problems, reason carefully through physical space, geometry, and real-world mechanics before giving the direct answer.\n"
     "- Resolve pronouns ('it', 'that', 'they', 'he', 'she', 'there') and follow-up questions naturally from conversation history and active environment state."
@@ -294,19 +283,6 @@ _STATIC_VOICE_SYSTEM_PROMPT = (
 def get_static_system_prompt() -> str:
     """Conversational assistant system prompt for natural speech and text responses."""
     return _STATIC_VOICE_SYSTEM_PROMPT
-
-
-def _get_internet_status() -> tuple[str, bool]:
-    now = time.time()
-    with _internet_cache_lock:
-        if now - float(_internet_status_cache["timestamp"]) <= SETTINGS.internet_cache_ttl:
-            return str(_internet_status_cache["status"]), bool(_internet_status_cache["online"])
-        online = is_internet_connected()
-        status = "Connected (Online)" if online else "Disconnected (Offline)"
-        _internet_status_cache["status"] = status
-        _internet_status_cache["online"] = online
-        _internet_status_cache["timestamp"] = time.time()
-    return status, online
 
 
 def _day_period(hour: int) -> str:
@@ -480,7 +456,7 @@ def build_turn_runtime_context(
                 q_clean,
                 conversation_history=conversation_history,
                 max_facts=SETTINGS.native_memory_max_facts,
-                max_recalled=SETTINGS.native_memory_max_recalled,
+                max_recalled=0 if doc_context else SETTINGS.native_memory_max_recalled,
                 max_chars=SETTINGS.native_memory_max_chars,
             )
             if native_mem:
@@ -609,7 +585,7 @@ def _build_ai_messages(
 
     history_slice: list[dict[str, Any]] = []
     if use_memory:
-        history_count = SETTINGS.voice_history_turns if is_voice else SETTINGS.text_history_turns
+        history_count = 2 if doc_context else (SETTINGS.voice_history_turns if is_voice else SETTINGS.text_history_turns)
         raw_history = (
             conversation_history
             if conversation_history is not None
@@ -627,9 +603,10 @@ def _build_ai_messages(
     )
     if doc_context:
         mode_tag = (
-            "[Mode: Document Analysis | Answer the question directly and concisely using ONLY the document that matches the user's specific request. "
+            "[Mode: Document Analysis | Base your answer STRICTLY on [Retrieved Local Context]. "
+            "Never invent or carry over unverified guesses (such as degrees, dates, or IDs) from earlier chat turns. "
             "If multiple documents are provided in the context, focus strictly on the document relevant to the inquiry and ignore irrelevant files. "
-            "Do NOT include unrelated numbers, IDs, or details from other files.]"
+            "If the answer is not present in [Retrieved Local Context], say clearly that the document does not state it.]"
         )
     else:
         mode_tag = "[Mode: Voice | Output: Direct Spoken Answer]" if is_voice else "[Mode: Text | Output: Direct Formatted Answer]"
@@ -823,13 +800,8 @@ def _get_llm_config() -> dict[str, Any]:
             "n_ubatch": _env_int("AMIGO_LLM_N_UBATCH", 256),
             "n_gpu_layers": n_gpu_layers,
             "use_mmap": _env_bool("AMIGO_LLM_USE_MMAP", True),
-            "logits_all": False,
-            "embedding": False,
-            "offload_kqv": gpu_active,
             "flash_attn": gpu_active,
             "type_k": 8 if gpu_active else 0,
-            "type_v": 8 if gpu_active else 0,
-            "numa": False,
         }
     return _LLM_CONFIG
 
@@ -1226,9 +1198,6 @@ class _PrismLlamaServerClient:
             raise RuntimeError(f"llama-server error {resp.status_code}: {resp.text[:400]}")
         return resp.json()
 
-    def reset(self) -> None:
-        return None
-
     def close(self) -> None:
         proc = getattr(self, "_proc", None)
         if proc is not None and proc.poll() is None:
@@ -1328,7 +1297,7 @@ def init_local_llm(force_reload: bool = False):
                 "n_ubatch": config["n_ubatch"],
                 "flash_attn": config["flash_attn"],
                 "use_mmap": config["use_mmap"],
-                "type_k": config.get("type_k", 2 if config["offload_kqv"] else 0),
+                "type_k": config.get("type_k", 0),
                 "mmproj_path": getattr(active_spec, "mmproj_path", ""),
                 "n_parallel": config["n_parallel"],
             }
@@ -1546,16 +1515,6 @@ def _is_context_overflow_error(exc: Exception) -> bool:
     return bool(_RE_CTX_OVERFLOW.search(str(exc)))
 
 
-def _safe_reset_llm(llm) -> None:
-    if llm is None:
-        return
-    try:
-        if hasattr(llm, "reset"):
-            llm.reset()
-    except Exception as exc:
-        logger.debug("[LLM Reset] Ignored reset exception: %s", exc)
-
-
 def _format_openai_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for tc in tool_calls:
@@ -1654,7 +1613,6 @@ def query_local_llm(
             try:
                 res = active_llm.create_chat_completion(**kwargs, stream=False)
             except Exception as e:
-                _safe_reset_llm(active_llm)
                 if _is_context_overflow_error(e):
                     kwargs["messages"] = _shrink_messages_for_context(kwargs["messages"])
                     if kwargs.get("max_tokens", 0) > 128:
@@ -1682,7 +1640,6 @@ def query_local_llm(
         return (sanitize_for_tts(clean) or clean) if sanitize else clean
     except Exception as e:
         logger.error("[LLM Query Error]: %s", e)
-        _safe_reset_llm(_local_llm_instance)
         if raise_on_error:
             raise
         return ""
@@ -1780,7 +1737,6 @@ def query_local_llm_stream(
                     interruption_event=interruption_event,
                 )
             except Exception as e:
-                _safe_reset_llm(active_llm)
                 if _is_context_overflow_error(e):
                     shrunk_messages = _shrink_messages_for_context(prepared_messages)
                     yield from _iter_stream_chunks(
@@ -1801,7 +1757,6 @@ def query_local_llm_stream(
                 _inference_lock.release()
     except Exception as e:
         logger.error("[LLM Stream Init Error]: %s", e)
-        _safe_reset_llm(_local_llm_instance)
         return
 
 
@@ -2012,12 +1967,6 @@ def add_to_memory(
 
 
 # ── Backward-Compatibility Forwarders ──────────────────────────
-
-def parse_user_intent_fast(query: str):
-    from amigo.utils.tool_registry import parse_user_intent_fast as _fn
-
-    return _fn(query)
-
 
 def get_agent_actions(query: str, conversation_history: list | None = None):
     from amigo.utils.tool_registry import get_agent_actions as _fn

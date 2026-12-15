@@ -1,8 +1,9 @@
 """
 RAG Background Indexer for Amigo Voice Assistant.
 Crawls user directories, deduplicates symlinked/OneDrive/nested paths via canonical resolution,
-indexes new/modified files into the single-file Memvid memory capsule, cleans up deleted files
-and folders, and watches directories in real time on a background thread.
+indexes new/modified files into the isolated Memvid documents capsule, tracks zero-text/scanned
+files separately for automatic OCR retry, cleans up deleted files and folders, and watches
+directories in real time on a background thread.
 """
 
 from __future__ import annotations
@@ -88,6 +89,7 @@ except Exception:
 
 _RAG_DATA_DIR = _env_str("AMIGO_RAG_DATA_DIR", os.path.join(_PROJECT_ROOT, "rag_data"))
 FILE_HASHES_PATH = _env_str("AMIGO_FILE_HASHES_PATH", os.path.join(_RAG_DATA_DIR, "file_hashes.json"))
+FAILED_FILES_PATH = _env_str("AMIGO_FAILED_FILES_PATH", os.path.join(_RAG_DATA_DIR, "failed_files.json"))
 
 DEFAULT_SCAN_DIRS = [
     os.path.join(_HOME, "Documents"),
@@ -222,6 +224,7 @@ class RAGIndexer:
     def __init__(self, rag_engine=None):
         self._rag = rag_engine
         self._file_hashes: dict[str, str] = {}
+        self._failed_files: dict[str, dict[str, Any]] = {}
         self._hash_lock = threading.RLock()
         self._file_op_lock = threading.RLock()
         self._index_lock = threading.Lock()
@@ -243,6 +246,7 @@ class RAGIndexer:
             "files_indexed": 0,
             "files_skipped": 0,
             "files_errors": 0,
+            "files_failed_extraction": 0,
             "files_total": 0,
             "files_processed": 0,
             "files_left": 0,
@@ -254,6 +258,7 @@ class RAGIndexer:
             "is_indexing": False,
         }
         self._load_hashes()
+        self._load_failed_files()
 
     def _get_hashes_path(self) -> str:
         if self._rag and getattr(self._rag, "RAG_DATA_DIR", None):
@@ -262,6 +267,22 @@ class RAGIndexer:
                 return env_override
             return os.path.join(self._rag.RAG_DATA_DIR, "file_hashes.json")
         return FILE_HASHES_PATH
+
+    def _get_failed_files_path(self) -> str:
+        if self._rag and getattr(self._rag, "RAG_DATA_DIR", None):
+            env_override = os.getenv("AMIGO_FAILED_FILES_PATH", "").strip()
+            if env_override:
+                return env_override
+            return os.path.join(self._rag.RAG_DATA_DIR, "failed_files.json")
+        return FAILED_FILES_PATH
+
+    def _is_ocr_available(self) -> bool:
+        if self._rag and callable(getattr(self._rag, "is_ocr_available", None)):
+            try:
+                return bool(self._rag.is_ocr_available())
+            except Exception:
+                return False
+        return False
 
     def _get_rag_limits(self) -> tuple[set[str], int, int]:
         exts = (
@@ -275,6 +296,21 @@ class RAGIndexer:
     def _update_stats(self, **updates: Any) -> None:
         with self._stats_lock:
             self._stats.update(updates)
+
+    def _write_json_atomic(self, target_path: str, payload: Any) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
+        tmp_path = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+            os.replace(tmp_path, target_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def _load_hashes(self) -> None:
         hashes_path = self._get_hashes_path()
@@ -297,23 +333,43 @@ class RAGIndexer:
     def _save_hashes(self) -> None:
         hashes_path = self._get_hashes_path()
         try:
-            os.makedirs(os.path.dirname(hashes_path), exist_ok=True)
             with self._hash_lock:
                 snapshot = dict(self._file_hashes)
-            tmp_path = f"{hashes_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            try:
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(snapshot, f)
-                    f.flush()
-                os.replace(tmp_path, hashes_path)
-            finally:
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
+            self._write_json_atomic(hashes_path, snapshot)
         except Exception as e:
             logger.debug("[Indexer] Hash save note: %s", e)
+
+    def _load_failed_files(self) -> None:
+        failed_path = self._get_failed_files_path()
+        loaded: dict[str, dict[str, Any]] = {}
+        if os.path.exists(failed_path):
+            try:
+                with open(failed_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if isinstance(k, str) and k.strip() and isinstance(v, dict):
+                            loaded[_path_key(k)] = dict(v)
+            except Exception as e:
+                logger.debug("[Indexer] Failed-files load note: %s", e)
+        with self._hash_lock:
+            self._failed_files = loaded
+        self._update_stats(files_failed_extraction=len(loaded))
+
+    def _save_failed_files(self) -> None:
+        failed_path = self._get_failed_files_path()
+        try:
+            with self._hash_lock:
+                snapshot = dict(self._failed_files)
+            self._write_json_atomic(failed_path, snapshot)
+            self._update_stats(files_failed_extraction=len(snapshot))
+        except Exception as e:
+            logger.debug("[Indexer] Failed-files save note: %s", e)
+
+    def get_failed_files(self) -> list[dict[str, Any]]:
+        """Return files that yielded zero extractable text (e.g., scanned PDFs needing OCR)."""
+        with self._hash_lock:
+            return [dict(v) for v in self._failed_files.values()]
 
     def _file_hash(self, filepath: str) -> str:
         try:
@@ -329,8 +385,17 @@ class RAGIndexer:
         current_hash = self._file_hash(filepath)
         if not current_hash:
             return False
+        ocr_now = self._is_ocr_available()
         with self._hash_lock:
-            return self._file_hashes.get(key) != current_hash
+            if self._file_hashes.get(key) == current_hash:
+                return False
+            # If the file previously failed extraction, skip only if unchanged AND OCR availability didn't improve
+            prev_fail = self._failed_files.get(key)
+            if prev_fail and prev_fail.get("hash") == current_hash:
+                prev_ocr = bool(prev_fail.get("ocr_available", False))
+                if not (ocr_now and not prev_ocr):
+                    return False
+            return True
 
     def get_scan_directories(self) -> list[str]:
         raw_dirs: list[str] = []
@@ -459,21 +524,27 @@ class RAGIndexer:
         errors = 0
         total = 0
         hashes_dirty = 0
+        failed_dirty = False
         prev_priority = _set_low_thread_priority()
 
         try:
             if not os.path.exists(self._get_hashes_path()):
                 with self._hash_lock:
                     self._file_hashes.clear()
+            if not os.path.exists(self._get_failed_files_path()):
+                with self._hash_lock:
+                    self._failed_files.clear()
 
             if self._rag:
                 try:
                     stats = self._rag.get_index_stats()
                     if stats.get("documents", 0) == 0:
                         with self._hash_lock:
-                            if self._file_hashes:
-                                logger.warning("[Indexer] Memory store has 0 documents but hash cache exists; forcing re-index")
+                            if self._file_hashes or self._failed_files:
+                                logger.warning("[Indexer] Document store has 0 chunks; resetting caches and rebuilding from scratch")
                                 self._file_hashes.clear()
+                                self._failed_files.clear()
+                                failed_dirty = True
                         force = True
                 except Exception:
                     pass
@@ -487,6 +558,16 @@ class RAGIndexer:
             # Batch-remove deleted files with a single commit at the end
             with self._hash_lock:
                 tracked_keys = list(self._file_hashes.keys())
+                failed_keys = list(self._failed_files.keys())
+
+            for fk in failed_keys:
+                rec = self._failed_files.get(fk) or {}
+                fpath = str(rec.get("path") or fk)
+                if not os.path.exists(fpath):
+                    with self._hash_lock:
+                        self._failed_files.pop(fk, None)
+                    failed_dirty = True
+
             deleted = [fp for fp in tracked_keys if not os.path.exists(fp)]
             removed_any = False
             if deleted:
@@ -512,6 +593,8 @@ class RAGIndexer:
                     progress_cb(0, total, 0, 0, "Discovered files...")
                 except Exception:
                     pass
+
+            ocr_avail = self._is_ocr_available()
 
             for i, filepath in enumerate(files):
                 if self._stop_event.is_set():
@@ -555,14 +638,31 @@ class RAGIndexer:
                         if fhash:
                             with self._hash_lock:
                                 self._file_hashes[fkey] = fhash
+                                if self._failed_files.pop(fkey, None) is not None:
+                                    failed_dirty = True
                             hashes_dirty += 1
                         self._update_stats(files_indexed=indexed)
                     else:
-                        logger.warning("[Indexer] No text indexed for %s (scanned/empty/unreadable?)", filepath)
+                        reason = (
+                            "no_text_extracted_even_with_ocr"
+                            if ocr_avail
+                            else "no_text_extracted_scanned_or_empty_install_ocr"
+                        )
+                        logger.warning("[Indexer] No text indexed for %s (%s)", filepath, reason)
+                        # NEVER hide failed/scanned files inside _file_hashes; track separately
+                        # so they automatically retry if OCR is installed or the file changes.
                         if fhash and os.path.exists(filepath):
                             with self._hash_lock:
-                                self._file_hashes[fkey] = fhash
-                            hashes_dirty += 1
+                                self._file_hashes.pop(fkey, None)
+                                self._failed_files[fkey] = {
+                                    "path": filepath,
+                                    "filename": fname,
+                                    "hash": fhash,
+                                    "reason": reason,
+                                    "ocr_available": ocr_avail,
+                                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                }
+                            failed_dirty = True
                         skipped += 1
                         self._update_stats(files_skipped=skipped)
                 except Exception as e:
@@ -573,6 +673,9 @@ class RAGIndexer:
                 if hashes_dirty >= _HASH_FLUSH_EVERY:
                     self._save_hashes()
                     hashes_dirty = 0
+                if failed_dirty and (processed_so_far % _HASH_FLUSH_EVERY == 0):
+                    self._save_failed_files()
+                    failed_dirty = False
 
                 if progress_cb:
                     try:
@@ -585,6 +688,8 @@ class RAGIndexer:
 
             if hashes_dirty > 0 or not os.path.exists(self._get_hashes_path()):
                 self._save_hashes()
+            if failed_dirty or not os.path.exists(self._get_failed_files_path()):
+                self._save_failed_files()
             if (indexed > 0 or removed_any) and self._rag and hasattr(self._rag, "clear_search_cache"):
                 try:
                     self._rag.clear_search_cache()
@@ -605,12 +710,15 @@ class RAGIndexer:
             status_prefix = "Stopped" if stopped_early else "Complete"
             with self._index_lock:
                 self._is_indexing = False
+            with self._hash_lock:
+                failed_count = len(self._failed_files)
             self._update_stats(
                 is_indexing=False,
                 files_processed=total_processed,
                 files_indexed=indexed,
                 files_skipped=skipped,
                 files_errors=errors,
+                files_failed_extraction=failed_count,
                 files_left=files_left,
                 progress_percent=final_pct,
                 current_file="",
@@ -619,8 +727,8 @@ class RAGIndexer:
                 last_duration_seconds=duration,
             )
             logger.info(
-                "[Indexer] %s: %d indexed, %d skipped, %d errors in %.1fs",
-                status_prefix, indexed, skipped, errors, duration,
+                "[Indexer] %s: %d indexed, %d skipped, %d errors, %d zero-text in %.1fs",
+                status_prefix, indexed, skipped, errors, failed_count, duration,
             )
 
         return self.get_status()
@@ -634,19 +742,36 @@ class RAGIndexer:
         canonical = _canonical_path(filepath)
         if not os.path.isfile(canonical) or not _is_file_readable(canonical):
             return False
+        fkey = _path_key(canonical)
         with self._file_op_lock:
             ok = bool(self._rag.index_document(canonical))
+            fhash = self._file_hash(canonical)
             if ok:
-                fhash = self._file_hash(canonical)
                 if fhash:
                     with self._hash_lock:
-                        self._file_hashes[_path_key(canonical)] = fhash
+                        self._file_hashes[fkey] = fhash
+                        had_fail = self._failed_files.pop(fkey, None) is not None
                     self._save_hashes()
+                    if had_fail:
+                        self._save_failed_files()
                 if hasattr(self._rag, "clear_search_cache"):
                     try:
                         self._rag.clear_search_cache()
                     except Exception:
                         pass
+            elif fhash:
+                ocr_avail = self._is_ocr_available()
+                with self._hash_lock:
+                    self._file_hashes.pop(fkey, None)
+                    self._failed_files[fkey] = {
+                        "path": canonical,
+                        "filename": os.path.basename(canonical),
+                        "hash": fhash,
+                        "reason": "no_text_extracted_even_with_ocr" if ocr_avail else "no_text_extracted_scanned_or_empty_install_ocr",
+                        "ocr_available": ocr_avail,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    }
+                self._save_failed_files()
             return ok
 
     def _should_watch_path(self, filepath: str) -> bool:
@@ -686,10 +811,12 @@ class RAGIndexer:
             return
 
         if op == "delete":
-            # Allow deleting any tracked file or tracked children of a deleted/renamed folder
             with self._hash_lock:
-                is_tracked_file = key in self._file_hashes
-                child_keys = [k for k in self._file_hashes if _is_same_or_inside(k, key) and k != key]
+                is_tracked_file = key in self._file_hashes or key in self._failed_files
+                child_keys = [
+                    k for k in (set(self._file_hashes) | set(self._failed_files))
+                    if _is_same_or_inside(k, key) and k != key
+                ]
             if child_keys:
                 due = time.monotonic() + debounce_seconds
                 with self._watch_lock:
@@ -712,7 +839,10 @@ class RAGIndexer:
         except Exception:
             return
         with self._hash_lock:
-            affected = [k for k in self._file_hashes if _is_same_or_inside(k, dir_key)]
+            affected = [
+                k for k in (set(self._file_hashes) | set(self._failed_files))
+                if _is_same_or_inside(k, dir_key)
+            ]
         if not affected:
             return
         due = time.monotonic() + debounce_seconds
@@ -725,7 +855,6 @@ class RAGIndexer:
             self._rescan_due = max(self._rescan_due, time.monotonic() + delay_seconds)
 
     def _process_watch_queue_once(self) -> int:
-        # Defer real-time mutations while full_index() or TTS playback is actively running
         if self._is_indexing or _is_tts_speaking():
             return 0
 
@@ -751,6 +880,7 @@ class RAGIndexer:
         _, min_size, max_size = self._get_rag_limits()
         deleted_any = False
         hashes_changed = False
+        failed_changed = False
 
         for key, op, path, retries in ready:
             if self._stop_event.is_set() or not self._rag:
@@ -759,6 +889,9 @@ class RAGIndexer:
                 if op == "delete" or not os.path.exists(path):
                     with self._hash_lock:
                         was_tracked = key in self._file_hashes
+                        was_failed = self._failed_files.pop(key, None) is not None
+                    if was_failed:
+                        failed_changed = True
                     if was_tracked:
                         with self._file_op_lock:
                             self._rag.remove_document(path, commit_changes=False)
@@ -801,11 +934,12 @@ class RAGIndexer:
                         pass
         if hashes_changed:
             self._save_hashes()
+        if failed_changed:
+            self._save_failed_files()
 
         return processed
 
     def _start_realtime_watcher(self) -> None:
-        # Prevent duplicate watcher startup
         if self._watcher_observer is not None or any(t.is_alive() for t in self._watcher_threads):
             return
 
@@ -813,7 +947,6 @@ class RAGIndexer:
         if not dirs:
             return
 
-        # 1. Worker thread draining debounced file events
         def _debounce_worker():
             while not self._stop_event.is_set():
                 try:
@@ -826,7 +959,6 @@ class RAGIndexer:
         worker.start()
         self._watcher_threads.append(worker)
 
-        # 2. Prefer watchdog when installed
         try:
             from watchdog.events import FileSystemEventHandler
             from watchdog.observers import Observer
@@ -876,7 +1008,6 @@ class RAGIndexer:
         except Exception as e:
             logger.debug("[Indexer:Watch] Watchdog init failed (%s); falling back.", e)
 
-        # 3. Native Windows ReadDirectoryChangesW fallback (64-bit safe, zero external deps)
         if os.name == "nt":
             try:
                 import ctypes
@@ -891,7 +1022,6 @@ class RAGIndexer:
                 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
                 ERROR_OPERATION_ABORTED = 995
                 ERROR_NOTIFY_ENUM_DIR = 1022
-                # FILE_NAME | DIR_NAME | SIZE | LAST_WRITE
                 NOTIFY_FLAGS = 0x00000001 | 0x00000002 | 0x00000008 | 0x00000010
 
                 class _FILE_NOTIFY_INFO(ctypes.Structure):
@@ -937,7 +1067,6 @@ class RAGIndexer:
                             if not ok:
                                 err = ctypes.get_last_error()
                                 if err == ERROR_NOTIFY_ENUM_DIR:
-                                    # Buffer overflow during burst file changes: rescan and keep watching
                                     self._schedule_rescan(delay_seconds=3.0)
                                     continue
                                 if err != ERROR_OPERATION_ABORTED and not self._stop_event.is_set():
@@ -945,7 +1074,6 @@ class RAGIndexer:
                                 break
 
                             if bytes_ret.value == 0:
-                                # Zero bytes on success also signals kernel notification buffer overflow
                                 self._schedule_rescan(delay_seconds=3.0)
                                 continue
 
@@ -957,9 +1085,9 @@ class RAGIndexer:
                                 name_addr = ctypes.addressof(info) + _FILE_NOTIFY_INFO.FileName.offset
                                 rel_path = ctypes.wstring_at(name_addr, name_len)
                                 full_path = os.path.join(directory, rel_path)
-                                if info.Action in (2, 4):  # REMOVED, RENAMED_OLD_NAME
+                                if info.Action in (2, 4):
                                     self._enqueue_watch_event("delete", full_path)
-                                else:  # ADDED, MODIFIED, RENAMED_NEW_NAME
+                                else:
                                     if os.path.isdir(full_path):
                                         self._schedule_rescan(delay_seconds=2.5)
                                     else:
@@ -1021,8 +1149,6 @@ class RAGIndexer:
                 pass
             self._watcher_observer = None
 
-        # Cancel pending synchronous ReadDirectoryChangesW calls without closing handles here;
-        # each watcher thread closes its own handle once in its finally block.
         if os.name == "nt":
             with self._win32_handles_lock:
                 handles_snapshot = list(self._win32_handles)
@@ -1049,7 +1175,10 @@ class RAGIndexer:
     def get_status(self) -> dict:
         with self._stats_lock:
             snap = dict(self._stats)
+        with self._hash_lock:
+            snap["files_failed_extraction"] = len(self._failed_files)
         snap["is_indexing"] = self._is_indexing
+        snap["ocr_available"] = self._is_ocr_available()
         snap["watcher_active"] = self._watcher_backend in ("watchdog", "win32")
         snap["watcher_backend"] = self._watcher_backend
         return snap

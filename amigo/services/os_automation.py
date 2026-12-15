@@ -1111,19 +1111,3 @@ except Exception as _settings_err:
 
     def reload_catalog():
         return 0
-
-# --------------------------------------------------------------------------- #
-# Screen Pen Integration Forwarders
-# --------------------------------------------------------------------------- #
-try:
-    from amigo.services.screen_pen import (
-        screen_pen_annotate,
-        PEN_TOOL_DEFINITION,
-    )
-except Exception as _pen_err:
-    log.warning("Screen pen overlay unavailable: %s", _pen_err)
-
-    def screen_pen_annotate(*args, **kwargs):
-        return {"status": "error", "code": "PEN_UNAVAILABLE"}
-
-    PEN_TOOL_DEFINITION = {}  # type: ignore

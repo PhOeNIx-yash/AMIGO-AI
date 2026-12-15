@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1797260579.8862092,
-  "last_calendar_check": 1797260579.8862092,
-  "last_system_check": 1797260886.351674,
+  "last_weather_check": 1797336255.8012233,
+  "last_calendar_check": 1797336255.8012233,
+  "last_system_check": 1797336743.2198687,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797258288.9656658,
-  "active_window_start": 1797260886.351886,
-  "current_window_title": "New chat - Claude and 2 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1797336255.8012233,
+  "active_window_start": 1797336743.2199152,
+  "current_window_title": "",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -265,6 +265,53 @@
       },
       "count": 14,
       "common_action": "stop_speaking"
+    },
+    "0_22": {
+      "actions": {
+        "chat": 4
+      },
+      "count": 4,
+      "common_action": "chat"
+    },
+    "1_13": {
+      "actions": {
+        "show_images": 1,
+        "chat": 1,
+        "find_file": 1,
+        "document_qa": 2,
+        "stop_speaking": 2
+      },
+      "count": 7,
+      "common_action": "document_qa"
+    },
+    "1_14": {
+      "actions": {
+        "stop_speaking": 1,
+        "chat": 3,
+        "document_qa": 2
+      },
+      "count": 6,
+      "common_action": "chat"
+    },
+    "1_15": {
+      "actions": {
+        "system_status": 1,
+        "chat": 5,
+        "change_setting": 1,
+        "web_search": 1
+      },
+      "count": 8,
+      "common_action": "chat"
+    },
+    "1_17": {
+      "actions": {
+        "read_screen": 2,
+        "media_control": 1,
+        "chat": 3,
+        "find_file": 1
+      },
+      "count": 7,
+      "common_action": "chat"
     }
   },
   "dismissed_suggestions": [],

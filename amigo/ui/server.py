@@ -101,7 +101,6 @@ import amigo.core.rag_engine as rag_engine
 import amigo.utils.tool_registry as tool_registry
 from amigo.core.llm_agent import (
     _cleanup_llm_model,
-    _get_internet_status,
     _strip_reasoning,
     add_to_memory,
     clear_conversations_memory,
@@ -133,6 +132,7 @@ from amigo.core.reminder_timer import (
 from amigo.services.os_automation import next_track, play_pause_media, prev_track, set_volume
 from amigo.services.weather import get_weather_data
 from amigo.utils.common import env_int as _env_int, safe_int as _safe_int
+from amigo.utils.network_utils import is_internet_connected
 from amigo.utils.tool_registry import (
     UI_TOOL_HANDLERS,
     execute_tool,
@@ -1319,7 +1319,7 @@ def get_system_stats():
         cpu = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory()
         battery = psutil.sensors_battery()
-        _, online = _get_internet_status()
+        online = is_internet_connected()
         return jsonify({
             "cpu": round(cpu, 1),
             "ram": round(mem.percent, 1),

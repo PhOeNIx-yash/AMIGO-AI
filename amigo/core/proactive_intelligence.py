@@ -389,17 +389,13 @@ class ProactiveIntelligence:
         except Exception:
             pass
 
-        # Foreground app, window title & browser URL
+        # Foreground window title
         app_name = ""
         window_title = ""
         browser_url = ""
         try:
-            from amigo.services import hands
-            front_res = hands.front()
-            if front_res.get("ok"):
-                app_name = str(front_res.get("app") or "").strip()
-                window_title = str(front_res.get("title") or "").strip()
-                browser_url = str(front_res.get("url") or "").strip()
+            from amigo.services.screen_vision import get_active_window_title
+            window_title = get_active_window_title()
         except Exception:
             pass
 
