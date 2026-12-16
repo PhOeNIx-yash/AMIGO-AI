@@ -174,6 +174,9 @@ _llm_lock = threading.Lock()
 _CONFIG_LOCK = threading.Lock()
 _screen_state_lock = threading.Lock()
 _mode_lock = threading.Lock()
+_priority_lock = threading.Lock()
+_interactive_waiters: int = 0
+_last_interactive_end: float = 0.0
 
 
 # ── Typed Configuration Models (Pydantic v2) ───────────────────
@@ -231,6 +234,7 @@ class AgentSettings(BaseModel):
     min_p: float = Field(default_factory=lambda: _env_float("AMIGO_MIN_P", 0.05))
     repeat_penalty: float = Field(default_factory=lambda: _env_float("AMIGO_REPEAT_PENALTY", 1.15))
     context_shrink_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_CONTEXT_SHRINK_MAX_CHARS", 0))
+    background_idle_cooldown: float = Field(default_factory=lambda: _env_float("AMIGO_BG_IDLE_COOLDOWN", 4.5))
     stop_tokens: tuple[str, ...] = Field(default_factory=lambda: _env_tuple("AMIGO_STOP_TOKENS", _DEFAULT_STOP_TOKENS))
 
 
@@ -248,6 +252,13 @@ class ModelSpec(BaseModel):
 
 
 SETTINGS = AgentSettings()
+
+
+def _background_allowed() -> bool:
+    with _priority_lock:
+        if _interactive_waiters > 0:
+            return False
+        return (time.monotonic() - _last_interactive_end) >= SETTINGS.background_idle_cooldown
 
 _RE_THINK_OPEN = re.compile(r"<think>", flags=re.IGNORECASE)
 _RE_THINK_CLOSE = re.compile(r"</think>", flags=re.IGNORECASE)
@@ -762,17 +773,33 @@ def _get_physical_cores() -> int:
 
 def _detect_gpu_backend() -> str:
     """Detect available hardware acceleration backend across Windows, Linux, and macOS."""
-    llama_dir = os.environ.get("LLAMA_CPP_LIB_PATH") or os.path.join(str(_PROJECT_ROOT), "amigo", "lib", "llama")
+    probe_dirs: list[str] = []
+    for candidate in (
+        os.environ.get("LLAMA_CPP_LIB_PATH", ""),
+        os.path.join(str(_PROJECT_ROOT), "amigo", "lib", "llama"),
+    ):
+        if candidate and os.path.isdir(candidate) and candidate not in probe_dirs:
+            probe_dirs.append(candidate)
+
+    try:
+        exe_dir = os.path.dirname(_find_llama_server_exe())
+        if exe_dir and os.path.isdir(exe_dir) and exe_dir not in probe_dirs:
+            probe_dirs.append(exe_dir)
+    except FileNotFoundError:
+        pass
+
     backend_probes = (
         ("CUDA", ("ggml-cuda.dll", "libggml-cuda.so")),
         ("Metal", ("libggml-metal.dylib",)),
         ("Vulkan", ("ggml-vulkan.dll", "libggml-vulkan.so")),
     )
     for label, files in backend_probes:
-        if any(os.path.isfile(os.path.join(llama_dir, f)) for f in files):
+        if any(os.path.isfile(os.path.join(d, f)) for d in probe_dirs for f in files):
             return label
     if sys.platform == "darwin":
         return "Metal"
+    if shutil.which("nvidia-smi"):
+        return "CUDA"
     return "CPU"
 
 
@@ -791,13 +818,14 @@ def _get_llm_config() -> dict[str, Any]:
         default_threads = min(4, max(2, cores // 2)) if has_gpu else max(1, cores - 1)
         n_gpu_layers = _env_int("AMIGO_LLM_N_GPU_LAYERS", -1 if has_gpu else 0)
         gpu_active = has_gpu and n_gpu_layers != 0
+        default_parallel = 3 if gpu_active else 1
         _LLM_CONFIG = {
             "n_ctx": _env_int("AMIGO_LLM_N_CTX", 8192),
-            "n_parallel": max(1, _env_int("AMIGO_LLM_PARALLEL", 1)),
+            "n_parallel": max(1, _env_int("AMIGO_LLM_PARALLEL", default_parallel)),
             "n_threads": _env_int("AMIGO_LLM_N_THREADS", default_threads),
             "n_threads_batch": _env_int("AMIGO_LLM_N_THREADS_BATCH", cores),
-            "n_batch": _env_int("AMIGO_LLM_N_BATCH", 512),
-            "n_ubatch": _env_int("AMIGO_LLM_N_UBATCH", 256),
+            "n_batch": _env_int("AMIGO_LLM_N_BATCH", 1024 if gpu_active else 512),
+            "n_ubatch": _env_int("AMIGO_LLM_N_UBATCH", 512 if gpu_active else 256),
             "n_gpu_layers": n_gpu_layers,
             "use_mmap": _env_bool("AMIGO_LLM_USE_MMAP", True),
             "flash_attn": gpu_active,
@@ -930,7 +958,7 @@ class _SSEStreamWrapper:
 
     def __iter__(self) -> Generator[dict[str, Any], None, None]:
         try:
-            for raw_line in self._resp.iter_lines(decode_unicode=True):
+            for raw_line in self._resp.iter_lines(chunk_size=64, decode_unicode=True):
                 if not raw_line or not raw_line.startswith("data:"):
                     continue
                 payload = raw_line[5:].strip()
@@ -1065,6 +1093,8 @@ class _PrismLlamaServerClient:
         self._session = requests.Session()
         self._log_path = os.path.join(tempfile.gettempdir(), f"amigo_llama_server_{self.port}.log")
         self._log_fh = open(self._log_path, "w", encoding="utf-8", errors="replace")
+        self.n_parallel = max(1, int(n_parallel))
+        total_ctx = int(n_ctx) * self.n_parallel
 
         try:
             use_mtp = _should_use_mtp(model_path)
@@ -1073,14 +1103,15 @@ class _PrismLlamaServerClient:
                 "-m", model_path,
                 "--host", host,
                 "--port", str(self.port),
-                "-c", str(n_ctx),
-                "-np", str(max(1, int(n_parallel))),
+                "-c", str(total_ctx),
+                "-np", str(self.n_parallel),
                 "-t", str(n_threads),
                 "-tb", str(n_threads_batch),
                 "-b", str(n_batch),
                 "-ub", str(n_ubatch),
                 "-ngl", "all" if n_gpu_layers < 0 else str(n_gpu_layers),
                 "-fa", "on" if flash_attn else "off",
+                "--jinja",
                 "--no-webui",
             ]
             if n_gpu_layers != 0 and type_k in (2, 8):
@@ -1154,6 +1185,8 @@ class _PrismLlamaServerClient:
         response_format: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        id_slot: int | None = None,
+        cache_prompt: bool = True,
         **_,
     ) -> dict[str, Any] | _SSEStreamWrapper:
         payload: dict[str, Any] = {
@@ -1164,8 +1197,11 @@ class _PrismLlamaServerClient:
             "min_p": min_p,
             "repeat_penalty": repeat_penalty,
             "stream": bool(stream),
+            "cache_prompt": bool(cache_prompt),
             "chat_template_kwargs": {"enable_thinking": bool(self.enable_thinking)},
         }
+        if id_slot is not None and self.n_parallel > 1:
+            payload["id_slot"] = int(id_slot) % self.n_parallel
         if stop:
             payload["stop"] = stop
         if response_format is not None:
@@ -1305,21 +1341,53 @@ def init_local_llm(force_reload: bool = False):
                 instance = _PrismLlamaServerClient(**server_kwargs)
                 device_label = "GPU offload" if server_kwargs["n_gpu_layers"] != 0 else "CPU"
                 logger.info(
-                    "[Local AI Engine] Initialized llama-server %s (%s, n_gpu_layers=%s, n_ctx=%s, port=%s)",
+                    "[Local AI Engine] Initialized llama-server %s (%s, n_gpu_layers=%s, n_ctx=%s, n_parallel=%s, port=%s)",
                     active_spec.name,
                     device_label,
                     server_kwargs["n_gpu_layers"],
                     server_kwargs["n_ctx"],
+                    server_kwargs["n_parallel"],
                     instance.port,
                 )
             except Exception as gpu_err:
                 if server_kwargs["n_gpu_layers"] == 0:
                     raise
-                logger.warning("[Local AI Engine] GPU load failed (%s), falling back to CPU", gpu_err)
-                server_kwargs["n_gpu_layers"] = 0
-                server_kwargs["flash_attn"] = False
-                server_kwargs["type_k"] = 0
-                instance = _PrismLlamaServerClient(**server_kwargs)
+                if server_kwargs["n_parallel"] > 1:
+                    logger.warning(
+                        "[Local AI Engine] GPU load failed with n_parallel=%s (%s); retrying on GPU with n_parallel=1",
+                        server_kwargs["n_parallel"],
+                        gpu_err,
+                    )
+                    server_kwargs["n_parallel"] = 1
+                    server_kwargs["n_batch"] = min(server_kwargs["n_batch"], 512)
+                    server_kwargs["n_ubatch"] = min(server_kwargs["n_ubatch"], 256)
+                    try:
+                        instance = _PrismLlamaServerClient(**server_kwargs)
+                        logger.info(
+                            "[Local AI Engine] Initialized llama-server %s (GPU offload, n_gpu_layers=%s, n_ctx=%s, n_parallel=1, port=%s)",
+                            active_spec.name,
+                            server_kwargs["n_gpu_layers"],
+                            server_kwargs["n_ctx"],
+                            instance.port,
+                        )
+                    except Exception as gpu_single_err:
+                        logger.warning("[Local AI Engine] GPU load failed (%s), falling back to CPU", gpu_single_err)
+                        server_kwargs["n_gpu_layers"] = 0
+                        server_kwargs["flash_attn"] = False
+                        server_kwargs["type_k"] = 0
+                        server_kwargs["n_parallel"] = 1
+                        server_kwargs["n_batch"] = 512
+                        server_kwargs["n_ubatch"] = 256
+                        instance = _PrismLlamaServerClient(**server_kwargs)
+                else:
+                    logger.warning("[Local AI Engine] GPU load failed (%s), falling back to CPU", gpu_err)
+                    server_kwargs["n_gpu_layers"] = 0
+                    server_kwargs["flash_attn"] = False
+                    server_kwargs["type_k"] = 0
+                    server_kwargs["n_parallel"] = 1
+                    server_kwargs["n_batch"] = 512
+                    server_kwargs["n_ubatch"] = 256
+                    instance = _PrismLlamaServerClient(**server_kwargs)
 
             with _inference_lock:
                 _applied_thinking_state = None
@@ -1337,7 +1405,7 @@ def init_local_llm(force_reload: bool = False):
 
 
 def warmup_router_prefix() -> float:
-    """Pre-evaluates the static native-agent prompt + core tools into KV cache."""
+    """Pre-evaluates both the static router prompt (slot 0) and chat prompt (slot 1) into KV cache."""
     from amigo.utils.tool_registry import get_core_openai_tools, get_native_agent_prompt
 
     t0 = time.perf_counter()
@@ -1353,10 +1421,18 @@ def warmup_router_prefix() -> float:
             tools=get_core_openai_tools(),
             tool_choice="auto",
         )
+        query_local_llm(
+            [{"role": "system", "content": get_static_system_prompt()}, {"role": "user", "content": "hi"}],
+            system_prompt="",
+            max_tokens=1,
+            temperature=0.0,
+            thinking=False,
+            sanitize=False,
+        )
     except Exception as e:
         logger.warning("[Local AI Engine] Prefix warm-up failed: %s", e)
     elapsed = time.perf_counter() - t0
-    logger.info("[Local AI Engine] Router prefix KV cache pre-warmed in %.2f s", elapsed)
+    logger.info("[Local AI Engine] Router & Chat KV caches pre-warmed in %.2f s", elapsed)
     return elapsed
 
 
@@ -1557,7 +1633,11 @@ def query_local_llm(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
 ) -> str:
+    global _interactive_waiters, _last_interactive_end
+
     if non_blocking:
+        if not _background_allowed():
+            return ""
         cur = _local_llm_instance
         if cur is None or not cur.is_alive():
             return ""
@@ -1567,6 +1647,9 @@ def query_local_llm(
             if raise_on_error:
                 raise RuntimeError(_model_load_error or "language model unavailable")
             return ""
+
+    # Pin each prompt family to its own KV-cache slot: 0=Router/Tools, 1=Chat, 2=Background
+    slot_id = 0 if tools is not None else (2 if non_blocking else 1)
 
     try:
         sampling = get_sampling_params()
@@ -1578,6 +1661,8 @@ def query_local_llm(
             "min_p": sampling["min_p"] if min_p is None else min_p,
             "repeat_penalty": sampling["repeat_penalty"] if repeat_penalty is None else repeat_penalty,
             "stop": STOP_TOKENS if stop is None else stop,
+            "id_slot": slot_id,
+            "cache_prompt": True,
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
@@ -1585,15 +1670,21 @@ def query_local_llm(
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice or "auto"
 
-        if non_blocking:
-            if not _inference_lock.acquire(blocking=False):
-                logger.debug("[LLM] Skipping non-blocking inference: lock is busy.")
-                return ""
-        else:
-            _inference_lock.acquire()
-        lock_held = True
-
+        lock_held = False
+        counted_interactive = False
         try:
+            if non_blocking:
+                if not _inference_lock.acquire(blocking=False):
+                    logger.debug("[LLM] Skipping non-blocking inference: lock is busy.")
+                    return ""
+                lock_held = True
+            else:
+                with _priority_lock:
+                    _interactive_waiters += 1
+                    counted_interactive = True
+                _inference_lock.acquire()
+                lock_held = True
+
             active_llm = _local_llm_instance
             if active_llm is None or not active_llm.is_alive():
                 if non_blocking:
@@ -1623,6 +1714,10 @@ def query_local_llm(
         finally:
             if lock_held:
                 _inference_lock.release()
+            if counted_interactive:
+                with _priority_lock:
+                    _interactive_waiters = max(0, _interactive_waiters - 1)
+                    _last_interactive_end = time.monotonic()
 
         if not isinstance(res, dict):
             raise TypeError("LLM returned stream for non-streaming query")
@@ -1630,7 +1725,10 @@ def query_local_llm(
         if not choices:
             return ""
         msg = choices[0].get("message") or {}
-        output = (msg.get("content") or "").strip()
+        reasoning = (msg.get("reasoning_content") or "").strip()
+        if reasoning:
+            _thread_local.last_thought = reasoning
+        output = (msg.get("content") or "").strip() or reasoning
         raw_tcs = msg.get("tool_calls")
         if isinstance(raw_tcs, list) and raw_tcs:
             tc_block = _format_openai_tool_calls(raw_tcs)
@@ -1666,6 +1764,8 @@ def _iter_stream_chunks(
             repeat_penalty=repeat_penalty,
             stop=STOP_TOKENS,
             stream=True,
+            id_slot=1,
+            cache_prompt=True,
         )
         if isinstance(stream_res, dict):
             raise TypeError("LLM returned non-stream response for streaming query")
@@ -1698,6 +1798,7 @@ def query_local_llm_stream(
     min_p: float | None = None,
     repeat_penalty: float | None = None,
 ) -> Generator[str, None, None]:
+    global _interactive_waiters, _last_interactive_end
     llm = init_local_llm()
     if not llm:
         return
@@ -1710,9 +1811,14 @@ def query_local_llm_stream(
         rep_pen = sampling["repeat_penalty"] if repeat_penalty is None else repeat_penalty
         prepared_messages = _prepare_chat_messages(system_prompt, prompt)
 
-        _inference_lock.acquire()
-        lock_held = True
+        lock_held = False
+        counted_interactive = False
         try:
+            with _priority_lock:
+                _interactive_waiters += 1
+                counted_interactive = True
+            _inference_lock.acquire()
+            lock_held = True
             active_llm = _local_llm_instance
             if active_llm is None or not active_llm.is_alive():
                 _inference_lock.release()
@@ -1755,6 +1861,10 @@ def query_local_llm_stream(
         finally:
             if lock_held:
                 _inference_lock.release()
+            if counted_interactive:
+                with _priority_lock:
+                    _interactive_waiters = max(0, _interactive_waiters - 1)
+                    _last_interactive_end = time.monotonic()
     except Exception as e:
         logger.error("[LLM Stream Init Error]: %s", e)
         return
@@ -1872,7 +1982,8 @@ def get_ai_response(
         sanitize=False,
     )
     response, thought = _strip_reasoning(response.strip(), fallback_to_thought=True)
-    _thread_local.last_thought = thought
+    if thought:
+        _thread_local.last_thought = thought
     return response.strip()
 
 

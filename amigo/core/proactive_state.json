@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1797339733.2265902,
-  "last_calendar_check": 1797339733.2265902,
-  "last_system_check": 1797340137.250985,
+  "last_weather_check": 1797412024.8556826,
+  "last_calendar_check": 1797412024.8556826,
+  "last_system_check": 1797412330.9276483,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797339856.2087283,
-  "active_window_start": 1797340137.2510426,
-  "current_window_title": "Amigo - Windows 11 Voice Assistant and 2 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1797409794.448923,
+  "active_window_start": 1797412147.1529386,
+  "current_window_title": "(108) \ud83d\udd34 IMMORTAL 3 SINGAPORE GRIND | VALORANT LIVE - YouTube and 2 more pages - Personal - Microsoft\u200b Edge",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -325,6 +325,30 @@
       },
       "count": 8,
       "common_action": "screen_act"
+    },
+    "1_22": {
+      "actions": {
+        "get_weather": 1,
+        "open_file": 2,
+        "web_search": 1,
+        "chat": 4,
+        "find_file": 1
+      },
+      "count": 9,
+      "common_action": "chat"
+    },
+    "2_14": {
+      "actions": {
+        "get_weather": 1,
+        "set_reminder": 1,
+        "clarification": 1,
+        "chat": 14,
+        "list_reminders": 2,
+        "stop_speaking": 1,
+        "web_search": 3
+      },
+      "count": 23,
+      "common_action": "chat"
     }
   },
   "dismissed_suggestions": [],

@@ -182,6 +182,7 @@ class EngineConfig:
     consolidate_max_tokens: int
     consolidate_retry_attempts: int
     consolidate_retry_delay: float
+    consolidate_idle_delay: float
     consolidate_max_existing_facts: int
     fact_dedup_jaccard: float
     assistant_name: str
@@ -236,9 +237,10 @@ class EngineConfig:
             tool_subject_guard_seconds=_read_env_float("AMIGO_TOOL_SUBJECT_GUARD_SECONDS", 12.0, floor=1.0),
             profile_max_facts=_read_env_int("AMIGO_PROFILE_MAX_FACTS", 20, floor=1),
             auto_consolidate_memory=_read_env_bool("AMIGO_AUTO_CONSOLIDATE_MEMORY", True),
-            consolidate_max_tokens=_read_env_int("AMIGO_CONSOLIDATE_MAX_TOKENS", 280, floor=64),
-            consolidate_retry_attempts=_read_env_int("AMIGO_CONSOLIDATE_RETRY_ATTEMPTS", 8, floor=1),
-            consolidate_retry_delay=_read_env_float("AMIGO_CONSOLIDATE_RETRY_DELAY", 0.75, floor=0.1),
+            consolidate_max_tokens=_read_env_int("AMIGO_CONSOLIDATE_MAX_TOKENS", 160, floor=64),
+            consolidate_retry_attempts=_read_env_int("AMIGO_CONSOLIDATE_RETRY_ATTEMPTS", 3, floor=1),
+            consolidate_retry_delay=_read_env_float("AMIGO_CONSOLIDATE_RETRY_DELAY", 1.5, floor=0.2),
+            consolidate_idle_delay=_read_env_float("AMIGO_CONSOLIDATE_IDLE_DELAY", 4.5, floor=0.5),
             consolidate_max_existing_facts=_read_env_int("AMIGO_CONSOLIDATE_MAX_EXISTING", 40, floor=5),
             fact_dedup_jaccard=_read_env_float("AMIGO_FACT_DEDUP_JACCARD", 0.86, floor=0.5),
             assistant_name=_read_env_str("AMIGO_ASSISTANT_NAME", "Amigo").lower(),
@@ -2535,21 +2537,37 @@ class InfiniteMemoryEngine:
             if item is None:
                 self._consolidation_q.task_done()
                 return
+
+            batch: list[tuple[int, str]] = [item]
+            while True:
+                try:
+                    nxt = self._consolidation_q.get(timeout=self.cfg.consolidate_idle_delay)
+                except queue.Empty:
+                    break
+                if nxt is None:
+                    for _ in batch:
+                        self._consolidation_q.task_done()
+                    self._consolidation_q.task_done()
+                    return
+                batch.append(nxt)
+
             try:
                 if not self._shutdown:
-                    gen, user_msg = item
                     with self._consolidation_lock:
-                        if gen != self._clear_generation:
-                            continue
-                    self.consolidate_turn_memory(
-                        user_msg,
-                        non_blocking=True,
-                        _expected_gen=gen,
-                    )
+                        cur_gen = self._clear_generation
+                    valid_msgs = [msg for gen, msg in batch if gen == cur_gen and msg.strip()]
+                    if valid_msgs:
+                        combined_msg = "\n".join(valid_msgs[-4:])[:900]
+                        self.consolidate_turn_memory(
+                            combined_msg,
+                            non_blocking=True,
+                            _expected_gen=cur_gen,
+                        )
             except Exception as exc:
                 logger.debug("[NativeMemory] Consolidation skipped: %s", exc)
             finally:
-                self._consolidation_q.task_done()
+                for _ in batch:
+                    self._consolidation_q.task_done()
 
     def consolidate_turn_memory(
         self,
@@ -2986,6 +3004,12 @@ class InfiniteMemoryEngine:
         with self._search_cache_lock:
             self._search_cache.clear()
 
+    def _invalidate_search_cache_for(self, affected: set[str]) -> None:
+        with self._search_cache_lock:
+            to_drop = [k for k in self._search_cache if affected.intersection(k[2])]
+            for k in to_drop:
+                self._search_cache.pop(k, None)
+
     def _invalidate_stats(self) -> None:
         with self._stats_lock:
             self._stats_cache = None
@@ -3219,7 +3243,7 @@ class InfiniteMemoryEngine:
             self.update_active_state("last_link", {"url": url, "title": clean_a[:80], "tool": tool})
 
         self.state.bump_state_version()
-        self.clear_search_cache()
+        self._invalidate_search_cache_for({CONVERSATIONS})
         self._bump_stat(CONVERSATIONS, 1)
 
         if settings.get("infinite_memory", True) and settings.get("persist_conversations", True):
@@ -3442,7 +3466,7 @@ class InfiniteMemoryEngine:
         self.hot_index.upsert(fact_id, USER_FACTS, clean, now_iso, record)
         self.state.bump_version()
         self._bump_stat(USER_FACTS, 1)
-        self.clear_search_cache()
+        self._invalidate_search_cache_for({USER_FACTS})
 
         if settings.get("infinite_memory", True) and settings.get("persist_facts", True):
             self.state.mark_dirty(self._submit_bg)
@@ -3857,6 +3881,7 @@ class InfiniteMemoryEngine:
         excl_ids: set[str],
         excl_msgs: set[str],
         merged: dict[str, dict[str, Any]],
+        max_frames: int | None = None,
     ) -> bool:
         if not disk_collections or not tantivy_queries:
             return False
@@ -3880,6 +3905,10 @@ class InfiniteMemoryEngine:
             uri = hit.get("uri")
             if uri:
                 need_uris.append(str(uri))
+
+        if max_frames is not None and len(candidate_hits) > max_frames:
+            candidate_hits = candidate_hits[:max_frames]
+            need_uris = [str(h["uri"]) for h in candidate_hits if h.get("uri")]
 
         frames, frame_miss = archive.fetch_frames_batch(need_uris)
         lock_missed = lock_missed or frame_miss
@@ -4075,7 +4104,12 @@ class InfiniteMemoryEngine:
             if tq_orig and tq_orig not in tantivy_queries:
                 tantivy_queries.append(tq_orig)
 
-        fetch_k = min(300, max(top_k * 25, 120)) if metadata_filter else min(120, max(top_k * 12, 60))
+        fetch_k = (
+            min(120, max(top_k * 10, 48))
+            if metadata_filter
+            else min(48, max(top_k * 5, 24))
+        )
+        frame_cap = None if metadata_filter else max(top_k * 4, 24)
         lock_missed = False
 
         if DOCUMENTS in target_collections:
@@ -4090,10 +4124,27 @@ class InfiniteMemoryEngine:
                 excl_ids=excl_ids,
                 excl_msgs=excl_msgs,
                 merged=merged,
+                max_frames=frame_cap,
             )
             lock_missed = lock_missed or doc_miss
 
-        mem_disk_cols = [c for c in target_collections if c in COLLECTION_TAGS and c != DOCUMENTS]
+        # USER_FACTS live completely in RAM (hot_index) once state is populated;
+        # CONVERSATIONS live completely in RAM until turn_counter exceeds hot_turn_window.
+        with self.state._lock:
+            has_cold_facts = len(self.state.facts) == 0 and USER_FACTS not in self.state.cleared_before
+            has_cold_conversations = (
+                self.state.turn_counter > len(self.state.hot_turns)
+                or (len(self.state.hot_turns) == 0 and CONVERSATIONS not in self.state.cleared_before)
+            )
+
+        mem_disk_cols = [
+            c
+            for c in target_collections
+            if c in COLLECTION_TAGS
+            and c != DOCUMENTS
+            and (c != USER_FACTS or has_cold_facts)
+            and (c != CONVERSATIONS or has_cold_conversations)
+        ]
         if mem_disk_cols:
             mem_miss = self._search_archive(
                 archive=self.archive,
@@ -4106,6 +4157,7 @@ class InfiniteMemoryEngine:
                 excl_ids=excl_ids,
                 excl_msgs=excl_msgs,
                 merged=merged,
+                max_frames=frame_cap,
             )
             lock_missed = lock_missed or mem_miss
 
@@ -4204,7 +4256,8 @@ class InfiniteMemoryEngine:
             _append_fact(f"- Location: {city}", f"user lives in {city}")
 
         cap = max_facts if max_facts is not None else self.cfg.profile_max_facts
-        for mem in self.list_user_memories()[:cap]:
+        all_memories = self.list_user_memories()
+        for mem in all_memories[:cap]:
             txt = str(mem.get("text") or "").strip()
             if txt:
                 _append_fact(f"- {txt}", txt)
@@ -4224,11 +4277,14 @@ class InfiniteMemoryEngine:
 
         recalled_conv_lines: list[str] = []
         q_clean = (query or "").strip()
-        if q_clean and not _is_trivial_utterance(q_clean):
+        need_fact_search = len(all_memories) > cap
+        need_conv_search = max_recalled > 0
+        if q_clean and not _is_trivial_utterance(q_clean) and (need_fact_search or need_conv_search):
+            target_cols = ([USER_FACTS] if need_fact_search else []) + ([CONVERSATIONS] if need_conv_search else [])
             hits = self.search(
                 q_clean,
-                target_collections=[USER_FACTS, CONVERSATIONS],
-                top_k=max(max_recalled + 4, 8),
+                target_collections=target_cols,
+                top_k=max(max_recalled + 2, 6),
                 query_type="memory",
                 conversation_history=history,
                 exclude_turn_ids=excl_ids,
@@ -4364,7 +4420,7 @@ class InfiniteMemoryEngine:
             res = self.search(
                 q_str,
                 target_collections=[DOCUMENTS],
-                top_k=max(top_k * 5, 30),
+                top_k=max(top_k * 2, 12),
                 query_type="document_qa",
                 metadata_filter=meta_flt,
                 conversation_history=history,
