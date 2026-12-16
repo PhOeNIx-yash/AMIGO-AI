@@ -58,7 +58,6 @@ from amigo.services.content_generator import (
     rewrite_clipboard as _tool_rewrite_clipboard,
     type_text as _tool_type_text,
 )
-from amigo.services.os_settings import open_setting
 from amigo.services.weather import get_weather_data
 from amigo.services.web_search import (
     clean_search_query,
@@ -1495,7 +1494,7 @@ def _tool_open_settings(params, query, spoken):
         return "", None, {"status": "closed"}
     target = section or "home"
     _broadcast_ui("open_settings", {"setting": target})
-    open_setting(target)
+    os_automation.open_setting(target)
     return "", None, {"status": "opened", "setting": target}
 
 
@@ -1508,8 +1507,7 @@ def _tool_change_setting(params, query, spoken):
     confirmed = bool(params.get("confirmed", False))
 
     try:
-        from amigo.services.os_settings import change_setting_structured
-        res = change_setting_structured(s, value=val, confirmed=confirmed)
+        res = os_automation.change_setting_structured(s, value=val, confirmed=confirmed)
         status = res.get("status")
         data = res.get("data") if isinstance(res.get("data"), dict) else {}
 
@@ -1548,8 +1546,7 @@ def _tool_get_setting(params, query, spoken):
     if not s:
         return _need("get_setting", ["setting"], status="missing_setting")
     try:
-        from amigo.services.os_settings import get_setting_structured
-        res = get_setting_structured(s)
+        res = os_automation.get_setting_structured(s)
         data = res.get("data") if isinstance(res.get("data"), dict) else {}
         return _emit_result(
             res,

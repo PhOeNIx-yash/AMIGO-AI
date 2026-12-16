@@ -28,8 +28,6 @@ from amigo.services.os_automation import (
     set_volume,
     get_system_status,
     get_system_media_info,
-)
-from amigo.services.os_settings import (
     change_setting,
     get_setting,
     toggle_setting,

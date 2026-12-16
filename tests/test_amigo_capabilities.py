@@ -254,8 +254,8 @@ class TestSettingsResolver(unittest.TestCase):
     """Tests for settings resolver (unchanged)."""
     
     def test_settings_resolver_word_boundary(self):
-        from amigo.services import os_settings
-        label, uri = os_settings.resolve_setting("opened files in background")
+        from amigo.services import os_automation
+        label, uri = os_automation.resolve_setting("opened files in background")
         self.assertNotIn("Pen", label)
 
 
@@ -375,9 +375,9 @@ class TestDialogueAndStructuredArchitecture(SafeOSTestCase):
         mock_mem.assert_called_once()
 
     def test_os_settings_missing_value_does_not_trigger_confirmation(self):
-        from amigo.services import os_settings
+        from amigo.services import os_automation
 
-        res = os_settings.change_setting_structured("bluetooth", value=None, confirmed=False)
+        res = os_automation.change_setting_structured("bluetooth", value=None, confirmed=False)
         self.assertFalse(res["success"])
         self.assertNotEqual(res["status"], "requires_confirmation")
 

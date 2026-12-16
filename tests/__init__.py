@@ -80,9 +80,9 @@ install_dangerous_command_guard()
 @contextmanager
 def mock_os_side_effects():
     """Shared fixture mocking power, lock, volume, brightness, recycle-bin, window, and OS writes."""
-    from amigo.services import os_automation, os_settings
+    from amigo.services import os_automation
 
-    real_radio = os_settings._radio_op
+    real_radio = os_automation._radio_op
     sim_radios: dict[str, str] = {}
 
     def sim_radio_op(kind: str, new_state: str | None = None):
@@ -130,19 +130,19 @@ def mock_os_side_effects():
             "_spi_set",
             "_cmd_write",
             "_call_write",
-            "_broadcast",
+            "_broadcast_setting_change",
             "_refresh_shell",
-            "_restart_explorer",
+            "restart_explorer",
             "_run_after",
         ):
-            if hasattr(os_settings, helper):
-                mocks[helper] = stack.enter_context(patch.object(os_settings, helper, return_value=None))
+            if hasattr(os_automation, helper):
+                mocks[helper] = stack.enter_context(patch.object(os_automation, helper, return_value=None))
 
         mocks["_radio_op"] = stack.enter_context(
-            patch.object(os_settings, "_radio_op", side_effect=sim_radio_op)
+            patch.object(os_automation, "_radio_op", side_effect=sim_radio_op)
         )
         mocks["_ps_radio_op"] = stack.enter_context(
-            patch.object(os_settings, "_ps_radio_op", side_effect=sim_radio_op)
+            patch.object(os_automation, "_ps_radio_op", side_effect=sim_radio_op)
         )
         mocks["sim_radios"] = sim_radios
         yield mocks
