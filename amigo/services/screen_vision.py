@@ -909,6 +909,7 @@ def inspect_screen(
     target: str = "screen",
     is_voice: bool = True,
     save_screenshot: bool = True,
+    synthesize: bool = True,
 ) -> dict[str, Any]:
     """
     Capture the active screen, fuse UI Automation + OCR perception, and answer *question*
@@ -973,8 +974,8 @@ def inspect_screen(
             reply = vlm_reply
             vision_mode = "multimodal_vlm"
 
-    # Path B: Grounded local LLM analysis over fused UI Automation + layout-aware OCR
-    if not reply:
+    # Path B: Grounded local LLM analysis ONLY when synthesize=True (skipped inside ReAct agent loop!)
+    if synthesize and not reply:
         try:
             from amigo.core.llm_agent import get_ai_response, sanitize_for_tts
             raw = get_ai_response(q, doc_context=screen_context, is_voice=is_voice)
@@ -991,6 +992,8 @@ def inspect_screen(
         "app": app_name,
         "url": url,
         "controls": controls,
+        "controls_summary": controls_summary,
+        "screen_context": screen_context,
         "screen_text": full_text,
         "screenshot_path": snap.get("screenshot_path") or "",
         "vision_mode": vision_mode,

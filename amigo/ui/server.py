@@ -13,6 +13,8 @@ import atexit
 import base64
 import binascii
 import getpass
+import importlib
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -29,9 +31,13 @@ import time
 import uuid
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache, wraps
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_PROJECT_ROOT = os.getenv("AMIGO_PROJECT_ROOT") or os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
@@ -67,6 +73,13 @@ def _env_float(name: str, default: float) -> float:
         return float(raw)
     except (TypeError, ValueError):
         return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 _DEFAULT_QUIET_LOGGERS = (
@@ -158,9 +171,18 @@ from amigo.utils.tts import (
 #  Environment-Backed Configuration & Dynamic Capabilities
 # ═══════════════════════════════════════════════════════════════
 
-SERVER_HOST = os.getenv("AMIGO_SERVER_HOST", "0.0.0.0")
+# Bind to loopback by default: this server has unauthenticated control endpoints.
+# Set AMIGO_SERVER_HOST=0.0.0.0 to expose it on the LAN on purpose.
+SERVER_HOST = os.getenv("AMIGO_SERVER_HOST", "127.0.0.1")
 DEFAULT_PORT = _env_int("AMIGO_SERVER_PORT", 5000)
-CORS_ALLOW_ORIGIN = os.getenv("AMIGO_CORS_ORIGIN", "*")
+# Empty => only loopback origins (localhost / 127.0.0.1 / ::1, any port) get CORS headers.
+# Comma-separated list => exactly those origins. "*" => any origin (old behaviour).
+CORS_ALLOWED_ORIGINS = _env_csv("AMIGO_CORS_ORIGIN")
+CORS_ALLOW_HEADERS = os.getenv("AMIGO_CORS_HEADERS", "Content-Type, Authorization, X-Requested-With")
+CORS_ALLOW_METHODS = os.getenv("AMIGO_CORS_METHODS", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+LOCAL_ONLY_ENDPOINTS = _env_bool("AMIGO_LOCAL_ONLY_ENDPOINTS", True)
+EXPOSE_ERRORS = _env_bool("AMIGO_EXPOSE_ERRORS", False)
+OPEN_BROWSER_ON_START = _env_bool("AMIGO_OPEN_BROWSER", True)
 DEFAULT_HOTKEY = os.getenv("AMIGO_HOTKEY", "Alt+V")
 SERVICE_NAME = os.getenv("AMIGO_SERVICE_NAME", "AI Engine")
 SERVICE_VERSION = os.getenv("AMIGO_APP_VERSION", "")
@@ -168,10 +190,6 @@ HEALTHCHECK_SENTINEL = os.getenv("AMIGO_HEALTHCHECK_PROMPT", "ping_health_check"
 DEFAULT_ATTACHMENT_PROMPT = os.getenv("AMIGO_DEFAULT_ATTACHMENT_PROMPT", "Summarize and analyze {filename}")
 DEFAULT_IMAGE_PROMPT = os.getenv("AMIGO_DEFAULT_IMAGE_PROMPT", "Summarize and describe what is visible in this image.")
 DEFAULT_ERROR_MESSAGE = os.getenv("AMIGO_ERROR_MESSAGE", "Unable to complete the request. Please try again.")
-MULTI_COMMAND_TOOL = os.getenv(
-    "AMIGO_MULTI_COMMAND_TOOL",
-    getattr(tool_registry, "MULTI_COMMAND_TOOL", "multi_command"),
-)
 DEFAULT_CHAT_TOOL = os.getenv(
     "AMIGO_DEFAULT_CHAT_TOOL",
     getattr(tool_registry, "DEFAULT_TOOL", "chat"),
@@ -200,13 +218,46 @@ BROWSER_OPEN_DELAY = _env_float("AMIGO_BROWSER_OPEN_DELAY", 1.5)
 SHUTDOWN_DELAY_SECONDS = _env_float("AMIGO_SHUTDOWN_DELAY_SECONDS", 0.5)
 LLM_POLL_INTERVAL = _env_float("AMIGO_LLM_POLL_INTERVAL", 0.5)
 DETAIL_MAX_CHARS = _env_int("AMIGO_DETAIL_MAX_CHARS", 40)
+ONLINE_CHECK_TTL = _env_float("AMIGO_ONLINE_CHECK_TTL", 10.0)
+MARKDOWN_CACHE_SIZE = _env_int("AMIGO_MARKDOWN_CACHE_SIZE", 512)
+ASSET_MAX_AGE_SECONDS = _env_int("AMIGO_ASSET_MAX_AGE", 86400)
 
-UPLOAD_DIR = os.getenv("AMIGO_UPLOAD_DIR", os.path.join(_PROJECT_ROOT, "rag_data", "uploads"))
+SERVICES_PACKAGE = os.getenv("AMIGO_SERVICES_PACKAGE", "amigo.services")
+MAIL_MODULE = os.getenv("AMIGO_MAIL_MODULE", "mail_integration")
+CALENDAR_MODULE = os.getenv("AMIGO_CALENDAR_MODULE", "calendar_integration")
+EMAIL_DEFAULT_COUNT = _env_int("AMIGO_EMAIL_DEFAULT_COUNT", 5)
+EMAIL_MAX_COUNT = _env_int("AMIGO_EMAIL_MAX_COUNT", 50)
+UNREAD_EMAILS_LIMIT = _env_int("AMIGO_UNREAD_EMAILS_LIMIT", 10)
+CALENDAR_DEFAULT_DAYS = _env_int("AMIGO_CALENDAR_DEFAULT_DAYS", 7)
+CALENDAR_MAX_DAYS = _env_int("AMIGO_CALENDAR_MAX_DAYS", 90)
+
+RAG_TOP_K_DEFAULT = _env_int("AMIGO_RAG_TOP_K", 5)
+RAG_DEBUG_TOP_K_DEFAULT = _env_int("AMIGO_RAG_DEBUG_TOP_K", 10)
+RAG_TOP_K_MAX = _env_int("AMIGO_RAG_TOP_K_MAX", 50)
+RAG_DEFAULT_QUERY_TYPE = os.getenv("AMIGO_RAG_QUERY_TYPE", "auto")
+
+STOCK_DEFAULT_RANGE = os.getenv("AMIGO_STOCK_DEFAULT_RANGE", "1d")
+STOCK_ALLOWED_RANGES = frozenset(
+    _env_csv("AMIGO_STOCK_RANGES", ("1d", "5d", "1mo", "3mo", "6mo", "1y", "5y", "max"))
+)
+STOCK_TIME_FORMAT = os.getenv("AMIGO_STOCK_TIME_FORMAT", "%b %d, %I:%M %p")
+
+FEEDBACK_CATEGORY = os.getenv("AMIGO_FEEDBACK_CATEGORY", "user_correction")
+FEEDBACK_SOURCE = os.getenv("AMIGO_FEEDBACK_SOURCE", "correction")
+FEEDBACK_CONFIDENCE = _env_float("AMIGO_FEEDBACK_CONFIDENCE", 1.0)
+PROACTIVE_DEFAULT_LEVEL = os.getenv("AMIGO_PROACTIVE_DEFAULT_LEVEL", "info")
+
+_DATA_DIR = os.getenv("AMIGO_DATA_DIR") or os.path.join(_PROJECT_ROOT, "rag_data")
+UPLOAD_DIR = os.getenv("AMIGO_UPLOAD_DIR") or os.path.join(_DATA_DIR, "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 _SILENT_STATUSES = frozenset({"stopped", "blocked"})
+_STATUS_HTTP_CODES = {"blocked": 403, "failed": 500}
+_UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
+@lru_cache(maxsize=None)
 def _get_tool_capability_set(attr_name: str, env_name: str) -> frozenset[str]:
     """Dynamically resolve tool capability sets from tool_registry and optional env overrides."""
     registry_vals = getattr(tool_registry, attr_name, ()) or ()
@@ -247,6 +298,89 @@ def _is_allowed_attachment_path(path: str) -> bool:
     return False
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """Parse booleans coming from JSON, where "false" / "0" strings are easy to get wrong."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in {"1", "true", "yes", "on"}:
+            return True
+        if v in {"0", "false", "no", "off"}:
+            return False
+        return default
+    return bool(value)
+
+
+def _ensure_dict(parent: dict[str, Any], key: str) -> dict[str, Any]:
+    """Return parent[key] as a dict, repairing it if stored data has the wrong type."""
+    val = parent.get(key)
+    if not isinstance(val, dict):
+        val = {}
+        parent[key] = val
+    return val
+
+
+def _clean_collections(value: Any) -> list[str] | None:
+    if isinstance(value, str):
+        value = [value]
+    if isinstance(value, (list, tuple)):
+        cleaned = [str(v).strip() for v in value if str(v).strip()]
+        return cleaned or None
+    return None
+
+
+def _public_error(exc: BaseException) -> str:
+    """Don't leak internals (paths, stack details) to clients unless explicitly enabled."""
+    return str(exc) if EXPOSE_ERRORS else DEFAULT_ERROR_MESSAGE
+
+
+def _is_loopback_addr(addr: str | None) -> bool:
+    if not addr:
+        return False
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
+
+
+def _local_only(view: Callable[..., Any]) -> Callable[..., Any]:
+    """Restrict control endpoints (shutdown, event injection) to the local machine."""
+
+    @wraps(view)
+    def wrapper(*args: Any, **kwargs: Any):
+        if LOCAL_ONLY_ENDPOINTS and not _is_loopback_addr(request.remote_addr):
+            return jsonify({"success": False, "error": "This endpoint is only available locally"}), 403
+        return view(*args, **kwargs)
+
+    return wrapper
+
+
+def _resolve_cors_origin(origin: str) -> str | None:
+    if not origin:
+        return None
+    if "*" in CORS_ALLOWED_ORIGINS:
+        return "*"
+    if origin in CORS_ALLOWED_ORIGINS:
+        return origin
+    if not CORS_ALLOWED_ORIGINS:
+        host = (urlparse(origin).hostname or "").lower()
+        if host in _LOOPBACK_HOSTS or _is_loopback_addr(host):
+            return origin
+    return None
+
+
+def _origin_allowed(origin: str) -> bool:
+    """Same-origin requests and explicitly allowed origins pass; other websites do not."""
+    return bool(_resolve_cors_origin(origin)) or urlparse(origin).netloc == request.host
+
+
 try:
     _init_settings = rag_engine.load_profile().get("ui_settings", {})
     set_thinking_enabled(bool(_init_settings.get("thinkingEnabled", False)))
@@ -266,6 +400,11 @@ _reindex_active = False
 
 _memory_clear_lock = threading.Lock()
 _memory_clear_epoch = 0
+# Serializes read-modify-write cycles on the shared memory/profile document.
+_memory_io_lock = threading.RLock()
+
+_online_lock = threading.Lock()
+_online_cache: tuple[float, bool] = (0.0, False)
 
 
 def _get_memory_clear_epoch() -> int:
@@ -410,6 +549,24 @@ def _get_media_snapshot() -> dict[str, Any]:
         return dict(_current_media)
 
 
+def _speak_guarded(text: str, **kwargs: Any) -> None:
+    """Run TTS on a worker. Futures swallow exceptions, so without this a failed
+    speak() left the assistant stuck in 'processing'/'speaking' forever."""
+    try:
+        speak(text, **kwargs)
+    except Exception:
+        logger.exception("[Speak] Playback failed")
+        reset_assistant_state_if("processing", "idle")
+        reset_assistant_state_if("speaking", "idle")
+
+
+def _speak_async(text: str, **kwargs: Any) -> None:
+    try:
+        _bg_tasks.submit(_speak_guarded, text, **kwargs)
+    except RuntimeError:  # executor already shut down
+        logger.debug("[Speak] Executor closed; dropping speech")
+
+
 set_tts_callbacks(state_cb=set_assistant_state, broadcast_cb=broadcaster.broadcast)
 try:
     from amigo.ui import hotkey_service
@@ -473,6 +630,15 @@ def get_active_model_info() -> dict[str, Any]:
     }
 
 
+def _model_change_payload() -> dict[str, Any]:
+    """The model info has its own "type" key, which used to overwrite the SSE event
+    type ("model_change") so the UI never saw the event. Send it as model_type."""
+    info = get_active_model_info()
+    payload = {k: v for k, v in info.items() if k != "type"}
+    payload["model_type"] = info.get("type", "")
+    return payload
+
+
 def get_available_models() -> list[dict[str, Any]]:
     try:
         active_key = str(_get_raw_llm_info().get("key") or "")
@@ -496,9 +662,9 @@ def _apply_voice_preference(memory: dict[str, Any], target_voice: str) -> tuple[
     v_clean = target_voice.strip().lower()
     v_name = set_voice(v_clean)
     active_key = get_active_voice() or v_clean
-    memory.setdefault("ui_settings", {})["voice"] = active_key
-    memory.setdefault("user_profile", {}).setdefault("preferences", {})["voice"] = active_key
-    memory.setdefault("preferences", {})["voice"] = active_key
+    _ensure_dict(memory, "ui_settings")["voice"] = active_key
+    _ensure_dict(_ensure_dict(memory, "user_profile"), "preferences")["voice"] = active_key
+    _ensure_dict(memory, "preferences")["voice"] = active_key
     return active_key, v_name
 
 
@@ -517,41 +683,56 @@ def _extract_primary_detail(params: Any, fallback: str) -> str:
     return fallback[:DETAIL_MAX_CHARS]
 
 
-def _normalize_llm_markdown(text: str) -> str:
-    if not text:
-        return text
-    text = text.replace("\r\n", "\n")
+_PROTECT_RE = re.compile(
+    r"```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)"
+    r"|(?<!\$)\$(?!\s|\d+(?:[.,]\d+)?(?:\s|$))[^\n$]+?\$(?!\$)"
+)
+_PLACEHOLDER_RE = re.compile(r"\x00PROT(\d+)\x00")
+_TABLE_DETECT_RE = re.compile(r"(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)")
+_TABLE_GLUE_RULES = (
+    (re.compile(r"^([^|\n]+?)\s*(\|\s*[^|\n]+\|)", re.MULTILINE), r"\1\n\n\2"),
+    (re.compile(r"(\|\s*)(#{1,6}\s+)"), r"\1\n\n\2"),
+    (re.compile(r"^(\|[^\n]*\|)\s*([A-Za-z*#][^|\n]*)$", re.MULTILINE), r"\1\n\n\2"),
+)
+# Horizontal whitespace only ([ \t]): \s would swallow newlines and merge paragraphs.
+_UNICODE_BULLET_RE = re.compile(r"^[•–—][ \t]*", re.MULTILINE)
+_STAR_BULLET_RE = re.compile(r"^\*[ \t]+", re.MULTILINE)
+_INLINE_BULLET_RE = re.compile(r"([.!?;:])[ \t]+[-•–—][ \t]+([A-Za-z0-9*])")
+_INLINE_NUMBER_RE = re.compile(r"([.!?;:])[ \t]+(\d+\.)[ \t]+([A-Za-z0-9*])")
 
+
+@lru_cache(maxsize=max(1, MARKDOWN_CACHE_SIZE))
+def _normalize_markdown_cached(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\x00", "")
     protected: list[str] = []
 
     def _stash(match: re.Match[str]) -> str:
-        idx = len(protected)
         protected.append(match.group(0))
-        return f"\x00PROT{idx}\x00"
+        return f"\x00PROT{len(protected) - 1}\x00"
 
     # Protect fenced code blocks, inline code, and LaTeX math from markdown rewrites.
-    text = re.sub(
-        r"```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|(?<!\$)\$(?!\s|\d+(?:[.,]\d+)?(?:\s|$))[^\n$]+?\$(?!\$)",
-        _stash,
-        text,
-    )
+    text = _PROTECT_RE.sub(_stash, text)
 
-    has_table = bool(re.search(r"(?:^|\n)\s*\|?\s*[:\-]{2,}\s*\|\s*[:\-]{2,}[\s\-:|]*(?:\n|$)", text))
-    if has_table:
-        text = re.sub(r"^([^|\n]+?)\s*(\|\s*[^|\n]+\|)", r"\1\n\n\2", text, flags=re.MULTILINE)
-        text = re.sub(r"(\|\s*)(#{1,6}\s+)", r"\1\n\n\2", text)
-        text = re.sub(r"^(\|[^\n]*\|)\s*([A-Za-z*#][^|\n]*)$", r"\1\n\n\2", text, flags=re.MULTILINE)
+    if _TABLE_DETECT_RE.search(text):
+        for pattern, repl in _TABLE_GLUE_RULES:
+            text = pattern.sub(repl, text)
 
     # Convert unicode/asterisk bullet markers into standard dash bullets.
-    text = re.sub(r"^[•–—]\s*", "- ", text, flags=re.MULTILINE)
-    text = re.sub(r"^\*\s+", "- ", text, flags=re.MULTILINE)
+    text = _UNICODE_BULLET_RE.sub("- ", text)
+    text = _STAR_BULLET_RE.sub("- ", text)
     # Split inline lists only after sentence-ending punctuation to avoid breaking prose.
-    text = re.sub(r"([.!?;:])\s+[-•–—]\s+([A-Za-z0-9*])", r"\1\n- \2", text)
-    text = re.sub(r"([.!?;:])\s+(\d+\.)\s+([A-Za-z0-9*])", r"\1\n\2 \3", text)
+    text = _INLINE_BULLET_RE.sub(r"\1\n- \2", text)
+    text = _INLINE_NUMBER_RE.sub(r"\1\n\2 \3", text)
 
-    for idx, original in enumerate(protected):
-        text = text.replace(f"\x00PROT{idx}\x00", original)
-    return text
+    # Single-pass restore (the old per-item str.replace loop was O(n*m)).
+    return _PLACEHOLDER_RE.sub(lambda m: protected[int(m.group(1))], text)
+
+
+def _normalize_llm_markdown(text: str) -> str:
+    """History is re-normalized on every /api/history call, so results are cached."""
+    if not text:
+        return text
+    return _normalize_markdown_cached(text)
 
 
 def _clean_assistant_reply(raw_text: str) -> tuple[str, str]:
@@ -589,15 +770,15 @@ def _process_query(
     clean_user_query = (display_prompt or query).strip()
     history_limit = VOICE_HISTORY_LIMIT if is_voice else TEXT_HISTORY_LIMIT
 
-    def _on_intent(first_tool: str, first_params: dict[str, Any], _actions: list[dict[str, Any]]) -> None:
+    def _on_intent(step_tool: str, step_params: dict[str, Any], _actions: list[dict[str, Any]]) -> None:
         broadcaster.broadcast(
             "intent_detected",
             {
-                "intent": first_tool.lower(),
-                "tool": first_tool.lower(),
-                "params": first_params,
-                "label": _format_label(first_tool),
-                "detail": _extract_primary_detail(first_params, clean_user_query),
+                "intent": step_tool.lower(),
+                "tool": step_tool.lower(),
+                "params": step_params,
+                "label": _format_label(step_tool),
+                "detail": _extract_primary_detail(step_params, clean_user_query),
             },
         )
 
@@ -615,7 +796,7 @@ def _process_query(
         )
 
     def _on_speak(reply_text: str, req_id: str, _meta: dict[str, Any], _primary_tool: str) -> None:
-        _bg_tasks.submit(speak, reply_text, request_id=request_id or req_id)
+        _speak_async(reply_text, request_id=request_id or req_id)
 
     return dialogue.process_turn(
         query,
@@ -658,11 +839,15 @@ def process_query(
         return result
     except Exception as exc:
         logger.exception("[Query Error] %s", exc)
-        err_reply = dialogue.generate_reply(
-            query,
-            dialogue.error_result("assistant_request", "REQUEST_FAILED", str(exc)),
-            is_voice=is_voice,
-        ) or DEFAULT_ERROR_MESSAGE
+        try:
+            err_reply = dialogue.generate_reply(
+                query,
+                dialogue.error_result("assistant_request", "REQUEST_FAILED", str(exc)),
+                is_voice=is_voice,
+            ) or DEFAULT_ERROR_MESSAGE
+        except Exception:
+            logger.exception("[Query Error] Could not generate error reply")
+            err_reply = DEFAULT_ERROR_MESSAGE
         broadcaster.broadcast("chat_message", {"sender": "assistant", "text": err_reply, "tool": "error"})
         return {
             "tool": "error",
@@ -681,9 +866,11 @@ def process_query(
 # ═══════════════════════════════════════════════════════════════
 
 def _card_weather(tool: str, params: dict, response_text: str, url: str, meta: dict, prompt: str) -> list[dict]:
-    city = str(meta.get("city") or params.get("city") or "")
-    has_weather_payload = any(k in meta for k in ("temperature", "temp", "condition", "forecast"))
-    w_data = meta if has_weather_payload else get_weather_data(city)
+    tr_data = (meta.get("tool_result") or {}).get("data") if isinstance(meta.get("tool_result"), dict) else None
+    merged_w = {**(tr_data if isinstance(tr_data, dict) else {}), **meta}
+    city = str(merged_w.get("city") or params.get("city") or "")
+    has_weather_payload = any(k in merged_w for k in ("temperature", "temp", "temp_c", "condition", "forecast"))
+    w_data = merged_w if has_weather_payload else get_weather_data(city)
     if isinstance(w_data, dict) and w_data.get("success", True):
         return [{
             "id": f"card-weather-{uuid.uuid4().hex[:8]}",
@@ -793,7 +980,7 @@ def _infer_card_type(tool_low: str, meta: dict[str, Any]) -> str:
         return "timer"
     if "reminders" in meta:
         return "reminder"
-    if any(k in meta for k in ("temperature", "temp", "condition", "forecast", "humidity", "city")):
+    if any(k in meta for k in ("temperature", "temp", "condition", "forecast", "humidity")):
         return "weather"
     if any(k in meta for k in ("video_id", "artist", "track", "playback_status")):
         return "media"
@@ -816,6 +1003,7 @@ def _build_action_cards(
 
     if meta.get("requires_confirmation"):
         pending_tool = str(meta.get("action_type") or tool_low)
+        orig_params = meta.get("original_params") if isinstance(meta.get("original_params"), dict) else safe_params
         return [{
             "id": f"card-confirm-{uuid.uuid4().hex[:8]}",
             "type": "confirmation",
@@ -824,7 +1012,7 @@ def _build_action_cards(
             "selected": True,
             "badge": _format_label("confirm"),
             "actionType": "execute",
-            "payload": {**safe_params, "tool": pending_tool, "confirmed": True, "original_prompt": prompt},
+            "payload": {**orig_params, "tool": pending_tool, "confirmed": True, "original_prompt": prompt},
         }]
 
     candidates = meta.get("candidates")
@@ -878,17 +1066,27 @@ def _build_action_cards(
 # ═══════════════════════════════════════════════════════════════
 
 @app.before_request
-def handle_cors_preflight():
+def guard_request():
     if request.method == "OPTIONS":
         return Response(status=204)
+    if request.method in _UNSAFE_METHODS:
+        # Browsers attach Origin to cross-site writes. Reject other websites so a random
+        # page can't POST to localhost (e.g. /api/shutdown, /api/rag/reindex).
+        origin = request.headers.get("Origin", "")
+        if origin and not _origin_allowed(origin):
+            return jsonify({"success": False, "error": "Origin not allowed"}), 403
     return None
 
 
 @app.after_request
 def add_cors_headers(response):
-    response.headers["Access-Control-Allow-Origin"] = CORS_ALLOW_ORIGIN
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    allowed = _resolve_cors_origin(request.headers.get("Origin", ""))
+    if allowed:
+        response.headers["Access-Control-Allow-Origin"] = allowed
+        response.headers["Access-Control-Allow-Headers"] = CORS_ALLOW_HEADERS
+        response.headers["Access-Control-Allow-Methods"] = CORS_ALLOW_METHODS
+        if allowed != "*":
+            response.headers.add("Vary", "Origin")
     return response
 
 
@@ -900,20 +1098,24 @@ def handle_api_exception(exc: Exception):
         return exc
     logger.exception("[Unhandled Error] %s %s: %s", request.method, request.path, exc)
     if request.path.startswith("/api/"):
-        return jsonify({"success": False, "error": str(exc)}), 500
+        return jsonify({"success": False, "error": _public_error(exc)}), 500
     return Response(DEFAULT_ERROR_MESSAGE, status=500, mimetype="text/plain")
 
 
-_UI_DIST_DIR = os.path.join(_PROJECT_ROOT, "ui_app", "dist")
+_UI_DIST_DIR = os.getenv("AMIGO_UI_DIST_DIR") or os.path.join(_PROJECT_ROOT, "ui_app", "dist")
 if not os.path.exists(_UI_DIST_DIR):
-    _UI_DIST_DIR = os.path.join(os.path.dirname(__file__), "ui_app", "dist")
+    _UI_DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_app", "dist")
 
 
 @app.route("/")
 def index():
     dist_index = os.path.join(_UI_DIST_DIR, "index.html")
     if os.path.exists(dist_index):
-        return _read_cached_html(dist_index)
+        return Response(
+            _read_cached_html(dist_index),
+            mimetype="text/html",
+            headers={"Cache-Control": "no-cache"},  # always pick up a new build; assets are cached below
+        )
     info = get_active_model_info()
     return jsonify({
         "status": "online",
@@ -924,7 +1126,11 @@ def index():
 
 @app.route("/assets/<path:path>")
 def serve_assets(path: str):
-    return send_from_directory(os.path.join(_UI_DIST_DIR, "assets"), path)
+    return send_from_directory(
+        os.path.join(_UI_DIST_DIR, "assets"),
+        path,
+        max_age=ASSET_MAX_AGE_SECONDS if ASSET_MAX_AGE_SECONDS > 0 else None,
+    )
 
 
 @app.route("/favicon.ico")
@@ -1065,7 +1271,7 @@ def api_assistant_process():
         att_type = str(attachment.get("fileType") or _detect_file_type(att_filename))
         att_preview = str(attachment.get("extractedPreview") or "")
 
-        if att_path and os.path.exists(att_path) and _is_allowed_attachment_path(att_path):
+        if att_path and _is_allowed_attachment_path(att_path) and os.path.exists(att_path):
             active_payload: dict[str, Any] = {"path": att_path, "name": att_filename, "type": att_type}
             if att_type == "image" and att_preview:
                 active_payload["description"] = att_preview
@@ -1131,9 +1337,11 @@ def api_assistant_process():
         },
         "metadata": {**result_metadata, "params": params},
         "generatedContent": result_metadata.get("generated_content"),
-        "contentType": result_metadata.get("content_type"),
+        "contentType": result_metadata.get("content_type") or result_metadata.get("draft_type"),
         "contentTopic": result_metadata.get("topic"),
-        "showGeneratedPanel": bool(result_metadata.get("showGeneratedPanel", False)),
+        "showGeneratedPanel": bool(
+            result_metadata.get("showGeneratedPanel") or result_metadata.get("showGeneratePanel")
+        ),
         "url": url,
     })
 
@@ -1194,7 +1402,7 @@ def api_action_execute():
         if cleaned_spoken:
             if not _is_silent_tool(tool, safe_meta):
                 speech_dispatched = True
-                _bg_tasks.submit(speak, cleaned_spoken)
+                _speak_async(cleaned_spoken)
             broadcaster.broadcast(
                 "chat_message",
                 {
@@ -1206,12 +1414,8 @@ def api_action_execute():
             )
 
         status = str(safe_meta.get("status") or "completed").lower()
-        if status == "blocked":
-            http_code, success = 403, False
-        elif status == "failed":
-            http_code, success = 500, False
-        else:
-            http_code, success = 200, True
+        http_code = _STATUS_HTTP_CODES.get(status, 200)
+        success = http_code < 400
 
         return (
             jsonify({
@@ -1224,7 +1428,7 @@ def api_action_execute():
         )
     except Exception as err:
         logger.exception("[Action Execute Error]: %s", err)
-        return jsonify({"success": False, "error": str(err)}), 500
+        return jsonify({"success": False, "error": _public_error(err)}), 500
     finally:
         if not speech_dispatched:
             reset_assistant_state_if("processing", "idle")
@@ -1247,7 +1451,12 @@ def api_feedback():
         if not correction:
             return jsonify({"status": "error", "message": "Correction text is required"}), 400
         fact = f"Correction for '{query}': {correction}" if query else correction
-        rag_engine.add_user_fact(fact, category="user_correction", source="correction", confidence=1.0)
+        rag_engine.add_user_fact(
+            fact,
+            category=FEEDBACK_CATEGORY,
+            source=FEEDBACK_SOURCE,
+            confidence=FEEDBACK_CONFIDENCE,
+        )
         logger.info("[Feedback] Recorded correction (replaced '%s'): %s", resp[:80], fact[:160])
         return jsonify({"status": "ok", "message": "Correction recorded"})
 
@@ -1269,11 +1478,12 @@ def api_speak():
     text = str(data.get("text") or "").strip()
     if not text:
         return jsonify({"success": False, "error": "Empty text"}), 400
-    voice = data.get("voice")
-    if bool(data.get("blocking", False)):
+    raw_voice = data.get("voice")
+    voice = raw_voice.strip() or None if isinstance(raw_voice, str) else None
+    if _as_bool(data.get("blocking"), False):
         speak(text, voice=voice)
     else:
-        _bg_tasks.submit(speak, text, voice=voice)
+        _speak_async(text, voice=voice)
     return jsonify({"success": True})
 
 
@@ -1304,7 +1514,11 @@ def events():
                 except queue.Empty:
                     break
 
-    return Response(stream(), mimetype="text/event-stream")
+    return Response(
+        stream(),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.route("/api/status")
@@ -1312,32 +1526,60 @@ def get_status():
     return jsonify({"state": get_assistant_state()})
 
 
+def _cached_online() -> bool:
+    """is_internet_connected() may hit the network; the UI polls stats often, so cache it briefly."""
+    global _online_cache
+    now = time.monotonic()
+    with _online_lock:
+        stamp, value = _online_cache
+        if stamp and now - stamp < ONLINE_CHECK_TTL:
+            return value
+    try:
+        value = bool(is_internet_connected())
+    except Exception:
+        value = False
+    with _online_lock:
+        _online_cache = (now, value)
+    return value
+
+
+def _battery_snapshot() -> tuple[Optional[float], Optional[bool]]:
+    try:
+        battery = psutil.sensors_battery()
+    except Exception:  # not implemented on every platform
+        return None, None
+    if not battery:
+        return None, None
+    return round(battery.percent, 1), battery.power_plugged
+
+
 @app.route("/api/system-stats")
 def get_system_stats():
-    """Non-blocking system stats using cached network check and interval=None."""
+    """Non-blocking system stats: cpu interval=None, cached network probe."""
     try:
         cpu = psutil.cpu_percent(interval=None)
-        mem = psutil.virtual_memory()
-        battery = psutil.sensors_battery()
-        online = is_internet_connected()
-        return jsonify({
-            "cpu": round(cpu, 1),
-            "ram": round(mem.percent, 1),
-            "battery": round(battery.percent, 1) if battery else None,
-            "plugged": battery.power_plugged if battery else None,
-            "online": online,
-        })
+        ram = psutil.virtual_memory().percent
     except Exception:
-        return jsonify({"cpu": 0, "ram": 0, "battery": None, "plugged": None, "online": False})
+        cpu, ram = 0.0, 0.0
+    battery_pct, plugged = _battery_snapshot()
+    return jsonify({
+        "cpu": round(cpu, 1),
+        "ram": round(ram, 1),
+        "battery": battery_pct,
+        "plugged": plugged,
+        "online": _cached_online(),
+    })
 
 
 @app.route("/api/internal/broadcast", methods=["POST"])
+@_local_only
 def api_internal_broadcast():
     payload = _json_body()
     event_type = str(payload.get("type") or "").strip()
     if not event_type:
         return jsonify({"status": "error", "error": "Missing event type"}), 400
-    broadcaster.broadcast(event_type, payload.get("data") if isinstance(payload.get("data"), dict) else {})
+    event_data = {k: v for k, v in _as_dict(payload.get("data")).items() if k != "type"}
+    broadcaster.broadcast(event_type, event_data)
     return jsonify({"status": "ok", "broadcasted": event_type})
 
 
@@ -1495,9 +1737,10 @@ def api_memory_item(memory_id: str):
     return jsonify({"success": True, "memory": updated})
 
 
-def get_current_user_name() -> str:
+def get_current_user_name(memory: dict[str, Any] | None = None) -> str:
     try:
-        memory = load_memory()
+        if memory is None:
+            memory = load_memory()
         if isinstance(memory, dict):
             name = (
                 memory.get("user_profile", {}).get("identity", {}).get("name")
@@ -1516,15 +1759,21 @@ def get_current_user_name() -> str:
 _RESERVED_SETTINGS_KEYS = frozenset({"user_profile", "ui_settings", "memory_settings"})
 
 
-@app.route("/api/settings", methods=["GET", "POST"])
-def handle_settings():
+def _load_memory_dict() -> dict[str, Any]:
     memory = load_memory()
-    if not isinstance(memory, dict):
-        memory = {}
+    return memory if isinstance(memory, dict) else {}
 
-    if request.method == "POST":
-        data = _json_body()
-        ui_settings = memory.setdefault("ui_settings", {})
+
+def _update_settings(data: dict[str, Any]):
+    # A model switch can take seconds. Do it before taking the memory lock so other
+    # settings requests aren't queued behind a model load.
+    model_key = str(data.get("model") or "").strip()
+    if model_key and set_active_model(model_key):
+        broadcaster.broadcast("model_change", _model_change_payload())
+
+    with _memory_io_lock:
+        memory = _load_memory_dict()
+        ui_settings = _ensure_dict(memory, "ui_settings")
 
         if isinstance(data.get("ui_settings"), dict):
             ui_settings.update(data["ui_settings"])
@@ -1533,24 +1782,25 @@ def handle_settings():
                 ui_settings[k] = v
 
         thinking_val = data.get("thinkingEnabled")
-        if thinking_val is None and isinstance(data.get("backendConfig"), dict):
-            thinking_val = data["backendConfig"].get("thinkingEnabled")
+        if thinking_val is None:
+            thinking_val = _as_dict(data.get("backendConfig")).get("thinkingEnabled")
         if thinking_val is not None:
-            set_thinking_enabled(bool(thinking_val))
-            ui_settings["thinkingEnabled"] = bool(thinking_val)
+            enabled = _as_bool(thinking_val)
+            set_thinking_enabled(enabled)
+            ui_settings["thinkingEnabled"] = enabled
 
-        if isinstance(data.get("user_profile"), dict):
-            incoming_prof = data["user_profile"]
-            cur_prof = memory.setdefault("user_profile", {})
+        incoming_prof = data.get("user_profile")
+        if isinstance(incoming_prof, dict):
+            cur_prof = _ensure_dict(memory, "user_profile")
             if isinstance(incoming_prof.get("identity"), dict):
-                cur_prof.setdefault("identity", {}).update(incoming_prof["identity"])
+                _ensure_dict(cur_prof, "identity").update(incoming_prof["identity"])
             if isinstance(incoming_prof.get("preferences"), dict):
-                cur_prof.setdefault("preferences", {}).update(incoming_prof["preferences"])
+                _ensure_dict(cur_prof, "preferences").update(incoming_prof["preferences"])
             if isinstance(incoming_prof.get("custom_facts"), list):
                 cur_prof["custom_facts"] = incoming_prof["custom_facts"]
 
-        if isinstance(data.get("memory_settings"), dict):
-            ms = data["memory_settings"]
+        ms = data.get("memory_settings")
+        if isinstance(ms, dict):
             rag_engine.set_memory_settings(
                 infinite_memory=ms.get("infinite_memory"),
                 persist_conversations=ms.get("persist_conversations"),
@@ -1560,40 +1810,46 @@ def handle_settings():
 
         target_voice = (
             data.get("voice")
-            or (data.get("user_profile") or {}).get("preferences", {}).get("voice")
-            or (data.get("ui_settings") or {}).get("voice")
+            or _as_dict(_as_dict(data.get("user_profile")).get("preferences")).get("voice")
+            or _as_dict(data.get("ui_settings")).get("voice")
         )
         if target_voice and isinstance(target_voice, str):
             _apply_voice_preference(memory, target_voice)
 
         if "theme" in data:
-            memory.setdefault("user_profile", {}).setdefault("preferences", {})["theme"] = data["theme"]
-        if data.get("model"):
-            if set_active_model(str(data["model"])):
-                broadcaster.broadcast("model_change", get_active_model_info())
+            _ensure_dict(_ensure_dict(memory, "user_profile"), "preferences")["theme"] = data["theme"]
 
         save_memory(memory)
-        broadcaster.broadcast("settings_updated", data)
-        return jsonify({
-            "success": True,
-            "ui_settings": ui_settings,
-            "memory_settings": rag_engine.get_memory_settings(),
-            "active_voice": get_active_voice(),
-        })
 
+    # "type" is reserved for the SSE event type; never let client data override it.
+    broadcaster.broadcast("settings_updated", {k: v for k, v in data.items() if k != "type"})
+    return jsonify({
+        "success": True,
+        "ui_settings": ui_settings,
+        "memory_settings": rag_engine.get_memory_settings(),
+        "active_voice": get_active_voice(),
+    })
+
+
+@app.route("/api/settings", methods=["GET", "POST"])
+def handle_settings():
+    if request.method == "POST":
+        return _update_settings(_json_body())
+
+    memory = _load_memory_dict()
     info = get_active_model_info()
     curr_voice = get_active_voice()
-    ui_settings_resp = dict(memory.get("ui_settings") or {})
+    ui_settings_resp = dict(_as_dict(memory.get("ui_settings")))
     ui_settings_resp["voice"] = curr_voice
-    u_prof = dict(memory.get("user_profile") or {})
-    u_prefs = dict(u_prof.get("preferences") or {})
+    u_prof = dict(_as_dict(memory.get("user_profile")))
+    u_prefs = dict(_as_dict(u_prof.get("preferences")))
     u_prefs["voice"] = curr_voice
     u_prof["preferences"] = u_prefs
     return jsonify({
         "ui_settings": ui_settings_resp,
         "memory_settings": rag_engine.get_memory_settings(),
         "user_profile": u_prof,
-        "user_name": get_current_user_name(),
+        "user_name": get_current_user_name(memory),
         "voice": curr_voice,
         "model": info.get("key", ""),
         "model_name": info.get("name", ""),
@@ -1605,26 +1861,27 @@ def handle_settings():
 
 @app.route("/api/user-profile", methods=["GET", "POST"])
 def handle_user_profile():
-    memory = load_memory()
-    if not isinstance(memory, dict):
-        memory = {}
-    if request.method == "POST":
-        data = _json_body()
-        user_prof = memory.setdefault("user_profile", {})
+    if request.method != "POST":
+        return jsonify(_as_dict(_load_memory_dict().get("user_profile")))
+
+    data = _json_body()
+    with _memory_io_lock:
+        memory = _load_memory_dict()
+        user_prof = _ensure_dict(memory, "user_profile")
         if isinstance(data.get("identity"), dict):
-            user_prof.setdefault("identity", {}).update(data["identity"])
+            _ensure_dict(user_prof, "identity").update(data["identity"])
         if isinstance(data.get("custom_facts"), list):
             user_prof["custom_facts"] = data["custom_facts"]
         for identity_field in ("name", "role"):
             if identity_field in data:
-                user_prof.setdefault("identity", {})[identity_field] = data[identity_field]
+                _ensure_dict(user_prof, "identity")[identity_field] = data[identity_field]
         if isinstance(data.get("preferences"), dict):
-            user_prof.setdefault("preferences", {}).update(data["preferences"])
+            _ensure_dict(user_prof, "preferences").update(data["preferences"])
             if v_target := data["preferences"].get("voice"):
                 _apply_voice_preference(memory, str(v_target))
         save_memory(memory)
-        return jsonify({"success": True, "user_profile": memory.get("user_profile", {})})
-    return jsonify(memory.get("user_profile", {}))
+        profile = memory.get("user_profile", {})
+    return jsonify({"success": True, "user_profile": profile})
 
 
 @app.route("/api/voices", methods=["GET", "POST"])
@@ -1633,11 +1890,10 @@ def manage_voices():
         data = _json_body()
         v_key = data.get("voice") or data.get("id") or data.get("voice_id")
         if v_key and isinstance(v_key, str) and v_key.strip():
-            memory = load_memory()
-            if not isinstance(memory, dict):
-                memory = {}
-            active_key, v_name = _apply_voice_preference(memory, v_key)
-            save_memory(memory)
+            with _memory_io_lock:
+                memory = _load_memory_dict()
+                active_key, v_name = _apply_voice_preference(memory, v_key)
+                save_memory(memory)
             broadcaster.broadcast("voice_change", {"voice": active_key, "name": v_name})
             return jsonify({"success": True, "active_voice": active_key, "name": v_name})
         return jsonify({"error": "No voice specified"}), 400
@@ -1656,6 +1912,7 @@ def handle_health():
 
 
 @app.route("/api/shutdown", methods=["POST"])
+@_local_only
 def shutdown_server():
     threading.Thread(
         target=lambda: (time.sleep(SHUTDOWN_DELAY_SECONDS), _graceful_exit(0)),
@@ -1675,9 +1932,11 @@ def get_stock_endpoint():
     from amigo.services.web_search import get_stock_quote
 
     symbol = request.args.get("symbol", "").strip()
-    range_val = request.args.get("range", "1d").strip()
+    range_val = request.args.get("range", STOCK_DEFAULT_RANGE).strip() or STOCK_DEFAULT_RANGE
     if not symbol:
         return jsonify({"error": "Symbol is required"}), 400
+    if range_val not in STOCK_ALLOWED_RANGES:
+        return jsonify({"error": f"Unsupported range: {range_val}"}), 400
     quote = get_stock_quote(symbol, range_val=range_val)
     if not quote:
         return jsonify({"error": f"Could not fetch quote for {symbol}"}), 404
@@ -1697,7 +1956,7 @@ def get_stock_endpoint():
         "fifty_two_week_low": quote.fifty_two_week_low,
         "history": quote.history,
         "timestamps": quote.timestamps,
-        "as_of": quote.as_of.strftime("%b %d, %I:%M %p") if quote.as_of else "",
+        "as_of": quote.as_of.strftime(STOCK_TIME_FORMAT) if quote.as_of else "",
         "url": quote.url,
     })
 
@@ -1780,7 +2039,7 @@ def manage_models():
         ok = set_active_model(model_key)
         info = get_active_model_info()
         if ok:
-            broadcaster.broadcast("model_change", info)
+            broadcaster.broadcast("model_change", _model_change_payload())
         return jsonify({"success": ok, "active_model": info}), (200 if ok else 400)
     return jsonify({"active": get_active_model_info(), "available": get_available_models()})
 
@@ -1791,31 +2050,38 @@ def trigger_listen():
     return jsonify({"status": "listening"})
 
 
+def _event_reply(query: str, raw_res: Any, action: str) -> str:
+    """Friendly confirmation text. If reply generation fails (it can involve an LLM call),
+    fall back to the raw result instead of failing a request whose action already succeeded."""
+    try:
+        reply = dialogue.generate_reply(
+            query,
+            dialogue.parse_event_result(raw_res, fallback_action=action),
+            is_voice=False,
+        )
+        if reply:
+            return reply
+    except Exception as exc:
+        logger.warning("[Reminders] Reply generation failed: %s", exc)
+    if isinstance(raw_res, str) and raw_res.strip():
+        return raw_res
+    return _format_label(action)
+
+
 @app.route("/api/reminders", methods=["GET", "POST", "DELETE"])
 def manage_reminders():
     if request.method == "POST":
         data = _json_body()
+        query = str(data.get("query") or "")
         is_timer = data.get("type") == "timer" or "duration" in data
         action = "set_timer" if is_timer else "set_reminder"
-        raw_res = (
-            handle_set_timer(data, str(data.get("query") or ""))
-            if is_timer
-            else handle_set_reminder(data, str(data.get("query") or ""))
-        )
-        msg = dialogue.generate_reply(
-            str(data.get("query") or action.replace("_", " ")),
-            dialogue.parse_event_result(raw_res, fallback_action=action),
-            is_voice=False,
-        )
+        raw_res = handle_set_timer(data, query) if is_timer else handle_set_reminder(data, query)
+        msg = _event_reply(query or action.replace("_", " "), raw_res, action)
         return jsonify({"success": True, "message": msg, "active": get_active_data()})
     if request.method == "DELETE":
         data = _json_body()
         raw_res = handle_cancel_reminder(data)
-        msg = dialogue.generate_reply(
-            str(data.get("query") or "cancel reminder"),
-            dialogue.parse_event_result(raw_res, fallback_action="cancel_reminder"),
-            is_voice=False,
-        )
+        msg = _event_reply(str(data.get("query") or "cancel reminder"), raw_res, "cancel_reminder")
         return jsonify({"success": True, "message": msg, "active": get_active_data()})
     return jsonify(get_active_data())
 
@@ -1847,10 +2113,10 @@ def rag_search_endpoint():
         return jsonify({"error": "Empty query"}), 400
     results = rag_engine.search(
         query,
-        target_collections=data.get("collections"),
-        top_k=_safe_int(data.get("top_k"), 5, min_val=1, max_val=50),
-        query_type=data.get("query_type", "auto"),
-        metadata_filter=data.get("metadata_filter"),
+        target_collections=_clean_collections(data.get("collections")),
+        top_k=_safe_int(data.get("top_k"), RAG_TOP_K_DEFAULT, min_val=1, max_val=RAG_TOP_K_MAX),
+        query_type=str(data.get("query_type") or RAG_DEFAULT_QUERY_TYPE),
+        metadata_filter=data.get("metadata_filter") if isinstance(data.get("metadata_filter"), dict) else None,
     )
     return jsonify({"query": query, "results": results})
 
@@ -1864,8 +2130,8 @@ def rag_debug_search_endpoint():
     return jsonify(
         rag_engine.debug_search(
             query,
-            target_collections=data.get("collections"),
-            top_k=_safe_int(data.get("top_k"), 10, min_val=1, max_val=50),
+            target_collections=_clean_collections(data.get("collections")),
+            top_k=_safe_int(data.get("top_k"), RAG_DEBUG_TOP_K_DEFAULT, min_val=1, max_val=RAG_TOP_K_MAX),
         )
     )
 
@@ -1873,7 +2139,7 @@ def rag_debug_search_endpoint():
 @app.route("/api/rag/reindex", methods=["POST"])
 def rag_reindex_endpoint():
     global _reindex_active
-    force = bool(_json_body().get("force", True))
+    force = _as_bool(_json_body().get("force"), True)
     indexer = get_indexer(rag_engine)
 
     with _reindex_lock:
@@ -1931,63 +2197,73 @@ def rag_reindex_endpoint():
     return jsonify({"success": True, "message": "Re-indexing started"})
 
 
+def _load_integration(module_name: str, default_label: str):
+    """Lazily import an optional integration. Returns (module, None) or (None, error_response)."""
+    try:
+        module = importlib.import_module(f"{SERVICES_PACKAGE}.{module_name}")
+    except Exception as exc:
+        logger.warning("[Integration] %s failed to import: %s", module_name, exc)
+        return None, (jsonify({"error": f"{default_label} unavailable"}), 503)
+
+    provider = getattr(module, "PROVIDER_NAME", default_label)
+    checker = getattr(module, "is_available", None) or getattr(module, "is_outlook_available", None)
+    try:
+        available = bool(checker()) if callable(checker) else False
+    except Exception as exc:
+        logger.warning("[Integration] %s availability check failed: %s", module_name, exc)
+        available = False
+    if not available:
+        return None, (jsonify({"error": f"{provider} unavailable"}), 503)
+    return module, None
+
+
 @app.route("/api/emails")
 def emails_endpoint():
-    from amigo.services import mail_integration
-
-    provider = getattr(mail_integration, "PROVIDER_NAME", "Mail service")
-    if not mail_integration.is_outlook_available():
-        return jsonify({"error": f"{provider} unavailable"}), 503
-    count = _safe_int(request.args.get("count"), 5, min_val=1, max_val=50)
-    return jsonify({"emails": mail_integration.get_recent_emails(count)})
+    mail, err = _load_integration(MAIL_MODULE, "Mail service")
+    if err:
+        return err
+    count = _safe_int(request.args.get("count"), EMAIL_DEFAULT_COUNT, min_val=1, max_val=EMAIL_MAX_COUNT)
+    return jsonify({"emails": mail.get_recent_emails(count)})
 
 
 @app.route("/api/emails/unread")
 def emails_unread_endpoint():
-    from amigo.services import mail_integration
-
-    provider = getattr(mail_integration, "PROVIDER_NAME", "Mail service")
-    if not mail_integration.is_outlook_available():
-        return jsonify({"error": f"{provider} unavailable"}), 503
-    count = mail_integration.get_unread_count()
+    mail, err = _load_integration(MAIL_MODULE, "Mail service")
+    if err:
+        return err
+    count = mail.get_unread_count()
     return jsonify({
         "unread_count": count,
-        "emails": mail_integration.get_unread_emails(min(count, 10)) if count > 0 else [],
+        "emails": mail.get_unread_emails(min(count, UNREAD_EMAILS_LIMIT)) if count > 0 else [],
     })
 
 
 @app.route("/api/emails/search", methods=["POST"])
 def emails_search_endpoint():
-    from amigo.services import mail_integration
-
-    provider = getattr(mail_integration, "PROVIDER_NAME", "Mail service")
-    if not mail_integration.is_outlook_available():
-        return jsonify({"error": f"{provider} unavailable"}), 503
     q = str(_json_body().get("query") or "").strip()
     if not q:
         return jsonify({"error": "Empty query"}), 400
-    return jsonify({"query": q, "results": mail_integration.search_emails(q)})
+    mail, err = _load_integration(MAIL_MODULE, "Mail service")
+    if err:
+        return err
+    return jsonify({"query": q, "results": mail.search_emails(q)})
 
 
 @app.route("/api/calendar")
 def calendar_endpoint():
-    from amigo.services import calendar_integration
-
-    provider = getattr(calendar_integration, "PROVIDER_NAME", "Calendar service")
-    if not calendar_integration.is_outlook_available():
-        return jsonify({"error": f"{provider} unavailable"}), 503
-    return jsonify({"events": calendar_integration.get_todays_events()})
+    cal, err = _load_integration(CALENDAR_MODULE, "Calendar service")
+    if err:
+        return err
+    return jsonify({"events": cal.get_todays_events()})
 
 
 @app.route("/api/calendar/upcoming")
 def calendar_upcoming_endpoint():
-    from amigo.services import calendar_integration
-
-    provider = getattr(calendar_integration, "PROVIDER_NAME", "Calendar service")
-    if not calendar_integration.is_outlook_available():
-        return jsonify({"error": f"{provider} unavailable"}), 503
-    days = _safe_int(request.args.get("days"), 7, min_val=1, max_val=90)
-    return jsonify({"events": calendar_integration.get_upcoming_events(days=days)})
+    cal, err = _load_integration(CALENDAR_MODULE, "Calendar service")
+    if err:
+        return err
+    days = _safe_int(request.args.get("days"), CALENDAR_DEFAULT_DAYS, min_val=1, max_val=CALENDAR_MAX_DAYS)
+    return jsonify({"events": cal.get_upcoming_events(days=days)})
 
 
 @app.route("/api/proactive/status")
@@ -2025,7 +2301,7 @@ def api_proactive_acknowledge():
 @app.route("/api/proactive/trigger", methods=["POST"])
 def api_proactive_trigger():
     data = _json_body()
-    level = str(data.get("level") or "info")
+    level = str(data.get("level") or PROACTIVE_DEFAULT_LEVEL)
     message = data.get("message")
     if not isinstance(message, str):
         message = ""
@@ -2066,8 +2342,8 @@ def _cleanup_all() -> None:
     ):
         try:
             fn()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[Cleanup] step failed: %s", exc)
 
 
 def _graceful_exit(code: int = 0) -> None:
@@ -2086,9 +2362,30 @@ def _load_llm_background() -> None:
 
         warmup_router_prefix()
     except Exception as e:
+        logger.exception("[%s] Model load failed", SERVICE_NAME)
         _llm_load_error = e
     finally:
         _llm_ready.set()
+
+
+def _run_optional(label: str, fn: Callable[[], Any]) -> None:
+    try:
+        fn()
+    except Exception as exc:
+        logger.debug("[%s] Optional startup step '%s' skipped: %s", SERVICE_NAME, label, exc)
+
+
+def _warm_web_search() -> None:
+    from amigo.services.web_search import warmup
+
+    warmup()
+
+
+def _start_hotkeys() -> None:
+    # The broadcast callback is already wired at import time.
+    from amigo.ui import hotkey_service
+
+    hotkey_service.start_hotkey_service()
 
 
 def initialize_amigo_async() -> None:
@@ -2097,30 +2394,23 @@ def initialize_amigo_async() -> None:
     _llm_load_error = None
     _llm_ready.clear()
 
+    # Model loading is the longest step, so start it first and let everything else overlap
+    # with it. (Previously the web-search warmup ran synchronously before the model started.)
+    threading.Thread(target=_load_llm_background, daemon=True, name="LLMLoader").start()
+
     rag_engine.init_rag(background=True)
     threading.Thread(
-        target=lambda: rag_engine.build_native_memory_context(""),
+        target=lambda: _run_optional("rag-warmup", lambda: rag_engine.build_native_memory_context("")),
         daemon=True,
         name="RAGWarmup",
     ).start()
     start_background_indexer(rag_engine, interval_minutes=INDEXER_INTERVAL_MINUTES)
-
-    try:
-        from amigo.services.web_search import warmup
-
-        warmup()
-    except Exception:
-        pass
-
-    try:
-        from amigo.ui import hotkey_service
-
-        hotkey_service.set_broadcast_callback(broadcaster.broadcast)
-        hotkey_service.start_hotkey_service()
-    except Exception:
-        pass
-
-    threading.Thread(target=_load_llm_background, daemon=True, name="LLMLoader").start()
+    threading.Thread(
+        target=lambda: _run_optional("web-search-warmup", _warm_web_search),
+        daemon=True,
+        name="WebSearchWarmup",
+    ).start()
+    _run_optional("hotkey-service", _start_hotkeys)
 
     start_time = time.time()
     while not _llm_ready.wait(timeout=LLM_POLL_INTERVAL):
@@ -2147,7 +2437,9 @@ def launch_server(host: str = SERVER_HOST, port: int = DEFAULT_PORT, open_browse
 
     if open_browser:
         browser_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
-        threading.Timer(BROWSER_OPEN_DELAY, lambda: webbrowser.open(f"http://{browser_host}:{port}")).start()
+        opener = threading.Timer(BROWSER_OPEN_DELAY, lambda: webbrowser.open(f"http://{browser_host}:{port}"))
+        opener.daemon = True
+        opener.start()
 
     init_reminders(
         speak_callback=speak,
@@ -2158,9 +2450,9 @@ def launch_server(host: str = SERVER_HOST, port: int = DEFAULT_PORT, open_browse
     try:
         from werkzeug.serving import run_simple
 
+        # A bind failure (e.g. port in use) now surfaces as-is instead of being masked by
+        # a second, identical attempt through app.run().
         run_simple(host, port, app, use_reloader=False, threaded=True)
-    except Exception:
-        app.run(host=host, port=port, debug=False, use_reloader=False)
     finally:
         _cleanup_all()
 
@@ -2175,4 +2467,4 @@ if __name__ == "__main__":
         _info.get("tts_engine") or "unconfigured",
     )
     initialize_amigo_async()
-    launch_server(host=SERVER_HOST, port=DEFAULT_PORT, open_browser=True)
+    launch_server(host=SERVER_HOST, port=DEFAULT_PORT, open_browser=OPEN_BROWSER_ON_START)

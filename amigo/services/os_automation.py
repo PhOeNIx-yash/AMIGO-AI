@@ -1,41 +1,27 @@
 """
-Unified PC Control & Windows Settings Engine for Amigo (Single-File One-Stop Solution).
+Unified PC Control & Windows Settings Engine for Amigo (Single-File Solution).
 
-Consolidates OS automation, hardware controls, Windows settings manipulation,
-live OS discovery, and Settings URI launching into one self-contained module —
-replacing `os_automation.py`, `os_settings.py`, and `settings_catalog.json`.
-
-Intelligence without hardcoding
--------------------------------
-* Zero hardcoded spoken phrase lists, English filler dictionaries, or manual synonym tables.
-* Live OS introspection discovers controls directly from the running Windows machine:
-    - Power plans & all power settings      -> `powercfg /list` & `powercfg /qh`
-    - Wireless radios (Wi-Fi, BT, etc.)     -> WinRT `Windows.Devices.Radios`
-    - Time zones                            -> `tzutil /l`
-    - `ms-settings:` page URIs              -> scanned live from `SystemSettings.dll`
-    - Running apps & product names          -> process stems, Win32 version metadata, window titles
-* 3-tier intelligent resolution:
-    1. Fast lexical & compound-token matching (<1 ms, zero LLM overhead).
-    2. Optional local-LLM semantic disambiguation over live discovered controls when
-       phrasing is indirect, multilingual, or uses unfamiliar synonyms.
-    3. Windows Settings app UI Automation fallback (`uiautomation`) for any setting
-       not exposed through a direct API.
-
-Public API (100% drop-in compatible with both `os_automation` and `os_settings`)
---------------------------------------------------------------------------------
-Input & Navigation : type_text, search_and_type, scroll_down, scroll_up,
-                     new_tab, close_tab, next_tab, prev_tab, press_shortcut
-Windows & Apps     : window_action, close_app
-Power & Shell      : lock_pc, sleep_pc, hibernate_pc, shutdown_pc, restart_pc,
-                     cancel_shutdown, empty_recycle_bin, flush_dns, restart_explorer
-Media & Audio      : next_track, prev_track, play_pause_media, get_system_media_info,
-                     get_volume, set_volume, volume_up, volume_down,
-                     get_mute, mute, unmute
-Display & Status   : get_brightness, set_brightness, get_system_status
-Settings Engine    : change_setting, change_setting_structured,
-                     get_setting, get_setting_structured, get_setting_state,
-                     toggle_setting, list_settings, resolve_setting, open_setting,
-                     reload_catalog, validate_catalog
+Architecture
+------------
+* Zero hardcoded English phrase lists, synonym tables, filler dictionaries, or
+  regex/fuzzy word-scoring parsers pretending to be NLP.
+* Clean separation of concerns:
+    - Technical Windows ABI bindings (Registry paths, SystemParametersInfo IDs,
+      WinRT Radio APIs, ConsentStore capabilities, local hardware callables).
+    - Live OS introspection (`powercfg /list`, `powercfg /qh`, `tzutil /l`,
+      WinRT `Windows.Devices.Radios`, PE executable metadata, and live
+      `ms-settings:` URI scanning from Windows system DLLs).
+    - Real AI understanding via Amigo's local LLM (`query_local_llm`) whenever an
+      input is not already an exact structured control ID/value (handles indirect
+      phrasing, synonyms, unit conversion, and non-English queries natively).
+    - Accurate Windows 11 state verification:
+        * Privacy capabilities (`location`, `webcam`, `microphone`) read and enforce
+          both device-level (`HKLM`) and per-user (`HKCU`) ConsentStore plus Group
+          Policy locks — never reporting success when the master toggle stays off.
+        * Airplane mode checks `SystemRadioState` before falling back to WinRT radios.
+        * UI Automation targets the actual Settings `ApplicationFrameWindow`, uses
+          the local LLM to pick the live control (`TogglePattern`, `InvokePattern`,
+          `RangeValuePattern`, `ExpandCollapsePattern`), and re-reads state afterward.
 """
 
 from __future__ import annotations
@@ -46,11 +32,10 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
-import difflib
 import functools
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -75,7 +60,7 @@ else:
 
 try:
     from amigo.core import dialogue
-except Exception:  # Standalone / unit-test fallback
+except Exception:  # Standalone / test fallback
     dialogue = None
 
 try:
@@ -104,7 +89,7 @@ except Exception:
 
 
 # --------------------------------------------------------------------------- #
-# Logging
+# Logging & Runtime Configuration (AMIGO_* env vars)
 # --------------------------------------------------------------------------- #
 log = logging.getLogger("os_automation")
 if not log.handlers:
@@ -114,10 +99,6 @@ if not log.handlers:
     log.setLevel(logging.INFO)
     log.propagate = False
 
-
-# --------------------------------------------------------------------------- #
-# Configuration (Overridable via AMIGO_* environment variables)
-# --------------------------------------------------------------------------- #
 FOCUS_SETTLE_DELAY = _env_number("AMIGO_FOCUS_DELAY", 0.1)
 NEW_TAB_DELAY = _env_number("AMIGO_NEW_TAB_DELAY", 0.3)
 TYPE_INTERVAL = _env_number("AMIGO_TYPE_INTERVAL", 0.015)
@@ -125,27 +106,20 @@ DEFAULT_SCROLL = _env_number("AMIGO_SCROLL_AMOUNT", 600, int)
 DEFAULT_VOLUME_STEP = _env_number("AMIGO_VOLUME_STEP", 10, int)
 DEFAULT_RESTART_DELAY = _env_number("AMIGO_RESTART_DELAY", 30, int)
 CLOSE_GRACE_SECONDS = _env_number("AMIGO_CLOSE_GRACE", 2.0)
-FUZZY_CUTOFF = _env_number("AMIGO_FUZZY_CUTOFF", 0.78)
 MEDIA_QUERY_TIMEOUT = _env_number("AMIGO_MEDIA_TIMEOUT", 8.0)
 SUBPROCESS_TIMEOUT = _env_number("AMIGO_SUBPROCESS_TIMEOUT", 12.0)
 PYAUTOGUI_FAILSAFE = os.environ.get("AMIGO_PYAUTOGUI_FAILSAFE", "0") == "1"
 
-MATCH_CUTOFF = _env_number("AMIGO_SETTINGS_CUTOFF", 0.60)
-OPTION_COVER = _env_number("AMIGO_SETTINGS_OPTION_COVER", 0.78)
-CONFIDENT_SCORE = _env_number("AMIGO_SETTINGS_CONFIDENT", 0.84)
-AMBIGUITY_MARGIN = _env_number("AMIGO_SETTINGS_MARGIN", 0.06)
-DEFAULT_TIME_UNIT_SECONDS = _env_number("AMIGO_SETTINGS_DEFAULT_UNIT", 60, int)
 CMD_TIMEOUT = _env_number("AMIGO_SETTINGS_CMD_TIMEOUT", 15.0)
 RADIO_TIMEOUT = _env_number("AMIGO_SETTINGS_RADIO_TIMEOUT", 10.0)
 CACHE_SECONDS = _env_number("AMIGO_SETTINGS_CACHE", 30.0)
 VERIFY_DELAY = _env_number("AMIGO_SETTINGS_VERIFY_DELAY", 0.20)
-VERIFY_ASYNC_TIMEOUT = _env_number("AMIGO_SETTINGS_VERIFY_TIMEOUT", 2.0)
-LLM_SEMANTIC_RESOLVE = os.environ.get("AMIGO_SETTINGS_LLM_RESOLVE", "1") != "0"
+VERIFY_ASYNC_TIMEOUT = _env_number("AMIGO_SETTINGS_VERIFY_TIMEOUT", 2.5)
+LLM_RESOLVE_ENABLED = os.environ.get("AMIGO_SETTINGS_LLM_RESOLVE", "1") != "0"
 UI_FALLBACK = os.environ.get("AMIGO_SETTINGS_UI_FALLBACK", "1") != "0"
-UI_OPEN_DELAY = _env_number("AMIGO_SETTINGS_UI_OPEN_DELAY", 1.5)
-UI_STEP_DELAY = _env_number("AMIGO_SETTINGS_UI_STEP_DELAY", 1.0)
 UI_TIMEOUT = _env_number("AMIGO_SETTINGS_UI_TIMEOUT", 6.0)
-UI_MAX_DEPTH = _env_number("AMIGO_SETTINGS_UI_DEPTH", 25, int)
+UI_OPEN_DELAY = _env_number("AMIGO_SETTINGS_UI_OPEN_DELAY", 1.2)
+UI_MAX_DEPTH = _env_number("AMIGO_SETTINGS_UI_DEPTH", 24, int)
 
 MAX_SHUTDOWN_DELAY = 315_360_000
 
@@ -154,7 +128,7 @@ MEDIA_SCRIPT = Path(os.environ.get("AMIGO_MEDIA_SCRIPT", _BASE_DIR / "get_media.
 ALIAS_FILE = Path(os.environ.get("AMIGO_APP_ALIASES", _BASE_DIR / "app_aliases.json"))
 USER_CATALOG_FILE = Path(os.environ.get("AMIGO_SETTINGS_USER_CATALOG", _BASE_DIR / "settings_user.json"))
 
-# Windows ABI safety constants (never terminate OS kernel/session processes)
+# Windows OS safety constants (never terminate kernel/session processes or shell desktop)
 _PROTECTED_PROCESSES = frozenset({
     "system", "system idle process", "registry", "smss", "csrss", "wininit",
     "winlogon", "services", "lsass", "svchost", "dwm", "fontdrvhost", "sihost",
@@ -166,15 +140,13 @@ _SHELL_WINDOW_CLASSES = frozenset({
     "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
 })
 
-# Standard HID / PyAutoGUI key canonicalization
-_KEY_ALIASES = {
-    "control": "ctrl", "ctl": "ctrl", "windows": "win", "window": "win",
-    "super": "win", "escape": "esc", "return": "enter", "del": "delete",
-    "pgup": "pageup", "pgdn": "pagedown", "spacebar": "space",
-}
-_MULTIWORD_KEYS = {
-    "page up": "pageup", "page down": "pagedown", "print screen": "printscreen",
-    "caps lock": "capslock", "num lock": "numlock", "scroll lock": "scrolllock",
+# Canonical HID keycodes for PyAutoGUI's KEYBOARD_KEYS API
+_KEY_NORMALIZE = {
+    "control": "ctrl",
+    "windows": "win",
+    "escape": "esc",
+    "return": "enter",
+    "del": "delete",
 }
 _WINDOW_HOTKEYS = {
     "minimize_all": ("win", "d"),
@@ -189,6 +161,9 @@ _WINDOW_HOTKEYS = {
 # Win32 ABI constants
 WM_CLOSE = 0x0010
 WM_SETTINGCHANGE = 0x001A
+SW_SHOW = 5
+SW_RESTORE = 9
+VK_MENU = 0x12
 HWND_BROADCAST = 0xFFFF
 SMTO_ABORTIFHUNG = 0x0002
 SHCNE_ASSOCCHANGED = 0x08000000
@@ -219,13 +194,12 @@ _REG_TYPES = {
     "expand_sz": "REG_EXPAND_SZ",
 }
 _VALID_KINDS = frozenset({"toggle", "choice", "number", "text", "action"})
-_VALID_TARGETS = frozenset({"registry", "spi", "command", "radio", "callable"})
+_VALID_TARGETS = frozenset({"registry", "spi", "command", "radio", "callable", "privacy_capability", "ui"})
+_VALID_OPERATIONS = frozenset({"set", "toggle", "increase", "decrease"})
 
 if pyautogui is not None:
     pyautogui.FAILSAFE = PYAUTOGUI_FAILSAFE
 
-
-# Single shared background worker pool for WinRT async bridges (cleanly shut down at exit)
 _WINRT_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix="amigo-pc-winrt")
 atexit.register(_WINRT_POOL.shutdown, wait=False)
 
@@ -283,7 +257,9 @@ def _render_reply(query: str, res: dict[str, Any]) -> str:
         val = data.get("description") or data.get("label") or data.get("formatted_value") or data.get("value")
         name = data.get("setting") or res.get("action") or "done"
         return f"{name}: {val}" if val is not None else str(name)
-    return str(res.get("details") or res.get("error") or res.get("status") or "failed")
+    err = res.get("error")
+    err_str = (err.get("details") or err.get("message") or err.get("code")) if isinstance(err, dict) else err
+    return str(res.get("details") or err_str or res.get("status") or "failed")
 
 
 # --------------------------------------------------------------------------- #
@@ -301,7 +277,6 @@ def _require_windows() -> None:
 
 
 def _guarded(label: str, default=False):
-    """Log-and-return-default decorator so no automation call can crash the assistant."""
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
@@ -314,6 +289,14 @@ def _guarded(label: str, default=False):
     return deco
 
 
+def _slug(text: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(text or "").strip().lower()).strip("_")
+
+
+def _squash(text: Any) -> str:
+    return re.sub(r"[^\w]+", "", str(text or "").lower(), flags=re.UNICODE)
+
+
 def _to_int(value, default=None) -> int | None:
     try:
         return int(float(value))
@@ -321,33 +304,55 @@ def _to_int(value, default=None) -> int | None:
         return default
 
 
+def _to_float_strict(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(float(value)) else None
+    s = str(value).strip().rstrip("%")
+    if not s:
+        return None
+    try:
+        num = float(s)
+        return num if math.isfinite(num) else None
+    except ValueError:
+        return None
+
+
+def _to_toggle_state(value: Any) -> str | None:
+    """Strict canonical toggle parsing (bool / 0 / 1 / 'on' / 'off' / 'true' / 'false' only)."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value == 1:
+            return "on"
+        if value == 0:
+            return "off"
+        return None
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if s in ("on", "true", "1"):
+        return "on"
+    if s in ("off", "false", "0"):
+        return "off"
+    if s == "toggle":
+        return "toggle"
+    return None
+
+
 def _parse_percent(level) -> int:
-    if isinstance(level, (int, float)):
-        value = float(level)
-    else:
-        m = re.search(r"-?\d+(?:\.\d+)?", str(level))
-        if not m:
-            raise ValueError(f"no number found in {level!r}")
-        value = float(m.group())
-    return max(0, min(100, int(round(value))))
+    num = _to_float_strict(level)
+    if num is None:
+        raise ValueError(f"invalid numeric percentage: {level!r}")
+    return max(0, min(100, int(round(num))))
 
 
-def _fmt_num(n) -> str:
+def _fmt_num(n: float | int | None) -> str:
     if n is None:
         return ""
     f = float(n)
     return str(int(f)) if f.is_integer() else f"{f:.1f}"
-
-
-def _human_seconds(sec: float) -> str:
-    s = int(round(sec))
-    if s <= 0:
-        return "never"
-    if s % 3600 == 0:
-        return f"{s // 3600}h"
-    if s % 60 == 0:
-        return f"{s // 60}m"
-    return f"{s}s"
 
 
 def _is_admin() -> bool:
@@ -411,6 +416,40 @@ def _ps_argv(script: str) -> list[str]:
     ]
 
 
+def _query_llm_json(system_prompt: str, user_prompt: str, max_tokens: int = 96) -> dict[str, Any] | None:
+    """Queries Amigo's local LLM for structured JSON output. Never holds internal locks."""
+    if not LLM_RESOLVE_ENABLED:
+        return None
+    try:
+        from amigo.core.llm_agent import query_local_llm
+    except Exception:
+        return None
+    try:
+        raw = query_local_llm(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            system_prompt="",
+            max_tokens=max_tokens,
+            temperature=0.0,
+            thinking=False,
+            sanitize=False,
+            response_format={"type": "json_object"},
+        )
+    except Exception as exc:
+        log.debug("LLM JSON resolution skipped: %s", exc)
+        return None
+    if not raw:
+        return None
+    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.I).strip()
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(cleaned[start:end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # Unified Private Win32 ctypes Bindings
 # --------------------------------------------------------------------------- #
@@ -467,6 +506,18 @@ def _user32():
                 u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
                 u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
                 u.GetForegroundWindow.restype = wintypes.HWND
+                u.SetForegroundWindow.argtypes = [wintypes.HWND]
+                u.SetForegroundWindow.restype = wintypes.BOOL
+                u.BringWindowToTop.argtypes = [wintypes.HWND]
+                u.BringWindowToTop.restype = wintypes.BOOL
+                u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+                u.ShowWindow.restype = wintypes.BOOL
+                u.IsIconic.argtypes = [wintypes.HWND]
+                u.IsIconic.restype = wintypes.BOOL
+                u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+                u.AttachThreadInput.restype = wintypes.BOOL
+                u.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+                u.AllowSetForegroundWindow.restype = wintypes.BOOL
                 u.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
                 u.SendInput.restype = wintypes.UINT
                 u.LockWorkStation.restype = wintypes.BOOL
@@ -487,7 +538,7 @@ def _user32():
 
 
 def _read_exe_product_labels(exe_path: str) -> str:
-    """Dynamically reads FileDescription & ProductName from a PE executable (no hardcoded app map)."""
+    """Dynamically reads FileDescription & ProductName from a PE executable."""
     if not _IS_WINDOWS or not exe_path:
         return ""
     norm = exe_path.lower()
@@ -610,7 +661,6 @@ def _press_media_key(vk: int, gui_name: str) -> None:
 # 1. Input, Typing, Scrolling, Browser Tabs & Shortcuts
 # --------------------------------------------------------------------------- #
 def _send_unicode(text: str) -> None:
-    """Types arbitrary Unicode text (Indic scripts, emoji, accents, symbols) via SendInput."""
     u = _user32()
     gui = _gui()
     for segment in re.split(r"(\n|\t)", text.replace("\r\n", "\n")):
@@ -647,39 +697,32 @@ def _type_literal(text: str) -> None:
 
 @_guarded("typing text")
 def type_text(text) -> bool:
-    """Types text into the active window/application."""
     if not text:
         return False
-    text = str(text)
     time.sleep(FOCUS_SETTLE_DELAY)
-    _type_literal(text)
-    log.info("Typed text (%d chars)", len(text))
+    _type_literal(str(text))
     return True
 
 
 @_guarded("search_and_type")
 def search_and_type(text) -> bool:
-    """Types text into the active input field/search bar and presses Enter."""
     if not text:
         return False
     time.sleep(FOCUS_SETTLE_DELAY)
     _type_literal(str(text))
     _gui().press("enter")
-    log.info("Searched & typed: %s", text)
     return True
 
 
 @_guarded("scrolling down")
 def scroll_down(amount=DEFAULT_SCROLL) -> bool:
-    n = _to_int(amount, DEFAULT_SCROLL)
-    _gui().scroll(-abs(n))
+    _gui().scroll(-abs(_to_int(amount, DEFAULT_SCROLL)))
     return True
 
 
 @_guarded("scrolling up")
 def scroll_up(amount=DEFAULT_SCROLL) -> bool:
-    n = _to_int(amount, DEFAULT_SCROLL)
-    _gui().scroll(abs(n))
+    _gui().scroll(abs(_to_int(amount, DEFAULT_SCROLL)))
     return True
 
 
@@ -717,21 +760,12 @@ def _normalize_keys(keys) -> list[str]:
     if isinstance(keys, (list, tuple)):
         parts = [str(k) for k in keys]
     else:
-        text = str(keys).strip().lower()
-        for phrase, key in _MULTIWORD_KEYS.items():
-            text = text.replace(phrase, key)
-        parts = re.split(r"[\s+,]+", text)
-    out = []
-    for p in parts:
-        p = p.strip().lower()
-        if p and p != "arrow":
-            out.append(_KEY_ALIASES.get(p, p))
-    return out
+        parts = re.split(r"[\s+,]+", str(keys).strip().lower())
+    return [_KEY_NORMALIZE.get(p.strip().lower(), p.strip().lower()) for p in parts if p.strip()]
 
 
 @_guarded("pressing shortcut")
 def press_shortcut(keys) -> bool:
-    """Presses a combination of keys (e.g. 'ctrl+c', 'alt+tab')."""
     gui = _gui()
     key_list = _normalize_keys(keys)
     if not key_list:
@@ -755,7 +789,7 @@ def press_shortcut(keys) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# 2. Window Management & Intelligent App Closing
+# 2. Window Management & Intelligent App Closing (LLM fallback, no blind fuzzy)
 # --------------------------------------------------------------------------- #
 def _close_foreground_window() -> bool:
     _require_windows()
@@ -773,7 +807,7 @@ def _close_foreground_window() -> bool:
 
 @_guarded("window action")
 def window_action(action) -> bool:
-    name = re.sub(r"[\s-]+", "_", str(action).strip().lower())
+    name = _slug(action)
     if name == "close_window":
         return _close_foreground_window()
     keys = _WINDOW_HOTKEYS.get(name)
@@ -784,12 +818,7 @@ def window_action(action) -> bool:
     return True
 
 
-def _squash(s: str) -> str:
-    return re.sub(r"[^\w]+", "", s.lower(), flags=re.UNICODE)
-
-
 def _load_app_aliases() -> dict[str, str]:
-    """Optional user-editable {"name": "process_or_window"} JSON file."""
     try:
         data = json.loads(ALIAS_FILE.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
@@ -799,11 +828,6 @@ def _load_app_aliases() -> dict[str, str]:
     except Exception as exc:
         log.warning("Could not read optional alias file %s: %s", ALIAS_FILE, exc)
     return {}
-
-
-def _normalize_app_name(app_name: str) -> str:
-    raw = (app_name or "").strip().rstrip(".!?,;:")
-    return re.sub(r"[^\w\s-]", "", raw.lower(), flags=re.UNICODE).strip()
 
 
 def _close_process_group(procs, windows, *, allow_terminate: bool, force: bool) -> bool:
@@ -852,21 +876,186 @@ def _close_process_group(procs, windows, *, allow_terminate: bool, force: bool) 
     return closed_any
 
 
+
+def _focus_hwnd(hwnd: int) -> bool:
+    """Reliably restore and bring a Win32 window handle to the foreground."""
+    _require_windows()
+    u = _user32()
+    if not hwnd or not u.IsWindow(hwnd):
+        return False
+
+    try:
+        u.ShowWindow(hwnd, SW_RESTORE if u.IsIconic(hwnd) else SW_SHOW)
+    except Exception:
+        pass
+
+    fg_hwnd = u.GetForegroundWindow()
+    if fg_hwnd == hwnd:
+        return True
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=False)
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = u.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+    target_tid = u.GetWindowThreadProcessId(hwnd, None)
+
+    attached_fg = False
+    attached_target = False
+    try:
+        try:
+            u.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
+        except Exception:
+            pass
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(u.AttachThreadInput(cur_tid, fg_tid, True))
+        if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+            attached_target = bool(u.AttachThreadInput(cur_tid, target_tid, True))
+
+        u.BringWindowToTop(hwnd)
+        u.SetForegroundWindow(hwnd)
+    finally:
+        if attached_target:
+            u.AttachThreadInput(cur_tid, target_tid, False)
+        if attached_fg:
+            u.AttachThreadInput(cur_tid, fg_tid, False)
+
+    if u.GetForegroundWindow() == hwnd:
+        return True
+
+    # Windows foreground lock fallback: brief Alt press/release allows SetForegroundWindow
+    try:
+        u.keybd_event(VK_MENU, 0, 0, 0)
+        u.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        u.BringWindowToTop(hwnd)
+        u.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+    return u.GetForegroundWindow() == hwnd
+
+
+def _find_matching_window_hwnd(app_name: str) -> int | None:
+    """Find the best visible top-level window matching app_name via process stem, PE metadata, or title."""
+    raw = str(app_name or "").strip().rstrip(".!?,;:")
+    if not raw or not _IS_WINDOWS:
+        return None
+    import psutil
+
+    clean = _load_app_aliases().get(raw.lower(), raw.lower())
+    target = _squash(clean)
+    if not target:
+        return None
+    target_tokens = [t for t in re.split(r"[\s._-]+", clean) if len(t) >= 2]
+
+    windows = _enum_visible_windows()
+    if not windows:
+        return None
+
+    pid_to_stem: dict[int, str] = {}
+    pid_to_exe: dict[int, str] = {}
+    window_pids = {pid for _h, pid, _t, _c in windows}
+    for p in psutil.process_iter(["pid", "name", "exe"]):
+        try:
+            if p.pid not in window_pids:
+                continue
+            stem = re.sub(r"\.exe$", "", (p.info.get("name") or "").lower())
+            if stem:
+                pid_to_stem[p.pid] = stem
+            if p.info.get("exe"):
+                pid_to_exe[p.pid] = p.info["exe"]
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    best_hwnd: int | None = None
+    best_score = 0
+
+    for hwnd, pid, title, _cls in windows:
+        stem = pid_to_stem.get(pid, "")
+        meta = _read_exe_product_labels(pid_to_exe.get(pid, "")) if pid in pid_to_exe else ""
+        stem_sq = _squash(stem)
+        meta_sq = _squash(meta)
+        title_sq = _squash(title)
+
+        score = 0
+        if stem_sq and stem_sq == target:
+            score = 1000
+        elif meta_sq and meta_sq == target:
+            score = 950
+        elif title_sq and title_sq == target:
+            score = 920
+        elif stem_sq and len(target) >= 3 and (target in stem_sq or (len(stem_sq) >= 4 and stem_sq in target)):
+            score = 840
+        elif meta_sq and len(target) >= 3 and target in meta_sq:
+            score = 800
+        elif title_sq and len(target) >= 3 and target in title_sq:
+            score = 760
+        elif target_tokens:
+            haystack = f"{stem} {meta} {title}".lower()
+            if all(tok in haystack for tok in target_tokens):
+                score = 720
+
+        if score > best_score:
+            best_score = score
+            best_hwnd = hwnd
+
+    return best_hwnd if best_score >= 720 else None
+
+
+@_guarded("focusing app")
+def focus_app(app_name: str, timeout: float = 2.5) -> bool:
+    """Bring a running desktop application's window to the foreground, polling up to `timeout` seconds."""
+    if not app_name or not _IS_WINDOWS:
+        return False
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        hwnd = _find_matching_window_hwnd(app_name)
+        if hwnd is not None:
+            if _focus_hwnd(hwnd):
+                time.sleep(FOCUS_SETTLE_DELAY)
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.12)
+
+
+focus_window = focus_app
+activate_window = focus_app
+
+
+def get_foreground_window_info() -> dict[str, str]:
+    """Return title, process stem, and class of the active foreground window."""
+    if not _IS_WINDOWS:
+        return {"title": "", "process": "", "class": ""}
+    try:
+        hwnd = _user32().GetForegroundWindow()
+        if not hwnd:
+            return {"title": "", "process": "", "class": ""}
+        pid, title, cls = _window_info(hwnd)
+        proc_name = ""
+        try:
+            import psutil
+            proc_name = re.sub(r"\.exe$", "", psutil.Process(pid).name().lower())
+        except Exception:
+            pass
+        return {"title": title, "process": proc_name, "class": cls}
+    except Exception:
+        return {"title": "", "process": "", "class": ""}
+
+
 @_guarded("closing app")
 def close_app(app_name: str = "", force: bool = False) -> bool:
     """
-    Dynamically closes an application by name (or foreground window if omitted).
-    Resolves against: (1) process stem, (2) PE FileDescription/ProductName metadata,
-    (3) fuzzy windowed process stems, and (4) visible window titles.
+    Closes a running app by exact process stem, PE FileDescription/ProductName metadata,
+    visible window title, or local-LLM disambiguation over currently open windows.
     """
-    clean = _normalize_app_name(app_name)
-    if not clean:
+    raw = str(app_name or "").strip().rstrip(".!?,;:")
+    if not raw:
         return window_action("close_window")
 
     _require_windows()
     import psutil
 
-    clean = _load_app_aliases().get(clean, clean)
+    clean = _load_app_aliases().get(raw.lower(), raw.lower())
     protected = _protected_pids()
     windows = _enum_visible_windows()
     windowed_pids = {pid for _h, pid, _t, _c in windows}
@@ -884,52 +1073,51 @@ def close_app(app_name: str = "", force: bool = False) -> bool:
             continue
 
     target = _squash(clean)
-    tokens = [t for t in re.findall(r"\w+", clean.lower(), flags=re.UNICODE) if t]
 
-    # Tier 1: exact squashed process name
+    # 1. Exact process stem match
     exact = [s for s in procs_by_stem if _squash(s) == target]
     if exact:
-        procs = [p for s in exact for p in procs_by_stem[s]]
-        return _close_process_group(procs, windows, allow_terminate=True, force=force)
+        return _close_process_group([p for s in exact for p in procs_by_stem[s]], windows, allow_terminate=True, force=force)
 
-    # Tier 2: executable FileDescription / ProductName metadata on windowed processes
-    # (e.g., "Visual Studio Code" -> Code.exe, "Microsoft Edge" -> msedge.exe, zero hardcode)
-    meta_matches: list[str] = []
+    # 2. Exact PE FileDescription / ProductName match on windowed apps
+    meta_by_stem: dict[str, str] = {}
+    meta_hits: list[str] = []
     for stem, ps in procs_by_stem.items():
         if not any(p.pid in windowed_pids for p in ps):
             continue
-        exe_path = stem_exe_path.get(stem, "")
-        meta_text = _read_exe_product_labels(exe_path)
-        if not meta_text:
+        meta_text = _read_exe_product_labels(stem_exe_path.get(stem, ""))
+        if meta_text:
+            meta_by_stem[stem] = meta_text
+            if target == _squash(meta_text):
+                meta_hits.append(stem)
+    if len(meta_hits) == 1:
+        return _close_process_group(procs_by_stem[meta_hits[0]], windows, allow_terminate=True, force=force)
+
+    # 4. Semantic LLM selection among actually open windowed processes (zero blind fuzzy guessing)
+    candidates: list[dict[str, Any]] = []
+    pid_to_stem = {p.pid: s for s, ps in procs_by_stem.items() for p in ps}
+    for idx, (hwnd, pid, title, _cls) in enumerate(windows[:25]):
+        if pid in protected:
             continue
-        low_meta = meta_text.lower()
-        if target == _squash(meta_text) or (tokens and all(tok in low_meta for tok in tokens)):
-            meta_matches.append(stem)
-    if len(meta_matches) == 1:
-        return _close_process_group(procs_by_stem[meta_matches[0]], windows, allow_terminate=True, force=force)
+        stem = pid_to_stem.get(pid, "")
+        meta = meta_by_stem.get(stem, "")
+        candidates.append({"index": idx, "hwnd": hwnd, "stem": stem, "app": meta, "title": title[:80]})
+    if candidates:
+        listing = "\n".join(f"[{c['index']}] {c['stem']} | {c['app']} | {c['title']}" for c in candidates)
+        parsed = _query_llm_json(
+            'Select the open window index matching the app the user wants to close. Output ONLY JSON: {"index": <int_or_null>}.',
+            f"Open windows:\n{listing}\n\nTarget: {raw}",
+            max_tokens=32,
+        )
+        sel = parsed.get("index") if parsed else None
+        if isinstance(sel, int):
+            chosen = next((c for c in candidates if c["index"] == sel), None)
+            if chosen is not None:
+                _post_close([chosen["hwnd"]])
+                remaining = _wait_windows_gone([chosen["hwnd"]], CLOSE_GRACE_SECONDS)
+                return len(remaining) == 0
 
-    # Tier 3: fuzzy windowed process stem (graceful close only)
-    windowed_stems = {
-        _squash(s): s for s, ps in procs_by_stem.items()
-        if any(p.pid in windowed_pids for p in ps)
-    }
-    close = difflib.get_close_matches(target, list(windowed_stems), n=1, cutoff=FUZZY_CUTOFF)
-    if close:
-        stem = windowed_stems[close[0]]
-        return _close_process_group(procs_by_stem[stem], windows, allow_terminate=False, force=False)
-
-    # Tier 4: visible window titles containing every requested token
-    title_hits = [
-        (h, pid, t) for h, pid, t, _c in windows
-        if pid not in protected and tokens and all(tok in t.lower() for tok in tokens)
-    ]
-    if title_hits:
-        hwnds = [h for h, _pid, _t in title_hits]
-        _post_close(hwnds)
-        remaining = _wait_windows_gone(hwnds, CLOSE_GRACE_SECONDS)
-        return len(remaining) < len(hwnds)
-
-    log.info("No running app or window matches '%s'", clean)
+    log.info("No running app or window matches '%s'", raw)
     return False
 
 
@@ -1055,7 +1243,7 @@ def restart_explorer() -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# 4. Media & Audio (Volume, Mute, Playback, Live Track Detection)
+# 4. Media & Audio
 # --------------------------------------------------------------------------- #
 @_guarded("skipping track")
 def next_track() -> bool:
@@ -1301,7 +1489,7 @@ def unmute() -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# 5. Display Brightness & System Status
+# 5. Display Brightness & Aggregate Hardware Telemetry
 # --------------------------------------------------------------------------- #
 def get_brightness() -> int | None:
     try:
@@ -1352,7 +1540,6 @@ def set_brightness(level: int | str) -> tuple[bool, str]:
 
 
 def get_system_status() -> dict[str, Any]:
-    """Real-time CPU, RAM, battery, volume, mute, and brightness telemetry."""
     try:
         import psutil
         cpu = psutil.cpu_percent(interval=0.1)
@@ -1375,7 +1562,8 @@ def get_system_status() -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# 6. Settings Execution Backends (Registry, SPI, Command, WinRT Radio, Callable)
+# 6. Windows Settings Backends
+#    (Registry, SPI, Command, WinRT Radio, ConsentStore Privacy, Callable, UI)
 # --------------------------------------------------------------------------- #
 def _reg_hive(wr, t: dict):
     return getattr(wr, _HIVES[t["hive"].upper()])
@@ -1497,6 +1685,132 @@ def _cmd_read(t: dict):
     return out.strip() or None
 
 
+# --- Windows 10/11 Privacy Capabilities (Location, Camera, Microphone) ----- #
+_P_CONSENT = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
+_APP_PRIVACY_POLICY_VALUE = {
+    "location": "LetAppsAccessLocation",
+    "webcam": "LetAppsAccessCamera",
+    "microphone": "LetAppsAccessMicrophone",
+}
+
+
+def _privacy_cap_policy_blocked(capability: str) -> bool:
+    if capability == "location":
+        try:
+            if _reg_read({
+                "hive": "HKLM",
+                "path": r"SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors",
+                "name": "DisableLocation",
+            }) == 1:
+                return True
+        except Exception:
+            pass
+    pol_name = _APP_PRIVACY_POLICY_VALUE.get(capability)
+    if pol_name:
+        try:
+            # 2 == ForceDeny in Windows AppPrivacy policy
+            if _reg_read({
+                "hive": "HKLM",
+                "path": r"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy",
+                "name": pol_name,
+            }) == 2:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _privacy_cap_read(capability: str) -> str | None:
+    """
+    Effective Windows 11 privacy state across Group Policy, device-level (HKLM),
+    and per-user (HKCU) ConsentStore keys. Returns 'on' only when actually permitted.
+    """
+    if _privacy_cap_policy_blocked(capability):
+        return "off"
+    path = f"{_P_CONSENT}\\{capability}"
+    hklm = _reg_read({"hive": "HKLM", "path": path, "name": "Value"})
+    hkcu = _reg_read({"hive": "HKCU", "path": path, "name": "Value"})
+
+    hklm_s = str(hklm).strip().lower() if hklm is not None else None
+    hkcu_s = str(hkcu).strip().lower() if hkcu is not None else None
+
+    if hklm_s == "deny" or hkcu_s == "deny":
+        return "off"
+    if hklm_s == "allow" and hkcu_s in ("allow", None):
+        return "on"
+    if hkcu_s == "allow" and hklm_s is None:
+        return "on"
+    return None
+
+
+def _privacy_cap_write(capability: str, desired_state: str) -> None:
+    """
+    Updates both HKLM (device-level master switch) and HKCU (per-user switch) cleanly
+    without leaving split/inconsistent state:
+    - Rejects immediately if Group Policy blocks the capability.
+    - If elevated: writes both HKLM and HKCU and verifies the effective state.
+    - If not elevated: only updates HKCU when HKLM already permits/matches desired state;
+      otherwise raises PermissionError so UI Automation can attempt the Settings page
+      or report ADMIN_REQUIRED honestly.
+    """
+    _require_windows()
+    if _privacy_cap_policy_blocked(capability):
+        raise PermissionError(f"{capability} is disabled by Windows Group Policy")
+
+    want_state = _to_toggle_state(desired_state)
+    if want_state not in ("on", "off"):
+        raise ValueError(f"invalid privacy capability state: {desired_state!r}")
+    reg_val = "Allow" if want_state == "on" else "Deny"
+    path = f"{_P_CONSENT}\\{capability}"
+
+    hklm_cur = _reg_read({"hive": "HKLM", "path": path, "name": "Value"})
+    hklm_s = str(hklm_cur).strip().lower() if hklm_cur is not None else None
+    hklm_allows_target = (hklm_s is None) or (hklm_s == reg_val.lower())
+
+    if _is_admin():
+        prev_hklm = hklm_cur
+        prev_hkcu = _reg_read({"hive": "HKCU", "path": path, "name": "Value"})
+        try:
+            _reg_write({"hive": "HKLM", "path": path, "name": "Value", "dtype": "sz"}, reg_val)
+            _reg_write({"hive": "HKCU", "path": path, "name": "Value", "dtype": "sz"}, reg_val)
+        except Exception:
+            if prev_hklm is not None:
+                try:
+                    _reg_write({"hive": "HKLM", "path": path, "name": "Value", "dtype": "sz"}, prev_hklm)
+                except Exception:
+                    pass
+            if prev_hkcu is not None:
+                try:
+                    _reg_write({"hive": "HKCU", "path": path, "name": "Value", "dtype": "sz"}, prev_hkcu)
+                except Exception:
+                    pass
+            raise
+        if _privacy_cap_read(capability) != want_state:
+            raise OSError(f"Windows kept {capability} at '{_privacy_cap_read(capability)}'")
+        return
+
+    # Non-elevated: if HKLM is Deny and user wants Allow (or HKLM Allow vs Deny),
+    # do NOT flip HKCU alone and pretend it worked.
+    if want_state == "on" and hklm_s == "deny":
+        raise PermissionError(
+            f"Device-level {capability} toggle is off in HKLM and requires administrator privileges or Windows Settings"
+        )
+    if not hklm_allows_target and want_state == "off":
+        # Turning off per-user HKCU actually denies access for this user even when HKLM is Allow
+        _reg_write({"hive": "HKCU", "path": path, "name": "Value", "dtype": "sz"}, reg_val)
+        return
+
+    _reg_write({"hive": "HKCU", "path": path, "name": "Value", "dtype": "sz"}, reg_val)
+
+
+# --- Wireless Radios (WinRT + PowerShell WinRT Enum-Safe Bridge) ----------- #
+_SYSTEM_RADIO_STATE_KEY = {
+    "hive": "HKLM",
+    "path": r"SYSTEM\CurrentControlSet\Control\RadioManagement\SystemRadioState",
+    "name": "",
+}
+
+
 def _winrt_radio_api():
     try:
         from winsdk.windows.devices.radios import Radio, RadioAccessStatus, RadioState
@@ -1507,7 +1821,7 @@ def _winrt_radio_api():
 
 def _ps_radio_op(kind: str, new_state: str | None):
     want = kind.lower().replace("_", "")
-    target_state = ("On" if new_state == "on" else "Off") if new_state is not None else ""
+    enum_member = ("On" if new_state == "on" else "Off") if new_state is not None else ""
     ps_script = f"""
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? {{
@@ -1522,39 +1836,53 @@ def _ps_radio_op(kind: str, new_state: str | None):
     }}
     [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
     [Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
-    $acc = Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
-    if ($acc.ToString() -ne 'Allowed') {{ throw "ACCESS_DENIED" }}
+    [Windows.Devices.Radios.RadioState,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+    try {{ Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null }} catch {{}}
     $radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
     $want = '{want}'
     $matched = @($radios | ? {{ $want -eq 'all' -or $_.Kind.ToString().ToLower().Replace('_', '') -eq $want }})
     if ($matched.Count -eq 0) {{ throw "NO_RADIO" }}
-    $targetState = '{target_state}'
-    if (-not $targetState) {{
+    $targetMember = '{enum_member}'
+    if (-not $targetMember) {{
         $states = @($matched | % {{ $_.State.ToString().ToLower() }} | Sort-Object -Unique)
         Write-Output ($states -join ',')
     }} else {{
+        $targetEnum = [Windows.Devices.Radios.RadioState]::$targetMember
         foreach ($r in $matched) {{
-            $res = Await ($r.SetStateAsync($targetState)) ([Windows.Devices.Radios.RadioAccessStatus])
-            if ($res.ToString() -ne 'Allowed') {{ throw "REFUSED" }}
+            $res = Await ($r.SetStateAsync($targetEnum)) ([Windows.Devices.Radios.RadioAccessStatus])
+            if ($res -ne [Windows.Devices.Radios.RadioAccessStatus]::Allowed) {{ throw "REFUSED" }}
         }}
         Write-Output '{new_state or ""}'
     }}
     """
     r = _run([_powershell(), "-NoProfile", "-NonInteractive", "-Command", ps_script], timeout=RADIO_TIMEOUT)
     out, err = (r.stdout or "").strip(), (r.stderr or "").strip()
-    if "ACCESS_DENIED" in err or "ACCESS_DENIED" in out:
-        raise PermissionError("Windows blocked radio access (Settings > Privacy & security)")
     if "NO_RADIO" in err or "NO_RADIO" in out:
         raise OSError(f"no {kind} radio found on this device")
     if "REFUSED" in err or "REFUSED" in out:
         raise PermissionError(f"Windows refused to switch the {kind} radio")
+    if r.returncode != 0 and not out:
+        raise OSError(err[:200] or f"radio command failed ({r.returncode})")
     if new_state is None:
         states = {s.strip().lower() for s in out.split(",") if s.strip()}
+        if not states:
+            return None
+        if kind == "all":
+            return "off" if states == {"off"} else ("on" if "on" in states else None)
         return next(iter(states)) if len(states) == 1 and states <= {"on", "off"} else None
     return new_state
 
 
 def _radio_op(kind: str, new_state: str | None):
+    if kind == "all" and new_state is None and _IS_WINDOWS:
+        try:
+            sys_val = _reg_read(_SYSTEM_RADIO_STATE_KEY)
+            if sys_val == 1:
+                return "off"  # Airplane mode ON => radios OFF
+            if sys_val == 0:
+                return "on"   # Airplane mode OFF => radios enabled
+        except Exception:
+            pass
     try:
         Radio, Access, RadioState = _winrt_radio_api()
     except ImportError:
@@ -1562,8 +1890,10 @@ def _radio_op(kind: str, new_state: str | None):
     want = kind.lower().replace("_", "")
 
     async def go():
-        if await Radio.request_access_async() != Access.ALLOWED:
-            raise PermissionError("Windows blocked radio access (Settings > Privacy & security)")
+        try:
+            await Radio.request_access_async()
+        except Exception:
+            pass
         radios = [
             r for r in await Radio.get_radios_async()
             if want == "all" or r.kind.name.lower().replace("_", "") == want
@@ -1572,6 +1902,8 @@ def _radio_op(kind: str, new_state: str | None):
             raise OSError(f"no {kind} radio found on this device")
         if new_state is None:
             states = {r.state.name.lower() for r in radios}
+            if want == "all":
+                return "off" if states == {"off"} else ("on" if "on" in states else None)
             return next(iter(states)) if len(states) == 1 and states <= {"on", "off"} else None
         target = RadioState.ON if new_state == "on" else RadioState.OFF
         for r in radios:
@@ -1596,6 +1928,8 @@ _LOCAL_CALLABLES: dict[str, Any] = {
     "sleep_pc": sleep_pc,
     "hibernate_pc": hibernate_pc,
     "empty_recycle_bin": empty_recycle_bin,
+    "focus_app": focus_app,
+    "focus_window": focus_window,
 }
 
 
@@ -1626,8 +1960,12 @@ def _target_read(t: dict):
         return _cmd_read(t)
     if kind == "radio":
         return _radio_op(t["radio"], None)
+    if kind == "privacy_capability":
+        return _privacy_cap_read(t["capability"])
     if kind == "callable":
         return _call_read(t)
+    if kind == "ui":
+        return _ui_read(t.get("uri", "ms-settings:"), t.get("control_label", ""))
     raise ValueError(f"unknown target type {kind!r}")
 
 
@@ -1641,8 +1979,19 @@ def _target_write(t: dict, ctx: dict) -> None:
         _cmd_write(t, ctx)
     elif kind == "radio":
         _radio_op(t["radio"], str(ctx["value"]))
+    elif kind == "privacy_capability":
+        _privacy_cap_write(t["capability"], str(ctx["value"]))
     elif kind == "callable":
         _call_write(t, ctx)
+    elif kind == "ui":
+        ok, detail = _ui_interact(
+            target_label=t.get("control_label", ""),
+            operation="set" if ctx.get("state") in ("on", "off") or ctx.get("number") is not None else "toggle",
+            value=ctx.get("state") if ctx.get("state") is not None else ctx.get("number"),
+            direct_uri=t.get("uri"),
+        )
+        if not ok:
+            raise OSError(detail)
     else:
         raise ValueError(f"unknown target type {kind!r}")
 
@@ -1679,7 +2028,7 @@ def _run_after(hooks: list[str]) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 7. Declarative Windows OS Bindings (Technical ABI Only — Zero Phrase Lists)
+# 7. Declarative Windows OS ABI Bindings (No Synonym/Phrase Lists)
 # --------------------------------------------------------------------------- #
 def _reg(
     path: str,
@@ -1709,51 +2058,63 @@ def _spi(set_id: int, get_id: int | None = None, *, mode: str = "uiparam", value
 
 _P_PERSONALIZE = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 _P_EXPLORER_ADV = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-_P_CONSENT = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
 _BOOL_10 = {"on": 1, "off": 0}
 _BOOL_01 = {"on": 0, "off": 1}
-_ALLOW_DENY = {"on": "Allow", "off": "Deny"}
 
 _BUILTIN_BINDINGS: list[dict[str, Any]] = [
-    # Appearance & Personalization
+    # Appearance & Display
     {
         "id": "color_mode", "name": "Windows color mode", "kind": "choice",
+        "settings_uri": "ms-settings:personalization-colors",
         "targets": [
             _reg(_P_PERSONALIZE, "AppsUseLightTheme", values={"light": 1, "dark": 0}),
             _reg(_P_PERSONALIZE, "SystemUsesLightTheme", values={"light": 1, "dark": 0}),
         ],
         "after": ["broadcast:ImmersiveColorSet"],
     },
-    {"id": "transparency_effects", "name": "transparency effects", "kind": "toggle",
+    {"id": "night_light", "name": "Night light", "kind": "toggle",
+     "settings_uri": "ms-settings:nightlight",
+     "targets": [{"type": "ui", "uri": "ms-settings:nightlight", "control_label": "Night light", "values": {"on": "on", "off": "off"}}]},
+    {"id": "transparency_effects", "name": "Transparency effects", "kind": "toggle",
+     "settings_uri": "ms-settings:personalization-colors",
      "targets": [_reg(_P_PERSONALIZE, "EnableTransparency", values=_BOOL_10)],
      "after": ["broadcast:ImmersiveColorSet"]},
-    {"id": "accent_on_taskbar", "name": "accent color on start and taskbar", "kind": "toggle",
+    {"id": "accent_on_taskbar", "name": "Accent color on Start and taskbar", "kind": "toggle",
+     "settings_uri": "ms-settings:personalization-colors",
      "targets": [_reg(_P_PERSONALIZE, "ColorPrevalence", values=_BOOL_10)],
      "after": ["broadcast:ImmersiveColorSet"]},
-    {"id": "accent_on_title_bars", "name": "accent color on title bars", "kind": "toggle",
+    {"id": "accent_on_title_bars", "name": "Accent color on title bars", "kind": "toggle",
+     "settings_uri": "ms-settings:personalization-colors",
      "targets": [_reg(r"Software\Microsoft\Windows\DWM", "ColorPrevalence", values=_BOOL_10)],
      "after": ["broadcast:ImmersiveColorSet"]},
-    {"id": "animations", "name": "animation effects", "kind": "toggle",
+    {"id": "animations", "name": "Animation effects", "kind": "toggle",
+     "settings_uri": "ms-settings:easeofaccess-visualeffects",
      "targets": [_spi(4163, 4162, mode="pvvalue", values=_BOOL_10)]},
-    {"id": "wallpaper", "name": "desktop wallpaper", "kind": "text", "must_exist": True,
+    {"id": "wallpaper", "name": "Desktop wallpaper", "kind": "text", "must_exist": True,
+     "settings_uri": "ms-settings:personalization-background",
      "targets": [_spi(20, mode="string")],
      "read_target": _reg(r"Control Panel\Desktop", "WallPaper", dtype="sz")},
 
     # Taskbar & File Explorer
-    {"id": "taskbar_alignment", "name": "taskbar alignment", "kind": "choice",
+    {"id": "taskbar_alignment", "name": "Taskbar alignment", "kind": "choice",
+     "settings_uri": "ms-settings:taskbar",
      "targets": [_reg(_P_EXPLORER_ADV, "TaskbarAl", values={"left": 0, "center": 1})],
      "after": ["restart_explorer"]},
-    {"id": "taskbar_search", "name": "taskbar search", "kind": "choice",
+    {"id": "taskbar_search", "name": "Taskbar search", "kind": "choice",
+     "settings_uri": "ms-settings:taskbar",
      "targets": [_reg(r"Software\Microsoft\Windows\CurrentVersion\Search", "SearchboxTaskbarMode",
                       values={"hidden": 0, "icon": 1, "box": 2, "label": 3})],
      "after": ["restart_explorer"]},
-    {"id": "task_view_button", "name": "task view button", "kind": "toggle",
+    {"id": "task_view_button", "name": "Task view button", "kind": "toggle",
+     "settings_uri": "ms-settings:taskbar",
      "targets": [_reg(_P_EXPLORER_ADV, "ShowTaskViewButton", values=_BOOL_10, missing="on")],
      "after": ["restart_explorer"]},
-    {"id": "widgets_button", "name": "widgets button", "kind": "toggle",
+    {"id": "widgets_button", "name": "Widgets button", "kind": "toggle",
+     "settings_uri": "ms-settings:taskbar",
      "targets": [_reg(_P_EXPLORER_ADV, "TaskbarDa", values=_BOOL_10, missing="on")],
      "after": ["restart_explorer"]},
-    {"id": "taskbar_autohide", "name": "taskbar auto hide", "kind": "toggle",
+    {"id": "taskbar_autohide", "name": "Taskbar auto hide", "kind": "toggle",
+     "settings_uri": "ms-settings:taskbar",
      "targets": [{
          "type": "command",
          "set_ps": r"$p='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3'; $v=(Get-ItemProperty $p).Settings; $v[8]=[byte]$env:AMIGO_VALUE; Set-ItemProperty $p Settings $v",
@@ -1761,88 +2122,114 @@ _BUILTIN_BINDINGS: list[dict[str, Any]] = [
          "values": {"on": "3", "off": "2"},
      }],
      "after": ["restart_explorer"]},
-    {"id": "taskbar_clock_seconds", "name": "seconds in taskbar clock", "kind": "toggle",
+    {"id": "taskbar_clock_seconds", "name": "Seconds in taskbar clock", "kind": "toggle",
+     "settings_uri": "ms-settings:taskbar",
      "targets": [_reg(_P_EXPLORER_ADV, "ShowSecondsInSystemClock", values=_BOOL_10)],
      "after": ["restart_explorer"]},
-    {"id": "show_hidden_files", "name": "hidden files", "kind": "toggle",
+    {"id": "show_hidden_files", "name": "Hidden files", "kind": "toggle",
      "targets": [_reg(_P_EXPLORER_ADV, "Hidden", values={"on": 1, "off": 2})],
      "after": ["refresh_shell"]},
-    {"id": "show_file_extensions", "name": "file extensions", "kind": "toggle",
+    {"id": "show_file_extensions", "name": "File extensions", "kind": "toggle",
      "targets": [_reg(_P_EXPLORER_ADV, "HideFileExt", values=_BOOL_01)],
      "after": ["refresh_shell"]},
-    {"id": "compact_view", "name": "compact view in file explorer", "kind": "toggle",
+    {"id": "compact_view", "name": "Compact view in File Explorer", "kind": "toggle",
      "targets": [_reg(_P_EXPLORER_ADV, "UseCompactMode", values=_BOOL_10)],
      "after": ["refresh_shell"]},
-    {"id": "desktop_icons", "name": "desktop icons", "kind": "toggle",
+    {"id": "desktop_icons", "name": "Desktop icons", "kind": "toggle",
      "targets": [_reg(_P_EXPLORER_ADV, "HideIcons", values=_BOOL_01)],
      "after": ["refresh_shell"]},
-    {"id": "snap_windows", "name": "snap windows", "kind": "toggle",
+    {"id": "snap_windows", "name": "Snap windows", "kind": "toggle",
+     "settings_uri": "ms-settings:multitasking",
      "targets": [_reg(r"Control Panel\Desktop", "WindowArrangementActive", dtype="sz", values={"on": "1", "off": "0"})]},
 
-    # Notifications, Privacy, System & Gaming
-    {"id": "notifications", "name": "notifications", "kind": "toggle",
+    # Privacy, Notifications, System & Gaming
+    {"id": "notifications", "name": "Notifications", "kind": "toggle",
+     "settings_uri": "ms-settings:notifications",
      "targets": [_reg(r"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled", values=_BOOL_10)]},
-    {"id": "do_not_disturb", "name": "do not disturb", "kind": "toggle",
+    {"id": "do_not_disturb", "name": "Do not disturb", "kind": "toggle",
+     "settings_uri": "ms-settings:notifications",
      "targets": [_reg(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings",
                       "NOC_GLOBAL_SETTING_TOASTS_ENABLED", values=_BOOL_01, missing="off")]},
-    {"id": "location_access", "name": "location access", "kind": "toggle",
-     "targets": [_reg(f"{_P_CONSENT}\\location", "Value", dtype="sz", values=_ALLOW_DENY)]},
-    {"id": "webcam_access", "name": "camera access", "kind": "toggle",
-     "targets": [_reg(f"{_P_CONSENT}\\webcam", "Value", dtype="sz", values=_ALLOW_DENY)]},
-    {"id": "microphone_access", "name": "microphone access", "kind": "toggle",
-     "targets": [_reg(f"{_P_CONSENT}\\microphone", "Value", dtype="sz", values=_ALLOW_DENY)]},
-    {"id": "advertising_id", "name": "advertising id", "kind": "toggle",
+    {"id": "location_services", "name": "Location services", "kind": "toggle",
+     "settings_uri": "ms-settings:privacy-location",
+     "targets": [{"type": "privacy_capability", "capability": "location", "values": {"on": "on", "off": "off"}}]},
+    {"id": "camera_access", "name": "Camera access", "kind": "toggle",
+     "settings_uri": "ms-settings:privacy-webcam",
+     "targets": [{"type": "privacy_capability", "capability": "webcam", "values": {"on": "on", "off": "off"}}]},
+    {"id": "microphone_access", "name": "Microphone access", "kind": "toggle",
+     "settings_uri": "ms-settings:privacy-microphone",
+     "targets": [{"type": "privacy_capability", "capability": "microphone", "values": {"on": "on", "off": "off"}}]},
+    {"id": "advertising_id", "name": "Advertising ID", "kind": "toggle",
+     "settings_uri": "ms-settings:privacy-general",
      "targets": [_reg(r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled", values=_BOOL_10)]},
-    {"id": "clipboard_history", "name": "clipboard history", "kind": "toggle",
+    {"id": "clipboard_history", "name": "Clipboard history", "kind": "toggle",
+     "settings_uri": "ms-settings:clipboard",
      "targets": [_reg(r"Software\Microsoft\Clipboard", "EnableClipboardHistory", values=_BOOL_10)]},
-    {"id": "game_mode", "name": "game mode", "kind": "toggle",
+    {"id": "game_mode", "name": "Game mode", "kind": "toggle",
+     "settings_uri": "ms-settings:gaming-gamemode",
      "targets": [_reg(r"Software\Microsoft\GameBar", "AutoGameModeEnabled", values=_BOOL_10)]},
-    {"id": "autoplay", "name": "autoplay", "kind": "toggle",
+    {"id": "autoplay", "name": "AutoPlay", "kind": "toggle",
+     "settings_uri": "ms-settings:autoplay",
      "targets": [_reg(r"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers", "DisableAutoplay", values=_BOOL_01)]},
-    {"id": "storage_sense", "name": "storage sense", "kind": "toggle",
+    {"id": "storage_sense", "name": "Storage Sense", "kind": "toggle",
+     "settings_uri": "ms-settings:storagesense",
      "targets": [_reg(r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy", "01", values=_BOOL_10)]},
-    {"id": "mono_audio", "name": "mono audio", "kind": "toggle",
+    {"id": "mono_audio", "name": "Mono audio", "kind": "toggle",
+     "settings_uri": "ms-settings:easeofaccess-audio",
      "targets": [_reg(r"Software\Microsoft\Multimedia\Audio", "AccessibilityMonoMixState", values=_BOOL_10)]},
 
     # Input & Accessibility
-    {"id": "touchpad", "name": "touchpad", "kind": "toggle",
+    {"id": "touchpad", "name": "Touchpad", "kind": "toggle",
+     "settings_uri": "ms-settings:devices-touchpad",
      "targets": [_reg(r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad\Status", "Enabled", values=_BOOL_10)]},
-    {"id": "mouse_speed", "name": "mouse speed", "kind": "number",
+    {"id": "mouse_speed", "name": "Mouse speed", "kind": "number",
+     "settings_uri": "ms-settings:mousetouchpad",
      "targets": [_spi(113, 112, mode="pvvalue")], "min": 1, "max": 20, "step": 2},
-    {"id": "swap_mouse_buttons", "name": "swap mouse buttons", "kind": "toggle",
+    {"id": "swap_mouse_buttons", "name": "Swap mouse buttons", "kind": "toggle",
+     "settings_uri": "ms-settings:mousetouchpad",
      "targets": [_spi(33, get_metric=23, mode="uiparam", values=_BOOL_10)]},
-    {"id": "pointer_precision", "name": "enhance pointer precision", "kind": "toggle",
+    {"id": "pointer_precision", "name": "Enhance pointer precision", "kind": "toggle",
+     "settings_uri": "ms-settings:mousetouchpad",
      "targets": [_spi(4, 3, mode="intarray", length=3, match_index=2, values={"on": [6, 10, 1], "off": [0, 0, 0]})]},
-    {"id": "scroll_lines", "name": "mouse wheel scroll lines", "kind": "number",
+    {"id": "scroll_lines", "name": "Mouse wheel scroll lines", "kind": "number",
+     "settings_uri": "ms-settings:mousetouchpad",
      "targets": [_spi(105, 104, mode="uiparam")], "min": 1, "max": 100, "step": 2},
-    {"id": "keyboard_repeat_rate", "name": "keyboard repeat rate", "kind": "number",
+    {"id": "keyboard_repeat_rate", "name": "Keyboard repeat rate", "kind": "number",
+     "settings_uri": "ms-settings:keyboard",
      "targets": [_spi(11, 10, mode="uiparam")], "min": 0, "max": 31, "step": 4},
-    {"id": "keyboard_repeat_delay", "name": "keyboard repeat delay", "kind": "number",
+    {"id": "keyboard_repeat_delay", "name": "Keyboard repeat delay", "kind": "number",
+     "settings_uri": "ms-settings:keyboard",
      "targets": [_spi(23, 22, mode="uiparam")], "min": 0, "max": 3, "step": 1,
      "note": "0 is shortest, 3 is longest."},
-    {"id": "screen_saver", "name": "screen saver", "kind": "toggle",
+    {"id": "screen_saver", "name": "Screen saver", "kind": "toggle",
+     "settings_uri": "ms-settings:lockscreen",
      "targets": [_spi(17, 16, mode="uiparam", values=_BOOL_10)]},
-    {"id": "screen_saver_timeout", "name": "screen saver timeout", "kind": "number",
+    {"id": "screen_saver_timeout", "name": "Screen saver timeout", "kind": "number",
+     "settings_uri": "ms-settings:lockscreen",
      "targets": [_spi(15, 14, mode="uiparam")], "unit": "seconds", "min": 10, "max": 86400, "step": 300},
-    {"id": "text_size", "name": "text size", "kind": "number",
+    {"id": "text_size", "name": "Text size", "kind": "number",
+     "settings_uri": "ms-settings:easeofaccess-display",
      "targets": [_reg(r"Software\Microsoft\Accessibility", "TextScaleFactor")],
      "unit": "percent", "min": 100, "max": 225, "step": 25,
      "after": ["broadcast:WindowsThemeElement"]},
-    {"id": "magnifier", "name": "magnifier", "kind": "toggle", "async_verify": True,
+    {"id": "magnifier", "name": "Magnifier", "kind": "toggle", "async_verify": True,
+     "settings_uri": "ms-settings:easeofaccess-magnifier",
      "targets": [{
          "type": "command", "detached_states": ["on"],
          "set": {"on": ["magnify.exe"], "off": ["taskkill", "/f", "/im", "magnify.exe"]},
          "get_ps": "if(Get-Process magnify -ErrorAction SilentlyContinue){'on'}else{'off'}",
          "values": {"on": "on", "off": "off"},
      }]},
-    {"id": "narrator", "name": "narrator", "kind": "toggle", "async_verify": True,
+    {"id": "narrator", "name": "Narrator", "kind": "toggle", "async_verify": True,
+     "settings_uri": "ms-settings:easeofaccess-narrator",
      "targets": [{
          "type": "command", "detached_states": ["on"],
          "set": {"on": ["narrator.exe"], "off": ["taskkill", "/f", "/im", "narrator.exe"]},
          "get_ps": "if(Get-Process narrator -ErrorAction SilentlyContinue){'on'}else{'off'}",
          "values": {"on": "on", "off": "off"},
      }]},
-    {"id": "on_screen_keyboard", "name": "on screen keyboard", "kind": "toggle", "async_verify": True,
+    {"id": "on_screen_keyboard", "name": "On-screen keyboard", "kind": "toggle", "async_verify": True,
+     "settings_uri": "ms-settings:easeofaccess-keyboard",
      "targets": [{
          "type": "command", "detached_states": ["on"],
          "set": {"on": ["osk.exe"], "off": ["taskkill", "/f", "/im", "osk.exe"]},
@@ -1850,14 +2237,18 @@ _BUILTIN_BINDINGS: list[dict[str, Any]] = [
          "values": {"on": "on", "off": "off"},
      }]},
 
-    # Radios & Network Security
+    # Radios & Security
     {"id": "wifi", "name": "Wi-Fi", "kind": "toggle", "async_verify": True,
+     "settings_uri": "ms-settings:network-wifi",
      "targets": [{"type": "radio", "radio": "wifi", "values": {"on": "on", "off": "off"}}]},
     {"id": "bluetooth", "name": "Bluetooth", "kind": "toggle", "async_verify": True,
+     "settings_uri": "ms-settings:bluetooth",
      "targets": [{"type": "radio", "radio": "bluetooth", "values": {"on": "on", "off": "off"}}]},
-    {"id": "airplane_mode", "name": "airplane mode", "kind": "toggle", "async_verify": True,
+    {"id": "airplane_mode", "name": "Airplane mode", "kind": "toggle", "async_verify": True,
+     "settings_uri": "ms-settings:network-airplanemode",
      "targets": [{"type": "radio", "radio": "all", "values": {"on": "off", "off": "on"}}]},
-    {"id": "firewall", "name": "Windows firewall", "kind": "toggle", "admin": True, "confirm": True,
+    {"id": "firewall", "name": "Windows Firewall", "kind": "toggle", "admin": True, "confirm": True,
+     "settings_uri": "ms-settings:windowsdefender",
      "targets": [{
          "type": "command",
          "set_ps": "Set-NetFirewallProfile -All -Enabled ([System.Convert]::ToBoolean($env:AMIGO_VALUE))",
@@ -1868,30 +2259,36 @@ _BUILTIN_BINDINGS: list[dict[str, Any]] = [
          "get_ps": "if((Get-NetFirewallProfile | Where-Object {-not $_.Enabled}).Count -eq 0){'on'}else{'off'}",
          "values": {"on": "on", "off": "off"},
      }},
-    {"id": "remote_desktop", "name": "remote desktop", "kind": "toggle", "admin": True, "confirm": True,
+    {"id": "remote_desktop", "name": "Remote Desktop", "kind": "toggle", "admin": True, "confirm": True,
+     "settings_uri": "ms-settings:remotedesktop",
      "targets": [_reg(r"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", hive="HKLM", values=_BOOL_01)]},
-    {"id": "developer_mode", "name": "developer mode", "kind": "toggle", "admin": True,
+    {"id": "developer_mode", "name": "Developer mode", "kind": "toggle", "admin": True,
+     "settings_uri": "ms-settings:developers",
      "targets": [_reg(r"Software\Microsoft\Windows\CurrentVersion\AppModelUnlock",
                       "AllowDevelopmentWithoutDevLicense", hive="HKLM", values=_BOOL_10)]},
 
     # Time, Region & Power
-    {"id": "time_format", "name": "clock format", "kind": "choice",
+    {"id": "time_format", "name": "Clock format", "kind": "choice",
+     "settings_uri": "ms-settings:dateandtime",
      "targets": [
-         _reg(r"Control Panel\International", "sShortTime", dtype="sz", values={"24 hour": "HH:mm", "12 hour": "h:mm tt"}),
-         _reg(r"Control Panel\International", "sTimeFormat", dtype="sz", values={"24 hour": "HH:mm:ss", "12 hour": "h:mm:ss tt"}),
-         _reg(r"Control Panel\International", "iTime", dtype="sz", values={"24 hour": "1", "12 hour": "0"}),
+         _reg(r"Control Panel\International", "sShortTime", dtype="sz", values={"24h": "HH:mm", "12h": "h:mm tt"}),
+         _reg(r"Control Panel\International", "sTimeFormat", dtype="sz", values={"24h": "HH:mm:ss", "12h": "h:mm:ss tt"}),
+         _reg(r"Control Panel\International", "iTime", dtype="sz", values={"24h": "1", "12h": "0"}),
      ],
      "after": ["broadcast:intl"]},
-    {"id": "time_zone", "name": "time zone", "kind": "choice",
+    {"id": "time_zone", "name": "Time zone", "kind": "choice",
+     "settings_uri": "ms-settings:dateandtime",
      "dynamic_options": {
          "argv": ["tzutil", "/l"],
          "regex": r"(?m)^(?P<label>\(UTC.*)\r?\n(?P<value>[^\r\n]+)\r?$",
      },
      "targets": [{"type": "command", "set": ["tzutil", "/s", "{value}"], "get": ["tzutil", "/g"]}],
      "after": ["broadcast:intl"]},
-    {"id": "auto_time_zone", "name": "set time zone automatically", "kind": "toggle", "admin": True,
+    {"id": "auto_time_zone", "name": "Automatic time zone", "kind": "toggle", "admin": True,
+     "settings_uri": "ms-settings:dateandtime",
      "targets": [_reg(r"SYSTEM\CurrentControlSet\Services\tzautoupdate", "Start", hive="HKLM", values={"on": 3, "off": 4})]},
-    {"id": "power_plan", "name": "power plan", "kind": "choice",
+    {"id": "power_plan", "name": "Power plan", "kind": "choice",
+     "settings_uri": "ms-settings:powersleep",
      "dynamic_options": {
          "argv": ["powercfg", "/list"],
          "regex": r"GUID:\s*(?P<value>[0-9a-fA-F-]{36})\s*\((?P<label>[^)]+)\)",
@@ -1902,17 +2299,20 @@ _BUILTIN_BINDINGS: list[dict[str, Any]] = [
          "get": ["powercfg", "/getactivescheme"],
          "regex": r"GUID:\s*(?P<value>[0-9a-fA-F-]{36})",
      }]},
-    {"id": "hibernate", "name": "hibernation", "kind": "toggle", "admin": True,
+    {"id": "hibernate", "name": "Hibernation", "kind": "toggle", "admin": True,
      "targets": [{"type": "command", "set": {"on": ["powercfg", "/h", "on"], "off": ["powercfg", "/h", "off"]}}],
      "read_target": _reg(r"SYSTEM\CurrentControlSet\Control\Power", "HibernateEnabled", hive="HKLM", values=_BOOL_10)},
 
     # Local Hardware Callables & Maintenance Actions
-    {"id": "volume", "name": "volume", "kind": "number",
+    {"id": "volume", "name": "Volume", "kind": "number",
+     "settings_uri": "ms-settings:sound",
      "targets": [{"type": "callable", "set": "set_volume", "get": "get_volume"}],
      "unit": "percent", "min": 0, "max": 100, "step": 10},
-    {"id": "mute", "name": "mute", "kind": "toggle",
+    {"id": "mute", "name": "Mute", "kind": "toggle",
+     "settings_uri": "ms-settings:sound",
      "targets": [{"type": "callable", "set": "mute", "get": "get_mute", "values": {"on": True, "off": False}}]},
-    {"id": "brightness", "name": "screen brightness", "kind": "number",
+    {"id": "brightness", "name": "Screen brightness", "kind": "number",
+     "settings_uri": "ms-settings:display",
      "targets": [{"type": "callable", "set": "set_brightness", "get": "get_brightness"}],
      "unit": "percent", "min": 0, "max": 100, "step": 10},
     {"id": "flush_dns", "name": "DNS cache flush", "kind": "action",
@@ -1923,234 +2323,31 @@ _BUILTIN_BINDINGS: list[dict[str, Any]] = [
 
 
 # --------------------------------------------------------------------------- #
-# 8. Request Parsing, Fuzzy Matching & Local-LLM Semantic Disambiguation
-# --------------------------------------------------------------------------- #
-_TIME_UNITS = {
-    "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1,
-    "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
-    "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
-}
-_POLARITY_ON = frozenset({"on", "true", "1", "yes", "enable", "enabled"})
-_POLARITY_OFF = frozenset({"off", "false", "0", "no", "disable", "disabled"})
-_POLARITY_TOGGLE = frozenset({"toggle", "switch"})
-_DIR_UP = frozenset({"up", "increase", "higher"})
-_DIR_DOWN = frozenset({"down", "decrease", "lower"})
-_MOD_NEVER = frozenset({"never"})
-_SRC_AC = frozenset({"ac", "plugged"})
-_SRC_DC = frozenset({"dc", "battery"})
-_SCHEMA_STOP = _POLARITY_ON | _POLARITY_OFF | _POLARITY_TOGGLE | _SRC_AC | _SRC_DC
-_SCHEMA_MODS = _DIR_UP | _DIR_DOWN | _MOD_NEVER
-
-_NUM_RX = re.compile(r"-?\d+(?:\.\d+)?")
-
-
-def _tokens(text) -> list[str]:
-    return re.findall(r"[^\W_]+", str(text).lower(), flags=re.UNICODE)
-
-
-def _phrase_tokens(items) -> list[list[str]]:
-    out: list[list[str]] = []
-    for item in items:
-        toks = _tokens(item)
-        filtered = [t for t in toks if t not in _SCHEMA_STOP] or toks
-        if filtered:
-            out.append(filtered)
-        if len(filtered) > 1:
-            joined = "".join(filtered)
-            if [joined] not in out:
-                out.append([joined])
-    return out
-
-
-def _sim(a: str, b: str) -> float:
-    if a == b:
-        return 1.0
-    if a.isdigit() or b.isdigit():
-        return 0.0
-    r = difflib.SequenceMatcher(None, a, b).ratio()
-    return r if r >= 0.80 else 0.0
-
-
-def _fscore(q: list[str], p: list[str]) -> float:
-    if not q or not p:
-        return 0.0
-    if "".join(q) == "".join(p):
-        return 1.0
-    used: set[int] = set()
-    total = 0.0
-    for pt in p:
-        best, bi = 0.0, None
-        for i, qt in enumerate(q):
-            if i in used:
-                continue
-            s = _sim(pt, qt)
-            if s > best:
-                best, bi = s, i
-        if bi is not None:
-            used.add(bi)
-            total += best
-    rec, prec = total / len(p), total / len(q)
-    return 0.0 if rec + prec == 0 else 2 * rec * prec / (rec + prec)
-
-
-def _cover(q: list[str], p: list[str]) -> float:
-    if not q or not p:
-        return 0.0
-    used: set[int] = set()
-    total = 0.0
-    for qt in q:
-        best, bi = 0.0, None
-        for i, pt in enumerate(p):
-            if i in used:
-                continue
-            s = _sim(qt, pt)
-            if s > best:
-                best, bi = s, i
-        if bi is not None:
-            used.add(bi)
-            total += best
-    return total / len(q)
-
-
-@dataclass
-class Request:
-    raw: str
-    subject: list[str]
-    subject_n: list[str]
-    content: list[str]
-    polarity: str | None = None
-    direction: str | None = None
-    never: bool = False
-    number: float | None = None
-    unit_seconds: int | None = None
-    source: str | None = None
-    value: str = ""
-
-
-@dataclass
-class Match:
-    score: float
-    setting: "Setting"
-    option: str | None
-
-
-def _parse_request(setting, value=None) -> Request:
-    s = "" if setting is None else str(setting)
-    v = "" if value is None else str(value)
-    toks_s, toks_v = _tokens(s), _tokens(v)
-    toks = toks_s + toks_v
-
-    polarity = None
-    for group in (toks_v, toks_s):
-        for i, t in enumerate(group):
-            nxt = group[i + 1] if i + 1 < len(group) else ""
-            if nxt in _SRC_AC or nxt in _SRC_DC:
-                continue
-            p = (
-                "toggle" if t in _POLARITY_TOGGLE
-                else "on" if t in _POLARITY_ON
-                else "off" if t in _POLARITY_OFF
-                else None
-            )
-            if p:
-                polarity = p
-        if polarity:
-            break
-
-    direction = None
-    for t in toks:
-        if t in _DIR_UP:
-            direction = "up"
-        elif t in _DIR_DOWN:
-            direction = "down"
-
-    m = _NUM_RX.search(v) or _NUM_RX.search(s)
-    number = float(m.group()) if m else None
-    unit_idx = {i for i, t in enumerate(toks) if t in _TIME_UNITS and i > 0 and toks[i - 1].isdigit()}
-    unit_seconds = next((_TIME_UNITS[toks[i]] for i in sorted(unit_idx)), None)
-    source = next(("ac" if t in _SRC_AC else "dc" for t in toks if t in _SRC_AC or t in _SRC_DC), None)
-
-    content = [t for t in toks if t not in _SCHEMA_STOP]
-    subject = [
-        t for i, t in enumerate(toks)
-        if t not in _SCHEMA_STOP and t not in _SCHEMA_MODS and not t.isdigit() and i not in unit_idx
-    ]
-    subject_n = [t for t in toks if t not in _SCHEMA_STOP and t not in _SCHEMA_MODS]
-    if not subject:
-        subject = [t for t in toks if not t.isdigit()]
-    if not subject_n:
-        subject_n = list(toks)
-
-    return Request(
-        raw=f"{s} {v}".strip(),
-        subject=subject,
-        subject_n=subject_n,
-        content=content,
-        polarity=polarity,
-        direction=direction,
-        never=any(t in _MOD_NEVER for t in toks),
-        number=number,
-        unit_seconds=unit_seconds,
-        source=source,
-        value=v.strip(),
-    )
-
-
-# --------------------------------------------------------------------------- #
-# 9. Setting Model & Live Power Discovery (`powercfg /qh`)
+# 8. Setting Model & Live Power Discovery (`powercfg /qh`)
 # --------------------------------------------------------------------------- #
 class Setting:
-    priority = 0
-    option_scoring = True
-
     def __init__(self, spec: dict[str, Any]):
         self.spec = spec
-        self.id = spec["id"]
-        self.name = spec.get("name") or self.id.replace("_", " ")
-        self.kind = spec.get("kind", "toggle")
+        self.id = str(spec["id"])
+        self.name = str(spec.get("name") or self.id.replace("_", " "))
+        self.kind = str(spec.get("kind", "toggle"))
         if self.kind not in _VALID_KINDS:
             raise ValueError(f"unknown kind {self.kind!r}")
         self.admin = bool(spec.get("admin"))
         self.confirm = bool(spec.get("confirm"))
         self.async_verify = bool(spec.get("async_verify"))
-        self.note = spec.get("note", "")
-        self.after = list(spec.get("after", []))
-        self.targets = list(spec.get("targets", []))
+        self.settings_uri = str(spec.get("settings_uri") or "")
+        self.note = str(spec.get("note") or "")
+        self.after = list(spec.get("after") or [])
+        self.targets = list(spec.get("targets") or [])
         self.read_target = spec.get("read_target")
         self.dynamic = spec.get("dynamic_options")
-        self.unit = spec.get("unit", "")
-        self.unit_kind = self.unit
-        self.min, self.max = spec.get("min"), spec.get("max")
+        self.unit = str(spec.get("unit") or "")
+        self.min = spec.get("min")
+        self.max = spec.get("max")
         self.step = spec.get("step", 10 if self.unit == "percent" else 1)
         self.tol = spec.get("tol", 1)
-        self.option_aliases = {k: list(v) for k, v in spec.get("option_aliases", {}).items()}
-        self._opts_cache: tuple[float, list] = (0.0, [])
-        self.phrases = _phrase_tokens([self.name, self.id.replace("_", " "), *spec.get("aliases", [])])
-        self.option_phrases: dict[str, list[list[str]]] = {}
-        if not self.dynamic and self.kind in ("toggle", "choice"):
-            for state, _label in self.options():
-                items = list(self.option_aliases.get(state, []))
-                if self.kind == "choice":
-                    items.append(state)
-                if items:
-                    self.option_phrases[state] = _phrase_tokens(items)
-
-    def score(self, req: Request) -> tuple[float, str | None]:
-        best, opt = 0.0, None
-        for q in (req.subject, req.subject_n):
-            for p in self.phrases:
-                best = max(best, _fscore(q, p))
-        for state, plist in (self.option_phrases if self.option_scoring else {}).items():
-            for q in (req.subject, req.subject_n):
-                for p in plist:
-                    sc = _fscore(q, p)
-                    if sc >= best and sc > 0:
-                        best, opt = sc, state
-        return best, opt
-
-    def _best_phrase(self, req: Request) -> list[str]:
-        scored = [(max(_fscore(q, p) for q in (req.subject, req.subject_n)), p) for p in self.phrases]
-        return max(scored, key=lambda x: x[0])[1] if scored else []
+        self._opts_cache: tuple[float, list[tuple[str, str]]] = (0.0, [])
 
     def options(self) -> list[tuple[str, str]]:
         if self.dynamic:
@@ -2160,118 +2357,27 @@ class Setting:
             r = _run([_resolve_exe(self.dynamic["argv"][0]), *self.dynamic["argv"][1:]], timeout=CMD_TIMEOUT)
             found, seen = [], set()
             for m in re.finditer(self.dynamic["regex"], r.stdout):
-                value, label = m.group("value").strip(), m.group("label").strip()
-                if value.lower() not in seen:
-                    seen.add(value.lower())
-                    found.append((value, label))
+                val, label = m.group("value").strip(), m.group("label").strip()
+                if val.lower() not in seen:
+                    seen.add(val.lower())
+                    found.append((val, label))
             self._opts_cache = (time.monotonic(), found)
             return found
         if self.kind == "toggle":
             return [("on", "on"), ("off", "off")]
         keys: list[str] = []
         for t in self.targets:
-            keys += [k for k in (t.get("values") or {}) if k not in keys]
-        keys += [k for k in self.option_aliases if k not in keys]
+            for k in (t.get("values") or {}):
+                if k not in keys:
+                    keys.append(k)
         return [(k, k) for k in keys]
 
-    def label_of(self, state) -> str:
+    def label_of(self, state: Any) -> str:
+        s_low = str(state).lower()
         for value, label in self.options():
-            if str(value).lower() == str(state).lower():
+            if str(value).lower() == s_low:
                 return label
         return str(state)
-
-    def _match_option(self, req: Request, options) -> tuple[str | None, str | None]:
-        used = set(self._best_phrase(req))
-        residual = [t for t in req.content if t not in used]
-        if not residual:
-            return None, None
-        scored = []
-        for value, label in options:
-            phrases = _phrase_tokens([label, value]) if self.dynamic else (self.option_phrases.get(value) or _phrase_tokens([label, value]))
-            best = max(((_cover(residual, p), _fscore(residual, p)) for p in phrases), default=(0.0, 0.0))
-            scored.append((best, value))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        if not scored or scored[0][0][0] < OPTION_COVER:
-            return None, None
-        if len(scored) > 1 and scored[1][0][0] >= OPTION_COVER and abs(scored[1][0][1] - scored[0][0][1]) < 1e-9:
-            return None, "AMBIGUOUS_OPTION"
-        return scored[0][1], None
-
-    def can_resolve(self, req: Request, opt: str | None) -> bool:
-        try:
-            if self.kind == "toggle":
-                return bool(opt or req.polarity)
-            if self.kind == "choice":
-                if opt and not self.dynamic:
-                    return True
-                return self._match_option(req, self.options())[0] is not None
-            if self.kind == "number":
-                return req.number is not None or bool(req.direction) or req.never
-            if self.kind == "text":
-                return bool(req.value)
-            return True
-        except Exception:
-            return False
-
-    def pick_state(self, req: Request, opt: str | None) -> tuple[str | None, str | None]:
-        if self.kind == "toggle":
-            state = opt
-            if state and req.polarity == "off":
-                state = "off" if state == "on" else "on"
-            elif state is None:
-                state = req.polarity
-            if state is None:
-                return None, "NEEDS_ON_OFF"
-            if state == "toggle":
-                cur = self.read()
-                if cur not in ("on", "off"):
-                    return None, "NEEDS_ON_OFF_UNREADABLE"
-                state = "off" if cur == "on" else "on"
-            return state, None
-        if self.kind == "choice":
-            options = self.options()
-            if not options:
-                return None, "OPTIONS_UNAVAILABLE"
-            if opt and not self.dynamic:
-                if req.polarity == "off" and len(options) == 2:
-                    opt = next(v for v, _ in options if v != opt)
-                return opt, None
-            state, err = self._match_option(req, options)
-            if state is None:
-                return None, err or "NEEDS_CHOICE"
-            return state, None
-        return None, None
-
-    def _native(self, n: float, req: Request) -> float:
-        if self.unit_kind == "seconds":
-            return n * (req.unit_seconds or DEFAULT_TIME_UNIT_SECONDS)
-        if self.unit_kind == "minutes":
-            return n * (req.unit_seconds or DEFAULT_TIME_UNIT_SECONDS) / 60
-        return n
-
-    def number_for(self, req: Request) -> tuple[float | None, str | None]:
-        if req.direction and req.number is None:
-            cur = self.read(req.source)
-            if cur is None:
-                return None, "NEEDS_NUMBER_UNREADABLE"
-            val = cur + (self.step if req.direction == "up" else -self.step)
-        elif req.direction and req.number is not None:
-            cur = self.read(req.source)
-            if cur is None:
-                return None, "NEEDS_NUMBER_UNREADABLE"
-            step = self._native(req.number, req)
-            val = cur + (step if req.direction == "up" else -step)
-        elif req.number is not None:
-            val = self._native(req.number, req)
-        elif req.never or (req.polarity == "off" and self.min is not None and self.min <= 0):
-            val = 0
-        else:
-            return None, "NEEDS_NUMBER"
-        if self.min is not None:
-            val = max(self.min, val)
-        if self.max is not None:
-            val = min(self.max, val)
-        return val, None
 
     def _state_of(self, t: dict, raw):
         if raw is None:
@@ -2295,10 +2401,9 @@ class Setting:
             if self.kind == "number":
                 for t in targets:
                     raw = _target_read(t)
-                    try:
-                        return float(raw)
-                    except (TypeError, ValueError):
-                        continue
+                    num = _to_float_strict(raw)
+                    if num is not None:
+                        return num
                 return None
             if self.kind == "text":
                 return _target_read(targets[0]) if targets else None
@@ -2327,33 +2432,37 @@ class Setting:
                 ctx["value"] = state
             _target_write(t, ctx)
 
-    def describe(self) -> str | None:
-        cur = self.read()
+    def fmt_number(self, n: float) -> str:
+        if self.unit == "percent":
+            return f"{_fmt_num(n)}%"
+        if self.unit:
+            return f"{_fmt_num(n)} {self.unit}"
+        return _fmt_num(n)
+
+    def describe(self, source: str | None = None) -> str | None:
+        cur = self.read(source=source)
         if cur is None:
             return None
         if self.kind == "number":
-            return self._fmt_number(cur)
+            return self.fmt_number(cur)
         if self.dynamic or self.kind == "choice":
             return self.label_of(cur)
         return str(cur)
 
-    def _fmt_number(self, n) -> str:
-        if self.unit_kind == "seconds":
-            return _human_seconds(n)
-        if self.unit_kind == "minutes":
-            return _human_seconds(n * 60)
-        return f"{_fmt_num(n)}{'%' if self.unit == 'percent' else (' ' + self.unit if self.unit else '')}"
-
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "name": self.name,
-            "kind": self.kind,
-            "options": ([label for _, label in self.options()][:12] if self.kind == "choice" and not self.dynamic else []),
-        }
+        info: dict[str, Any] = {"id": self.id, "name": self.name, "kind": self.kind}
+        if self.unit:
+            info["unit"] = self.unit
+        if self.min is not None:
+            info["min"] = self.min
+        if self.max is not None:
+            info["max"] = self.max
+        if self.kind == "choice" and not self.dynamic:
+            info["options"] = [val for val, _ in self.options()]
+        return info
 
 
-# Powercfg structural output regexes (Windows powercfg /qh format)
+# Windows `powercfg /qh` output structure regexes (OS format, not language phrases)
 _POWERCFG_RX = {
     "subgroup": re.compile(r"Subgroup GUID:\s*(?P<guid>[0-9a-f-]{36})\s*\((?P<name>.*)\)", re.I),
     "setting": re.compile(r"Power Setting GUID:\s*(?P<guid>[0-9a-f-]{36})\s*\((?P<name>.*)\)", re.I),
@@ -2370,31 +2479,25 @@ _POWERCFG_RX = {
 
 
 class PowerSetting(Setting):
-    """Power setting discovered live from `powercfg /qh`."""
-    priority = 1
-    option_scoring = False
-
     def __init__(self, d: dict[str, Any]):
         self.d = d
-        units = (d.get("unit") or "").lower()
+        unit_raw = str(d.get("unit") or "").strip().lower()
         spec = {
             "id": f"power_{d['guid'][:8]}",
             "name": d["name"],
-            "aliases": [d["alias"].lower()] if d.get("alias") else [],
             "kind": "choice" if d["options"] else "number",
-            "unit": "percent" if "percent" in units or "%" in units else units,
+            "unit": "percent" if "%" in unit_raw or "percent" in unit_raw else unit_raw,
             "min": d.get("min"),
             "max": d.get("max"),
-            "step": 10 if "percent" in units else (300 if "second" in units else max(d.get("inc") or 1, 1)),
+            "step": max(d.get("inc") or 1, 1),
+            "settings_uri": "ms-settings:powersleep",
         }
         super().__init__(spec)
-        self.unit_kind = "seconds" if "second" in units else ("minutes" if "minute" in units else self.unit)
-        self.option_phrases = {}
 
     def options(self) -> list[tuple[str, str]]:
         return list(self.d["options"])
 
-    def read(self, source=None):
+    def read(self, source: str | None = None):
         fresh = {x["guid"]: x for x in _parse_power(_power_text())}.get(self.d["guid"], self.d)
         val = fresh.get("dc" if source == "dc" else "ac")
         if self.kind == "choice" and val is not None:
@@ -2412,27 +2515,32 @@ class PowerSetting(Setting):
         with _engine_lock:
             _engine_state["power"] = (0.0, [])
 
-    def describe(self) -> str | None:
+    def describe(self, source: str | None = None) -> str | None:
         fresh = {x["guid"]: x for x in _parse_power(_power_text())}.get(self.d["guid"], self.d)
-        parts = []
-        for key, label in (("ac", "AC"), ("dc", "battery")):
-            v = fresh.get(key)
+        if source in ("ac", "dc"):
+            v = fresh.get(source)
             if v is None:
-                continue
-            parts.append(f"{self.label_of(f'{v:03d}') if self.kind == 'choice' else self._fmt_number(v)} ({label})")
+                return None
+            return self.label_of(f"{v:03d}") if self.kind == "choice" else self.fmt_number(v)
+        parts = []
+        for key, label in (("ac", "AC"), ("dc", "DC")):
+            v = fresh.get(key)
+            if v is not None:
+                formatted = self.label_of(f"{v:03d}") if self.kind == "choice" else self.fmt_number(v)
+                parts.append(f"{formatted} ({label})")
         return ", ".join(parts) or None
 
 
 _engine_state: dict[str, Any] = {
     "settings": None,
+    "by_id": {},
     "power": (0.0, []),
     "pages": None,
 }
 
 
 def _power_text() -> str:
-    r = _run([_resolve_exe("powercfg"), "/qh"], timeout=30.0)
-    return r.stdout
+    return _run([_resolve_exe("powercfg"), "/qh"], timeout=30.0).stdout
 
 
 def _parse_power(text: str) -> list[dict[str, Any]]:
@@ -2473,7 +2581,7 @@ def _parse_power(text: str) -> list[dict[str, Any]]:
     return [i for i in items if i["name"]]
 
 
-def _power_settings() -> list[Setting]:
+def _power_settings() -> list[PowerSetting]:
     if not _IS_WINDOWS:
         return []
     with _engine_lock:
@@ -2508,249 +2616,327 @@ def _load_specs() -> list[dict[str, Any]]:
     return list(specs.values())
 
 
-def _catalog_settings() -> list[Setting]:
+def _catalog_settings() -> tuple[list[Setting], dict[str, Setting]]:
     with _engine_lock:
         if _engine_state["settings"] is None:
             loaded: list[Setting] = []
+            by_id: dict[str, Setting] = {}
             for spec in _load_specs():
                 try:
-                    loaded.append(Setting(spec))
+                    st = Setting(spec)
+                    loaded.append(st)
+                    by_id[_slug(st.id)] = st
                 except Exception as exc:
                     log.warning("Skipping invalid setting %r: %s", spec.get("id"), exc)
             _engine_state["settings"] = loaded
-        return list(_engine_state["settings"])
+            _engine_state["by_id"] = by_id
+        return list(_engine_state["settings"]), dict(_engine_state["by_id"])
+
+
+def get_setting_ids() -> tuple[str, ...]:
+    settings, _ = _catalog_settings()
+    return tuple(s.id for s in settings)
+
+
+def get_setting_catalog_summary() -> list[dict[str, Any]]:
+    settings, _ = _catalog_settings()
+    return [s.to_dict() for s in settings]
 
 
 def reload_catalog() -> int:
-    """Reloads all settings bindings and clears live discovery & URI caches."""
     with _engine_lock:
         _engine_state["settings"] = None
+        _engine_state["by_id"] = {}
         _engine_state["power"] = (0.0, [])
         _engine_state["pages"] = None
-    return len(_catalog_settings())
+    settings, _ = _catalog_settings()
+    return len(settings)
 
 
 # --------------------------------------------------------------------------- #
-# 10. Intelligent Local-LLM Semantic Resolver (Zero Hardcoded Alias Tables)
+# 9. Real LLM Semantic Interpreter (Replaces All Hardcoded Word Lists)
 # --------------------------------------------------------------------------- #
-def _extract_json_dict(raw: str) -> dict[str, Any] | None:
-    if not raw:
-        return None
-    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.I).strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        parsed = json.loads(cleaned[start:end + 1])
-        return parsed if isinstance(parsed, dict) else None
-    except Exception:
-        return None
-
-
-def _llm_resolve_setting(
-    raw_query: str,
+def _llm_interpret_setting_call(
+    raw_setting: str,
+    raw_value: Any,
     settings: list[Setting],
     *,
     read_only: bool = False,
 ) -> tuple[Setting | None, dict[str, Any]]:
-    """
-    Uses Amigo's local LLM to semantically map any natural-language request (any phrasing,
-    synonym, or language) onto the live discovered Windows control catalog — zero hardcoding.
-    """
-    if not LLM_SEMANTIC_RESOLVE or not raw_query or not settings:
-        return None, {}
-    try:
-        from amigo.core.llm_agent import query_local_llm
-    except Exception:
+    if not LLM_RESOLVE_ENABLED or not settings:
         return None, {}
 
-    lines = []
-    by_id: dict[str, Setting] = {}
+    by_slug = {_slug(s.id): s for s in settings}
+    catalog_lines = []
     for st in settings:
-        by_id[st.id] = st
-        opts = ""
         if st.kind == "choice" and not st.dynamic:
-            vals = [v for v, _ in st.options()[:8]]
-            if vals:
-                opts = f" options={vals}"
+            opts = [v for v, _ in st.options()]
+            catalog_lines.append(f"{st.id} ({st.kind}, options={opts})")
         elif st.kind == "number":
-            opts = f" range={st.min}..{st.max} {st.unit}".rstrip()
-        lines.append(f"- {st.id}: {st.name} ({st.kind}{opts})")
+            unit = f" {st.unit}" if st.unit else ""
+            catalog_lines.append(f"{st.id} ({st.kind}{unit}, {st.min}..{st.max})")
+        else:
+            catalog_lines.append(f"{st.id} ({st.kind})")
 
+    mode = "read" if read_only else "change"
     sys_prompt = (
-        "Map the user's Windows PC control request to the best matching setting ID from the list below.\n"
-        'Return ONLY valid JSON: {"id": "<exact_id_or_empty>", "value": "<on|off|toggle|option|number|empty>", "source": "<ac|dc|empty>"}.\n'
-        'If none of the listed settings genuinely matches the request, return {"id": "", "value": "", "source": ""}.'
+        "Select the exact Windows setting ID matching the user request from the catalog.\n"
+        "Output ONLY JSON matching:\n"
+        '{"id": "<exact_id_or_empty>", "operation": "set|toggle|increase|decrease", "value": <"on"|"off"|option_key|number|string|null>, "power_source": "ac"|"dc"|null}\n'
+        "Return empty id if no catalog entry genuinely represents the requested control."
     )
-    user_prompt = (
-        "Available settings:\n"
-        + "\n".join(lines)
-        + f"\n\nMode: {'read' if read_only else 'change'}\nUser request: {raw_query}"
-    )
-
-    try:
-        out = query_local_llm(
-            [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
-            system_prompt="",
-            max_tokens=96,
-            temperature=0.0,
-            thinking=False,
-            sanitize=False,
-            response_format={"type": "json_object"},
-        )
-    except Exception as exc:
-        log.debug("LLM semantic setting resolution skipped: %s", exc)
-        return None, {}
-
-    parsed = _extract_json_dict(out)
+    user_text = f"Setting: {raw_setting}\nValue: {raw_value!r}\nMode: {mode}\nCatalog:\n" + "\n".join(catalog_lines)
+    parsed = _query_llm_json(sys_prompt, user_text, max_tokens=96)
     if not parsed:
         return None, {}
-    sid = str(parsed.get("id") or "").strip()
-    if not sid or sid not in by_id:
+    sid = _slug(parsed.get("id"))
+    st = by_slug.get(sid)
+    if st is None:
         return None, {}
-    return by_id[sid], {
-        "value": str(parsed.get("value") or "").strip(),
-        "source": str(parsed.get("source") or "").strip().lower() or None,
+    op = str(parsed.get("operation") or "set").strip().lower()
+    if op not in _VALID_OPERATIONS:
+        op = "set"
+    ps = str(parsed.get("power_source") or "").strip().lower()
+    return st, {
+        "operation": op,
+        "value": parsed.get("value"),
+        "power_source": ps if ps in ("ac", "dc") else None,
     }
 
 
+def _llm_resolve_dynamic_option(st: Setting, raw_value: Any) -> str | None:
+    options = st.options()
+    if not options:
+        return None
+    raw_str = str(raw_value or "").strip()
+    if not raw_str:
+        return None
+    for val, label in options:
+        if raw_str.lower() == val.lower() or raw_str.lower() == label.lower():
+            return val
+    # Compact candidate listing (top 60 options; handles tzutil / powercfg lists semantically)
+    if len(options) > 60:
+        # Filter loosely by any shared token only to fit context window; LLM makes the decision
+        q_toks = set(re.findall(r"\w+", raw_str.lower(), flags=re.UNICODE))
+        scored = [
+            (sum(1 for t in q_toks if t in f"{val} {label}".lower()), val, label)
+            for val, label in options
+        ]
+        scored.sort(key=lambda x: x[0], reverse=True)
+        pool = [(v, lbl) for _, v, lbl in scored[:60]]
+    else:
+        pool = options
+    listing = "\n".join(f"- {v} | {lbl}" for v, lbl in pool)
+    parsed = _query_llm_json(
+        'Pick the exact option key matching the requested value. Output ONLY JSON: {"value": "<exact_key_or_empty>"}.',
+        f"Setting: {st.name}\nRequested: {raw_str}\nOptions:\n{listing}",
+        max_tokens=64,
+    )
+    cand = str((parsed or {}).get("value") or "").strip()
+    for val, _ in options:
+        if cand.lower() == val.lower():
+            return val
+    return None
+
+
 # --------------------------------------------------------------------------- #
-# 11. Universal Settings App UI Automation Fallback
+# 10. Intelligent Settings UI Automation (Exact Window + LLM Control Selection)
 # --------------------------------------------------------------------------- #
-def _ui_change(req: Request, state: str | None) -> tuple[bool, str]:
+def _find_settings_window(auto, timeout: float):
+    import psutil
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            for child in auto.GetRootControl().GetChildren():
+                if (child.ClassName or "").strip() != "ApplicationFrameWindow":
+                    continue
+                if child.Control(searchDepth=2, AutomationId="SystemSettingsWindow").Exists(0.05, 0.05):
+                    return child
+                core = child.Control(searchDepth=2, ClassName="Windows.UI.Core.CoreWindow")
+                if core.Exists(0.05, 0.05):
+                    try:
+                        if psutil.Process(core.ProcessId).name().lower() == "systemsettings.exe":
+                            return child
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        time.sleep(0.2)
+    return None
+
+
+def _collect_ui_controls(auto, win) -> list[dict[str, Any]]:
+    controls: list[dict[str, Any]] = []
+    for ctl, _depth in auto.WalkControl(win, includeTop=False, maxDepth=UI_MAX_DEPTH):
+        name = (ctl.Name or "").strip()
+        if not name:
+            continue
+        tp = ctl.GetTogglePattern()
+        rp = ctl.GetRangeValuePattern()
+        ip = ctl.GetInvokePattern()
+        ep = ctl.GetExpandCollapsePattern()
+        if not (tp or rp or ip or ep):
+            continue
+        kind = "toggle" if tp else ("range" if rp else ("button" if ip else "expand"))
+        state: Any = None
+        if tp:
+            state = "on" if tp.ToggleState == 1 else "off"
+        elif rp:
+            state = rp.Value
+        controls.append({
+            "index": len(controls),
+            "name": name,
+            "kind": kind,
+            "state": state,
+            "control": ctl,
+        })
+        if len(controls) >= 80:
+            break
+    return controls
+
+
+def _open_settings_page(auto, direct_uri: str | None, search_query: str):
+    uri = direct_uri or "ms-settings:"
+    os.startfile(uri)
+    time.sleep(UI_OPEN_DELAY)
+    win = _find_settings_window(auto, UI_TIMEOUT)
+    if win is None:
+        return None
+    if direct_uri and direct_uri != "ms-settings:":
+        return win
+    box = win.EditControl(searchDepth=UI_MAX_DEPTH)
+    if not box.Exists(UI_TIMEOUT, 0.4):
+        return None
+    box.Click(simulateMove=False)
+    box.SendKeys("{Ctrl}a{Delete}", waitTime=0.1)
+    box.SendKeys(search_query, interval=0.02, waitTime=0.8)
+    box.SendKeys("{Down}{Enter}", waitTime=UI_OPEN_DELAY)
+    return _find_settings_window(auto, UI_TIMEOUT)
+
+
+def _pick_ui_control(controls: list[dict[str, Any]], target_label: str, operation: str, value: Any) -> dict[str, Any] | None:
+    if not controls:
+        return None
+    norm = _squash(target_label)
+    # 1. Exact control name match when unambiguous for toggle/range
+    exact = [c for c in controls if _squash(c["name"]) == norm and c["kind"] in ("toggle", "range")]
+    if len(exact) == 1:
+        return exact[0]
+    # 2. LLM selects exact control from the live UI tree (handles renamed buttons / non-English OS)
+    listing = "\n".join(
+        f"[{c['index']}] ({c['kind']}, state={c['state']}) {c['name']}"
+        for c in controls
+    )
+    parsed = _query_llm_json(
+        'Select the UI control index that moves the requested Windows setting to the desired state (return null if no control matches or if a toggle/button is already in the desired state). Output ONLY JSON: {"index": <int_or_null>}.',
+        f"Requested: {target_label} | operation={operation} | value={value!r}\nControls:\n{listing}",
+        max_tokens=32,
+    )
+    idx = parsed.get("index") if parsed else None
+    if isinstance(idx, int):
+        return next((c for c in controls if c["index"] == idx), None)
+    return None
+
+
+def _ui_read(uri: str, control_label: str) -> str | None:
+    if not (UI_FALLBACK and _IS_WINDOWS):
+        return None
+    try:
+        import uiautomation as auto
+    except ImportError:
+        return None
+    try:
+        auto.SetGlobalSearchTimeout(UI_TIMEOUT)
+        win = _open_settings_page(auto, uri, control_label)
+        if win is None:
+            return None
+        controls = _collect_ui_controls(auto, win)
+        chosen = _pick_ui_control(controls, control_label, "read", None)
+        if chosen is None:
+            return None
+        if chosen["kind"] in ("toggle", "range"):
+            return str(chosen["state"]) if chosen["state"] is not None else None
+        return None
+    except Exception as exc:
+        log.debug("UI read failed (%s): %s", uri, exc)
+        return None
+
+
+def _ui_interact(
+    target_label: str,
+    operation: str,
+    value: Any,
+    direct_uri: str | None = None,
+) -> tuple[bool, str]:
     try:
         import uiautomation as auto
     except ImportError:
         return False, "UIAUTOMATION_UNAVAILABLE"
 
-    query = " ".join(req.subject) or req.raw
     try:
         auto.SetGlobalSearchTimeout(UI_TIMEOUT)
-        os.startfile("ms-settings:")
-        time.sleep(UI_OPEN_DELAY)
-        win = auto.GetForegroundControl().GetTopLevelControl()
-        box = win.EditControl(searchDepth=UI_MAX_DEPTH)
-        if not box.Exists(UI_TIMEOUT, 0.5):
-            return False, "SETTINGS_SEARCH_UNAVAILABLE"
-        box.Click(simulateMove=False)
-        box.SendKeys("{Ctrl}a{Delete}", waitTime=0.1)
-        box.SendKeys(query, interval=0.02, waitTime=UI_STEP_DELAY)
-        box.SendKeys("{Down}{Enter}", waitTime=UI_OPEN_DELAY + UI_STEP_DELAY)
-        win = auto.GetForegroundControl().GetTopLevelControl()
-
-        want = [req.subject, req.subject_n]
-        best, best_sc = None, 0.0
-        for ctl, _depth in auto.WalkControl(win, includeTop=False, maxDepth=UI_MAX_DEPTH):
-            name = ctl.Name or ""
-            if not (ctl.GetTogglePattern() or ctl.GetRangeValuePattern() or ctl.GetExpandCollapsePattern()):
+        attempts = [direct_uri, None] if (direct_uri and direct_uri != "ms-settings:") else [None]
+        chosen = None
+        for uri in attempts:
+            win = _open_settings_page(auto, uri, target_label)
+            if win is None:
                 continue
-            names = [name]
-            if _tokens(name) and all(t in _POLARITY_ON | _POLARITY_OFF for t in _tokens(name)):
-                try:
-                    names.append(ctl.GetParentControl().Name or "")
-                except Exception:
-                    pass
-            sc = max(
-                (_fscore(q, _phrase_tokens([n])[0]) for q in want for n in names if _tokens(n)),
-                default=0.0,
-            )
-            if sc > best_sc:
-                best, best_sc = ctl, sc
-
-        if best is None or best_sc < MATCH_CUTOFF:
+            controls = _collect_ui_controls(auto, win)
+            chosen = _pick_ui_control(controls, target_label, operation, value)
+            if chosen is not None:
+                break
+        if chosen is None:
             return False, "SETTINGS_CONTROL_NOT_FOUND"
 
-        label = best.Name or query
-        tp = best.GetTogglePattern()
-        if tp:
+        ctl = chosen["control"]
+        label = chosen["name"]
+        if chosen["kind"] == "toggle":
+            tp = ctl.GetTogglePattern()
             is_on = tp.ToggleState == 1
-            want_on = {"on": True, "off": False}.get(state or req.polarity or "")
-            if want_on is None and (state or req.polarity) != "toggle":
-                return False, f"NEEDS_ON_OFF:{label}"
-            if want_on is None or want_on != is_on:
+            if operation == "toggle" or value is None:
+                want_on = not is_on
+            else:
+                ts = _to_toggle_state(value)
+                if ts not in ("on", "off"):
+                    return False, f"INVALID_TOGGLE_VALUE:{value!r}"
+                want_on = (ts == "on")
+            if want_on != is_on:
                 tp.Toggle()
-                time.sleep(0.3)
-            now_on = best.GetTogglePattern().ToggleState == 1
+                time.sleep(0.4)
+            now_on = ctl.GetTogglePattern().ToggleState == 1
+            if now_on != want_on:
+                return False, f"UI_TOGGLE_BLOCKED:{label}"
             return True, f"UI_TOGGLED:{label}:{'on' if now_on else 'off'}"
 
-        rp = best.GetRangeValuePattern()
-        if rp and req.number is not None:
-            rp.SetValue(max(rp.Minimum, min(rp.Maximum, req.number)))
-            return True, f"UI_NUMBER_SET:{label}:{_fmt_num(req.number)}"
+        if chosen["kind"] == "range":
+            rp = ctl.GetRangeValuePattern()
+            num = _to_float_strict(value)
+            if num is None:
+                return False, f"INVALID_RANGE_VALUE:{value!r}"
+            if operation == "increase":
+                target = rp.Value + num
+            elif operation == "decrease":
+                target = rp.Value - num
+            else:
+                target = num
+            target = max(rp.Minimum, min(rp.Maximum, target))
+            rp.SetValue(target)
+            return True, f"UI_NUMBER_SET:{label}:{_fmt_num(target)}"
 
-        return False, f"SETTINGS_CHOICE_REQUIRED:{label}"
+        if chosen["kind"] == "button":
+            ctl.GetInvokePattern().Invoke()
+            return True, f"UI_INVOKED:{label}"
+
+        return False, f"UI_UNSUPPORTED_CONTROL:{label}"
     except Exception as exc:
-        log.warning("UI fallback failed: %s", exc)
-        return False, "SETTINGS_UI_FAILED"
-
-
-def _fallback_ui(req: Request, reason_code: str, state: str | None = None) -> tuple[bool, str]:
-    if not (UI_FALLBACK and _IS_WINDOWS):
-        return False, reason_code
-    ok, code = _ui_change(req, state)
-    return ok, code if ok else f"{reason_code}:{code}"
+        log.warning("UI Automation failed: %s", exc)
+        return False, f"SETTINGS_UI_FAILED:{exc}"
 
 
 # --------------------------------------------------------------------------- #
-# 12. Settings Resolution, Verification & Public Settings API
+# 11. Settings Execution & Public API
 # --------------------------------------------------------------------------- #
-def _rank(req: Request, settings: list[Setting]) -> list[Match]:
-    out = []
-    for st in settings:
-        sc, opt = st.score(req)
-        out.append(Match(sc, st, opt))
-    out.sort(key=lambda m: (-m.score, m.setting.priority))
-    return out
-
-
-def _resolve_target(req: Request, *, read_only: bool = False) -> tuple[list[Match], list[str] | None, Request]:
-    settings = _catalog_settings()
-    ranked = _rank(req, settings)
-    all_settings = settings
-
-    if not ranked or ranked[0].score < CONFIDENT_SCORE:
-        extra = _power_settings()
-        if extra:
-            all_settings = settings + extra
-            ranked = _rank(req, all_settings)
-
-    # Tier 2: Semantic LLM fallback when lexical matching is uncertain or ambiguous
-    if not ranked or ranked[0].score < CONFIDENT_SCORE:
-        llm_st, hints = _llm_resolve_setting(req.raw, all_settings, read_only=read_only)
-        if llm_st is not None:
-            enriched_req = req
-            if hints.get("value") and not req.value and not req.polarity and req.number is None:
-                enriched_req = _parse_request(llm_st.name, hints["value"])
-            if hints.get("source") in ("ac", "dc") and not enriched_req.source:
-                enriched_req.source = hints["source"]
-            opt = hints.get("value") if (llm_st.kind == "choice" and hints.get("value") in {v for v, _ in llm_st.options()}) else None
-            return [Match(0.95, llm_st, opt)], None, enriched_req
-
-    if not ranked or ranked[0].score < MATCH_CUTOFF:
-        return ranked, None, req
-
-    top = ranked[0]
-    close = [m for m in ranked if m.score >= 0.999] if top.score >= 0.999 else [
-        m for m in ranked[:4] if m.score >= top.score - AMBIGUITY_MARGIN
-    ]
-    seen_names: set[str] = set()
-    distinct: list[Match] = []
-    for m in close:
-        low = m.setting.name.lower()
-        if low not in seen_names:
-            seen_names.add(low)
-            distinct.append(m)
-
-    if len(distinct) > 1:
-        viable = [m for m in distinct if m.setting.can_resolve(req, m.option)]
-        if len(viable) == 1:
-            return [viable[0]] + [m for m in ranked if m is not viable[0]], None, req
-        pool = viable or distinct
-        return ranked, [m.setting.name for m in pool[:3]], req
-
-    return ranked, None, req
-
-
 def _verified_value(st: Setting, state, number, now) -> bool:
     if now is None:
         return True
@@ -2765,8 +2951,7 @@ def _verified_value(st: Setting, state, number, now) -> bool:
 
 
 def _verify_after_write(st: Setting, state, number, source: str | None) -> bool:
-    """Verifies the change took effect, polling briefly for async radio/process transitions."""
-    if st.kind == "action":
+    if st.kind == "action" or any(t.get("type") == "ui" for t in st.targets):
         return True
     timeout = VERIFY_ASYNC_TIMEOUT if st.async_verify else VERIFY_DELAY
     deadline = time.monotonic() + timeout
@@ -2780,22 +2965,108 @@ def _verify_after_write(st: Setting, state, number, source: str | None) -> bool:
         time.sleep(0.20)
 
 
-def _change_structured(setting, value, confirmed) -> dict[str, Any]:
-    req = _parse_request(setting, value)
-    if not req.subject:
+def _is_canonical_value(st: Setting, raw_value: Any) -> bool:
+    if st.kind == "action":
+        return True
+    if raw_value is None or str(raw_value).strip() == "":
+        return False
+    if st.kind == "toggle":
+        return _to_toggle_state(raw_value) is not None
+    if st.kind == "number":
+        return _to_float_strict(raw_value) is not None
+    if st.kind == "choice":
+        v_low = str(raw_value).strip().lower()
+        return any(v_low in (val.lower(), lbl.lower()) for val, lbl in st.options())
+    if st.kind == "text":
+        return True
+    return False
+
+
+def _resolve_setting(
+    raw_setting: str,
+    raw_value: Any,
+    *,
+    read_only: bool = False,
+) -> tuple[Setting | None, dict[str, Any]]:
+    settings, by_id = _catalog_settings()
+    key = _slug(raw_setting)
+    if key in by_id:
+        st = by_id[key]
+        if read_only or _is_canonical_value(st, raw_value):
+            return st, {}
+        # Exact setting matched, but value is natural language (e.g. "enable", "dim by 10", "5 min"):
+        # let the LLM interpret the value cleanly against this single setting.
+        _, hints = _llm_interpret_setting_call(st.id, raw_value, [st], read_only=False)
+        return st, hints
+
+    # Ask the local LLM against built-in OS controls first (fast, no powercfg scan)
+    st, hints = _llm_interpret_setting_call(raw_setting, raw_value, settings, read_only=read_only)
+    if st is not None:
+        return st, hints
+
+    # Lazily discover live `powercfg /qh` settings only if built-in bindings didn't match
+    extra = _power_settings()
+    if extra:
+        by_power_id = {_slug(p.id): p for p in extra}
+        if key in by_power_id:
+            p_st = by_power_id[key]
+            if read_only or _is_canonical_value(p_st, raw_value):
+                return p_st, {}
+            _, p_hints = _llm_interpret_setting_call(p_st.id, raw_value, [p_st], read_only=False)
+            return p_st, p_hints
+        # Feed live powercfg settings in chunks so the LLM sees them directly without word-bag ranking
+        for start in range(0, min(len(extra), 90), 30):
+            p_st, p_hints = _llm_interpret_setting_call(
+                raw_setting, raw_value, extra[start:start + 30], read_only=read_only
+            )
+            if p_st is not None:
+                return p_st, p_hints
+
+    return None, {}
+
+
+def _change_structured(
+    setting: Any,
+    value: Any = None,
+    *,
+    operation: str | None = None,
+    power_source: str | None = None,
+    confirmed: bool = False,
+) -> dict[str, Any]:
+    raw_setting = str(setting or "").strip()
+    if not raw_setting:
         return _needs_result("change_setting", ["setting"])
 
-    ranked, candidates, req = _resolve_target(req, read_only=False)
-    if not ranked or ranked[0].score < MATCH_CUTOFF:
-        ok, code = _fallback_ui(req, "SETTING_NOT_SUPPORTED")
-        if ok:
-            return _ok_result("setting_changed", {"setting": req.raw, "method": "ui", "code": code})
-        return _err_result("change_setting", "SETTING_NOT_FOUND", f"Unsupported setting: {req.raw}", status="not_found")
-    if candidates:
-        return _clarify_result("change_setting", candidates, {"query": req.raw})
+    eff_op = str(operation or "").strip().lower()
+    if eff_op and eff_op not in _VALID_OPERATIONS:
+        return _err_result("change_setting", "INVALID_OPERATION", f"Unsupported operation: {eff_op}", data={"setting": raw_setting})
+    eff_source = str(power_source).strip().lower() if power_source else None
+    if eff_source not in (None, "ac", "dc"):
+        eff_source = None
 
-    top = ranked[0]
-    st = top.setting
+    st, hints = _resolve_setting(raw_setting, value, read_only=False)
+    if st is None:
+        if UI_FALLBACK and _IS_WINDOWS:
+            _, uri = resolve_setting(raw_setting)
+            ok, code = _ui_interact(
+                raw_setting,
+                eff_op or "set",
+                value,
+                direct_uri=uri if uri != "ms-settings:" else None,
+            )
+            if ok:
+                return _ok_result("setting_changed", {"setting": raw_setting, "method": "ui", "code": code})
+            return _err_result("change_setting", "SETTING_NOT_FOUND", f"Could not find setting '{raw_setting}' ({code})", status="not_found", data={"setting": raw_setting})
+        return _err_result("change_setting", "SETTING_NOT_FOUND", f"Unsupported setting: {raw_setting}", status="not_found", data={"setting": raw_setting})
+
+    if not eff_op and hints.get("operation"):
+        eff_op = hints["operation"]
+    if not eff_op:
+        eff_op = "set"
+    if hints.get("value") is not None and (value is None or not _is_canonical_value(st, value)):
+        value = hints["value"]
+    if eff_source is None and hints.get("power_source"):
+        eff_source = hints["power_source"]
 
     if st.admin and not _is_admin():
         return _err_result(
@@ -2806,54 +3077,91 @@ def _change_structured(setting, value, confirmed) -> dict[str, Any]:
             data={"setting_id": st.id, "setting": st.name},
         )
     if st.confirm and not confirmed:
-        return _confirm_result("change_setting", st.name, {"setting_id": st.id, "setting": st.name, "value": value})
+        return _confirm_result("change_setting", st.name, {"setting_id": st.id, "setting": st.name, "value": value, "operation": eff_op})
 
     state = number = text = None
-    if st.kind in ("toggle", "choice"):
-        state, err = st.pick_state(req, top.option)
-        if err:
-            if err in ("NEEDS_ON_OFF", "NEEDS_ON_OFF_UNREADABLE", "NEEDS_CHOICE", "AMBIGUOUS_OPTION"):
-                opts = [label for _, label in st.options()[:6]] if st.kind == "choice" else ["on", "off"]
-                return _needs_result(
-                    "change_setting",
-                    ["value"],
-                    {"setting_id": st.id, "setting": st.name, "kind": st.kind, "options": opts, "reason": err},
-                )
-            return _err_result("change_setting", err, f"Cannot determine value for {st.name}", data={"setting": st.name})
+
+    if st.kind == "toggle":
+        if eff_op == "toggle" or str(value or "").strip().lower() == "toggle":
+            cur = st.read(eff_source)
+            if cur not in ("on", "off"):
+                return _err_result("change_setting", "SETTING_UNREADABLE", f"Cannot read current state of {st.name} to toggle it", data={"setting": st.name})
+            state = "off" if cur == "on" else "on"
+        else:
+            state = _to_toggle_state(value)
+            if state is None:
+                return _needs_result("change_setting", ["value"], {"setting_id": st.id, "setting": st.name, "kind": "toggle", "options": ["on", "off"]})
+
+    elif st.kind == "choice":
+        opts = st.options()
+        if not opts:
+            return _err_result("change_setting", "OPTIONS_UNAVAILABLE", f"No options available for {st.name}", data={"setting": st.name})
+        if value is None or str(value).strip() == "":
+            return _needs_result("change_setting", ["value"], {"setting_id": st.id, "setting": st.name, "kind": "choice", "options": [v for v, _ in opts[:10]]})
+        val_str = str(value).strip()
+        state = next((v for v, lbl in opts if val_str.lower() in (v.lower(), lbl.lower())), None)
+        if state is None:
+            state = _llm_resolve_dynamic_option(st, val_str)
+        if state is None:
+            return _needs_result("change_setting", ["value"], {"setting_id": st.id, "setting": st.name, "kind": "choice", "options": [v for v, _ in opts[:10]]})
+
     elif st.kind == "number":
-        number, err = st.number_for(req)
-        if err:
-            return _needs_result(
-                "change_setting",
-                ["value"],
-                {"setting_id": st.id, "setting": st.name, "kind": st.kind, "min": st.min, "max": st.max, "reason": err},
-            )
+        num = _to_float_strict(value)
+        if eff_op in ("increase", "decrease"):
+            cur = st.read(eff_source)
+            if cur is None:
+                return _err_result("change_setting", "SETTING_UNREADABLE", f"Cannot read current value of {st.name}", data={"setting": st.name})
+            delta = num if num is not None else float(st.step)
+            number = cur + delta if eff_op == "increase" else cur - delta
+        else:
+            if num is None:
+                return _needs_result("change_setting", ["value"], {"setting_id": st.id, "setting": st.name, "kind": "number", "unit": st.unit, "min": st.min, "max": st.max})
+            number = num
+        if st.min is not None:
+            number = max(float(st.min), number)
+        if st.max is not None:
+            number = min(float(st.max), number)
+
     elif st.kind == "text":
-        text = os.path.expandvars(os.path.expanduser((req.value or "").strip().strip('"')))
+        text = os.path.expandvars(os.path.expanduser(str(value or "").strip().strip('"')))
         if not text:
             return _needs_result("change_setting", ["value"], {"setting_id": st.id, "setting": st.name})
         if st.spec.get("must_exist") and not os.path.exists(text):
-            return _err_result(
-                "change_setting", "PATH_NOT_FOUND", f"Path does not exist: {text}",
-                status="not_found", data={"setting": st.name, "path": text},
-            )
+            return _err_result("change_setting", "PATH_NOT_FOUND", f"Path does not exist: {text}", status="not_found", data={"setting": st.name, "path": text})
 
     try:
-        st.write(state=state, number=number, text=text, source=req.source)
+        st.write(state=state, number=number, text=text, source=eff_source)
     except Exception as exc:
         log.warning("Direct change of %s failed: %s", st.id, exc)
-        ok, code = _fallback_ui(req, "DIRECT_WRITE_FAILED", state)
-        if ok:
-            return _ok_result("setting_changed", {"setting_id": st.id, "setting": st.name, "method": "ui", "code": code})
-        return _err_result("change_setting", "SETTING_WRITE_FAILED", str(exc), data={"setting": st.name, "code": code})
+        is_ui_target = any(t.get("type") == "ui" for t in st.targets)
+        if not is_ui_target and UI_FALLBACK and _IS_WINDOWS and st.kind in ("toggle", "number"):
+            ok, code = _ui_interact(
+                st.name,
+                eff_op,
+                state if state is not None else number,
+                direct_uri=st.settings_uri or None,
+            )
+            if ok:
+                # For privacy capabilities, verify registry actually changed (don't trust UI toggle alone)
+                if not _verify_after_write(st, state, number, eff_source):
+                    return _err_result(
+                        "change_setting",
+                        "ADMIN_REQUIRED" if isinstance(exc, PermissionError) else "SETTING_VERIFICATION_FAILED",
+                        f"{st.name} still reads {st.describe()}; Windows did not apply the change",
+                        data={"setting_id": st.id, "setting": st.name, "current": st.describe()},
+                    )
+                return _ok_result("setting_changed", {"setting_id": st.id, "setting": st.name, "method": "ui", "code": code, "value": state if state is not None else number, "is_on": bool(state == "on") if st.kind == "toggle" else None})
+        err_code = "ADMIN_REQUIRED" if isinstance(exc, PermissionError) else "SETTING_WRITE_FAILED"
+        return _err_result("change_setting", err_code, str(exc), data={"setting": st.name})
 
     _run_after(st.after)
-    if not _verify_after_write(st, state, number, req.source):
+    if not _verify_after_write(st, state, number, eff_source):
+        cur_desc = st.describe(eff_source)
         return _err_result(
             "change_setting",
             "SETTING_VERIFICATION_FAILED",
-            f"Setting still reads {st.describe()}; sign-out or restart may be required",
-            data={"setting_id": st.id, "setting": st.name, "current": st.describe()},
+            f"{st.name} still reads {cur_desc}; Windows did not apply the change (administrator privileges or restart may be required)",
+            data={"setting_id": st.id, "setting": st.name, "current": cur_desc},
         )
 
     payload: dict[str, Any] = {
@@ -2869,9 +3177,9 @@ def _change_structured(setting, value, confirmed) -> dict[str, Any]:
         payload["label"] = st.label_of(state)
     elif st.kind == "number":
         payload["value"] = number
-        payload["formatted_value"] = st._fmt_number(number)
-        if req.source:
-            payload["power_source"] = req.source
+        payload["formatted_value"] = st.fmt_number(number)
+        if eff_source:
+            payload["power_source"] = eff_source
     elif st.kind == "text":
         payload["value"] = text
     if st.note:
@@ -2880,27 +3188,32 @@ def _change_structured(setting, value, confirmed) -> dict[str, Any]:
     return _ok_result("setting_changed", payload)
 
 
-def change_setting_structured(setting: str, value: str | None = None, confirmed: bool = False) -> dict[str, Any]:
+def change_setting_structured(
+    setting: Any,
+    value: Any = None,
+    *,
+    operation: str | None = None,
+    power_source: str | None = None,
+    confirmed: bool = False,
+) -> dict[str, Any]:
     try:
-        return _change_structured(setting, value, confirmed)
+        return _change_structured(setting, value, operation=operation, power_source=power_source, confirmed=confirmed)
     except Exception as exc:
         log.error("change_setting(%r, %r) failed: %s", setting, value, exc)
         return _err_result("change_setting", "SETTING_CHANGE_FAILED", str(exc), data={"setting": str(setting)})
 
 
-def get_setting_structured(setting: str) -> dict[str, Any]:
+def get_setting_structured(setting: Any, *, power_source: str | None = None) -> dict[str, Any]:
     try:
-        req = _parse_request(setting)
-        if not req.subject:
+        raw_setting = str(setting or "").strip()
+        if not raw_setting:
             return _needs_result("get_setting", ["setting"])
-        ranked, candidates, req = _resolve_target(req, read_only=True)
-        if not ranked or ranked[0].score < MATCH_CUTOFF:
-            return _err_result("get_setting", "SETTING_NOT_FOUND", f"Unknown setting: {setting}", status="not_found")
-        if candidates:
-            return _clarify_result("get_setting", candidates, {"query": req.raw})
-        st = ranked[0].setting
-        val = st.read(req.source)
-        desc = st.describe()
+        st, hints = _resolve_setting(raw_setting, None, read_only=True)
+        if st is None:
+            return _err_result("get_setting", "SETTING_NOT_FOUND", f"Unknown setting: {raw_setting}", status="not_found", data={"setting": raw_setting})
+        eff_source = power_source or hints.get("power_source")
+        val = st.read(eff_source)
+        desc = st.describe(eff_source)
         if desc is None and val is None:
             return _err_result("get_setting", "SETTING_UNREADABLE", f"Cannot read {st.name}", data={"setting_id": st.id, "setting": st.name})
         is_on = bool(val == "on" or val is True)
@@ -2920,13 +3233,14 @@ def get_setting_structured(setting: str) -> dict[str, Any]:
         return _err_result("get_setting", "SETTING_READ_FAILED", str(exc), data={"setting": str(setting)})
 
 
-def change_setting(setting: str, value: str | None = None, confirmed: bool = False) -> tuple[bool, str]:
+def change_setting(setting: str, value: Any = None, confirmed: bool = False) -> tuple[bool, str]:
     res = change_setting_structured(setting, value=value, confirmed=confirmed)
-    return bool(res.get("success")), _render_reply(f"{setting} {value or ''}".strip(), res)
+    return bool(res.get("success")), _render_reply(f"{setting} {value if value is not None else ''}".strip(), res)
 
 
 def toggle_setting(setting: str) -> tuple[bool, str]:
-    return change_setting(setting, "toggle")
+    res = change_setting_structured(setting, operation="toggle")
+    return bool(res.get("success")), _render_reply(str(setting or ""), res)
 
 
 def get_setting_state(setting: str) -> tuple[bool, bool, str]:
@@ -2942,18 +3256,17 @@ def get_setting(setting: str) -> tuple[bool, str]:
 
 def list_settings(query: str | None = None) -> list[dict[str, Any]]:
     try:
-        settings = _catalog_settings() + (_power_settings() if query else [])
+        settings, _ = _catalog_settings()
         if not query:
             return [s.to_dict() for s in settings]
-        req = _parse_request(query)
-        return [m.setting.to_dict() for m in _rank(req, settings)[:10] if m.score >= 0.4]
+        st, _ = _resolve_setting(query, None, read_only=True)
+        return [st.to_dict()] if st is not None else []
     except Exception as exc:
         log.error("list_settings failed: %s", exc)
         return []
 
 
 def validate_catalog() -> list[str]:
-    """Static verification of all built-in + optional user settings bindings ([] = clean)."""
     problems: list[str] = []
     seen: set[str] = set()
     for spec in _load_specs():
@@ -2976,6 +3289,8 @@ def validate_catalog() -> list[str]:
                 problems.append(f"{sid}: bad hive {t['hive']!r}")
             elif t["type"] == "spi" and not ({"get", "get_metric"} & set(t) or "set" in t):
                 problems.append(f"{sid}: spi target needs get/set")
+            elif t["type"] == "privacy_capability" and not t.get("capability"):
+                problems.append(f"{sid}: privacy_capability needs capability")
             elif t["type"] == "callable" and not (_LOCAL_CALLABLES.get(t.get("set", "")) or globals().get(t.get("set", ""))):
                 problems.append(f"{sid}: unknown callable {t.get('set')!r}")
         if kind == "toggle":
@@ -2996,46 +3311,34 @@ def validate_catalog() -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# 13. Live `ms-settings:` URI Discovery & Page Launcher (Zero Static Tables)
+# 12. Live `ms-settings:` URI Discovery (Zero Duplicate URI Table)
 # --------------------------------------------------------------------------- #
-_FALLBACK_SETTINGS_URIS = (
-    "ms-settings:bluetooth", "ms-settings:network-wifi", "ms-settings:network-status",
-    "ms-settings:network-vpn", "ms-settings:network-airplanemode", "ms-settings:display",
-    "ms-settings:nightlight", "ms-settings:sound", "ms-settings:notifications",
-    "ms-settings:batterysaver", "ms-settings:powersleep", "ms-settings:personalization",
-    "ms-settings:personalization-background", "ms-settings:personalization-colors",
-    "ms-settings:lockscreen", "ms-settings:taskbar", "ms-settings:personalization-start",
-    "ms-settings:themes", "ms-settings:easeofaccess", "ms-settings:easeofaccess-magnifier",
-    "ms-settings:easeofaccess-narrator", "ms-settings:mousetouchpad", "ms-settings:devices-touchpad",
-    "ms-settings:keyboard", "ms-settings:clipboard", "ms-settings:storagesense",
-    "ms-settings:appsfeatures", "ms-settings:defaultapps", "ms-settings:startupapps",
-    "ms-settings:windowsupdate", "ms-settings:windowsdefender", "ms-settings:privacy",
-    "ms-settings:privacy-location", "ms-settings:privacy-webcam", "ms-settings:privacy-microphone",
-    "ms-settings:dateandtime", "ms-settings:regionlanguage", "ms-settings:accounts",
-    "ms-settings:signinoptions", "ms-settings:about", "ms-settings:recovery",
-    "ms-settings:troubleshoot", "ms-settings:gaming-gamemode",
-)
-
 _UTF16_URI_RX = re.compile(rb"(?:m\x00s\x00-\x00s\x00e\x00t\x00t\x00i\x00n\x00g\x00s\x00:\x00(?:[a-zA-Z0-9-]\x00){2,64})")
 
 
 def _discover_settings_uris() -> dict[str, tuple[str, str]]:
-    """
-    Discovers installed Windows `ms-settings:` URIs live from SystemSettings.dll (UTF-16LE),
-    merged with core Windows 11 URIs so page navigation stays up-to-date across OS builds.
-    """
     with _engine_lock:
         if _engine_state["pages"] is not None:
             return _engine_state["pages"]
 
-    uris: set[str] = set(_FALLBACK_SETTINGS_URIS)
+    uris: set[str] = {
+        str(spec["settings_uri"]).lower()
+        for spec in _load_specs()
+        if str(spec.get("settings_uri") or "").lower().startswith("ms-settings:")
+    }
     if _IS_WINDOWS:
         sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
-        dll_candidates = [
+        scan_paths: list[Path] = [
             sys_root / "ImmersiveControlPanel" / "SystemSettings.dll",
             sys_root / "System32" / "SystemSettings.dll",
         ]
-        for dll in dll_candidates:
+        sys32 = sys_root / "System32"
+        if sys32.is_dir():
+            try:
+                scan_paths.extend(list(sys32.glob("SettingsHandlers*.dll"))[:20])
+            except Exception:
+                pass
+        for dll in scan_paths:
             try:
                 if dll.is_file():
                     raw = dll.read_bytes()
@@ -3043,76 +3346,58 @@ def _discover_settings_uris() -> dict[str, tuple[str, str]]:
                         uri = m.group(0).decode("utf-16-le", errors="ignore").lower().rstrip("-")
                         if uri.startswith("ms-settings:") and len(uri) > 13:
                             uris.add(uri)
-                    break
             except Exception as exc:
-                log.debug("Live ms-settings URI scan skipped (%s): %s", dll, exc)
+                log.debug("Live ms-settings scan skipped (%s): %s", dll, exc)
 
     pages: dict[str, tuple[str, str]] = {}
     for uri in sorted(uris):
         slug = uri.split(":", 1)[1]
-        label = slug.replace("-", " ").title()
-        pages[slug] = (label, uri)
+        pages[slug] = (slug.replace("-", " ").title(), uri)
 
     with _engine_lock:
         _engine_state["pages"] = pages
     return pages
 
 
-def resolve_setting(setting: str) -> tuple[str, str]:
-    """Resolves any setting name to `(display_label, ms-settings: URI)` dynamically."""
-    s = (setting or "").strip().lower()
-    if not s or s in ("home", "settings", "windows"):
+def resolve_setting(setting: str, *, allow_llm: bool = True) -> tuple[str, str]:
+    s = str(setting or "").strip().lower()
+    if not s:
         return "Windows", "ms-settings:"
     if s.startswith("ms-settings:"):
         slug = s.split(":", 1)[1]
         return (slug.replace("-", " ").title() or "Windows"), s
 
+    # 1. Exact binding ID -> its declared Windows Settings URI
+    _, by_id = _catalog_settings()
+    st = by_id.get(_slug(s))
+    if st is not None and st.settings_uri:
+        slug = st.settings_uri.split(":", 1)[1]
+        return (slug.replace("-", " ").title() or st.name), st.settings_uri
+
+    # 2. Exact slug match in live discovered URIs
     pages = _discover_settings_uris()
-    q_toks = _tokens(s)
-    if not q_toks:
-        return "Windows", "ms-settings:"
+    norm_slug = s.replace("_", "-").replace(" ", "-")
+    if norm_slug in pages:
+        return pages[norm_slug]
 
-    best_score, best_pair = 0.0, ("Windows", "ms-settings:")
-    for slug, pair in pages.items():
-        slug_toks = _tokens(slug)
-        sc = max(_fscore(q_toks, slug_toks), _cover(q_toks, slug_toks) * 0.92)
-        if sc > best_score:
-            best_score, best_pair = sc, pair
-
-    if best_score >= MATCH_CUTOFF:
-        return best_pair
-
-    # Optional semantic LLM page resolution if lexical score is low
-    if LLM_SEMANTIC_RESOLVE:
-        try:
-            from amigo.core.llm_agent import query_local_llm
-            sample_uris = sorted(uri for _, uri in pages.values())[:90]
-            out = query_local_llm(
-                [
-                    {"role": "system", "content": 'Pick the best matching ms-settings URI from the list. Output ONLY JSON: {"uri": "ms-settings:..."}'},
-                    {"role": "user", "content": f"URIs: {', '.join(sample_uris)}\nRequest: {s}"},
-                ],
-                system_prompt="",
-                max_tokens=48,
-                temperature=0.0,
-                thinking=False,
-                sanitize=False,
-                response_format={"type": "json_object"},
-            )
-            parsed = _extract_json_dict(out)
-            cand = str((parsed or {}).get("uri") or "").strip().lower()
-            if cand.startswith("ms-settings:"):
-                slug = cand.split(":", 1)[1]
-                if slug in pages:
-                    return pages[slug]
-        except Exception:
-            pass
+    # 3. Local LLM selects from the real installed URIs on this machine
+    if allow_llm and pages:
+        uri_list = sorted(uri for _, uri in pages.values())
+        parsed = _query_llm_json(
+            'Pick the best matching ms-settings URI from the list for the requested Windows Settings page. Output ONLY JSON: {"uri": "<exact_uri_or_empty>"}.',
+            f"Installed URIs: {', '.join(uri_list[:120])}\nRequested page: {s}",
+            max_tokens=48,
+        )
+        cand = str((parsed or {}).get("uri") or "").strip().lower()
+        if cand.startswith("ms-settings:"):
+            slug = cand.split(":", 1)[1]
+            if slug in pages:
+                return pages[slug]
 
     return "Windows", "ms-settings:"
 
 
 def open_setting(setting: str) -> str:
-    """Resolves and launches a Windows Settings page via `ms-settings:`; returns display label."""
     label, uri = resolve_setting(setting)
     try:
         os.startfile(uri)

@@ -7,17 +7,24 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
-from ctypes import wintypes
 import difflib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
-import winreg
+
+_IS_WINDOWS = sys.platform == "win32"
+if _IS_WINDOWS:
+    from ctypes import wintypes
+    import winreg
+else:
+    wintypes = None
+    winreg = None
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 
@@ -124,41 +131,46 @@ _file_index_ready = threading.Event()
 # Safe 64-bit Win32 ctypes Helpers
 # ---------------------------------------------------------------------------
 
-_shell32 = ctypes.windll.shell32
-_shell32.ShellExecuteW.argtypes = [
-    wintypes.HWND,
-    wintypes.LPCWSTR,
-    wintypes.LPCWSTR,
-    wintypes.LPCWSTR,
-    wintypes.LPCWSTR,
-    ctypes.c_int,
-]
-_shell32.ShellExecuteW.restype = ctypes.c_void_p
+if _IS_WINDOWS:
+    _shell32 = ctypes.windll.shell32
+    _shell32.ShellExecuteW.argtypes = [
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+    ]
+    _shell32.ShellExecuteW.restype = ctypes.c_void_p
 
-_kernel32 = ctypes.windll.kernel32
-_kernel32.GetLogicalDrives.argtypes = []
-_kernel32.GetLogicalDrives.restype = wintypes.DWORD
-_kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
-_kernel32.GetDriveTypeW.restype = wintypes.UINT
+    _kernel32 = ctypes.windll.kernel32
+    _kernel32.GetLogicalDrives.argtypes = []
+    _kernel32.GetLogicalDrives.restype = wintypes.DWORD
+    _kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    _kernel32.GetDriveTypeW.restype = wintypes.UINT
 
-_kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
-_kernel32.GlobalAlloc.restype = ctypes.c_void_p
-_kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-_kernel32.GlobalLock.restype = ctypes.c_void_p
-_kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-_kernel32.GlobalUnlock.restype = wintypes.BOOL
-_kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
-_kernel32.GlobalFree.restype = ctypes.c_void_p
+    _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    _kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    _kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    _kernel32.GlobalLock.restype = ctypes.c_void_p
+    _kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    _kernel32.GlobalUnlock.restype = wintypes.BOOL
+    _kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.GlobalFree.restype = ctypes.c_void_p
 
-_user32 = ctypes.windll.user32
-_user32.OpenClipboard.argtypes = [wintypes.HWND]
-_user32.OpenClipboard.restype = wintypes.BOOL
-_user32.EmptyClipboard.argtypes = []
-_user32.EmptyClipboard.restype = wintypes.BOOL
-_user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
-_user32.SetClipboardData.restype = ctypes.c_void_p
-_user32.CloseClipboard.argtypes = []
-_user32.CloseClipboard.restype = wintypes.BOOL
+    _user32 = ctypes.windll.user32
+    _user32.OpenClipboard.argtypes = [wintypes.HWND]
+    _user32.OpenClipboard.restype = wintypes.BOOL
+    _user32.EmptyClipboard.argtypes = []
+    _user32.EmptyClipboard.restype = wintypes.BOOL
+    _user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    _user32.SetClipboardData.restype = ctypes.c_void_p
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = wintypes.BOOL
+else:
+    _shell32 = None
+    _kernel32 = None
+    _user32 = None
 
 
 def _shell_execute(target: str, params: Optional[str] = None, directory: Optional[str] = None) -> bool:
@@ -993,10 +1005,12 @@ def _find_best_apps(query: str, limit: int = 3) -> List[Tuple[str, str, float]]:
         entries = list(_app_entries)
         usage = dict(_app_usage)
 
-    # Fast O(1) path for unambiguous exact hits
+    # Fast O(1) path for unambiguous exact hits (verify target still exists on disk)
     exact = exact_map.get(query_norm) or exact_map.get(query_comp)
     if exact and exact["priority"] >= _SRC_PRIORITY["shortcut"]:
-        return [(exact["name"], exact["target"], 1000.0)]
+        tgt = exact["target"]
+        if tgt.startswith(("aumid:", "uwp:")) or os.path.exists(tgt):
+            return [(exact["name"], tgt, 1000.0)]
 
     scored: List[Tuple[float, str, str]] = []
     for entry in entries:
@@ -1629,6 +1643,56 @@ def open_windows_app(app_name: str) -> bool:
 
     return False
 
+
+
+def launch_or_focus_app(
+    app_name: str,
+    *,
+    prefer_focus: bool = True,
+    wait_timeout: float = 3.0,
+) -> Tuple[bool, str]:
+    """
+    Deterministically focus an already-running desktop app window or launch it and wait
+    until its window is active in the foreground.
+    Returns `(ok, status)` where status is one of:
+    'focused', 'opened', 'launched_unfocused', 'APP_NAME_REQUIRED', 'APP_NOT_FOUND', 'APP_LAUNCH_FAILED'.
+    """
+    raw = (app_name or "").strip()
+    if not raw:
+        return False, "APP_NAME_REQUIRED"
+
+    focus_fn = None
+    try:
+        from amigo.services import os_automation as _os_auto
+        focus_fn = getattr(_os_auto, "focus_app", None)
+    except Exception:
+        focus_fn = None
+
+    # 1. If the app already has a visible window, focus it immediately without spawning duplicates
+    if prefer_focus and callable(focus_fn):
+        try:
+            if focus_fn(raw, timeout=0.15):
+                return True, "focused"
+        except Exception:
+            pass
+
+    # 2. Verify app is installed or in PATH before attempting launch
+    if not is_known_app(raw):
+        return False, "APP_NOT_FOUND"
+
+    if not open_windows_app(raw):
+        return False, "APP_LAUNCH_FAILED"
+
+    # 3. Wait for the newly launched app window to become visible and foreground-focused
+    if callable(focus_fn):
+        try:
+            if focus_fn(raw, timeout=wait_timeout):
+                return True, "opened"
+        except Exception:
+            pass
+
+    time.sleep(0.55)
+    return True, "launched_unfocused"
 
 def open_file_or_location(file_path: str) -> bool:
     """Opens a file with its default handler or reveals it in Explorer."""

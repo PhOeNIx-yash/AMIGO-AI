@@ -1,8 +1,10 @@
 """
 LLM-Based Agent for Amigo Voice Assistant.
 - Local GGUF inference via llama-server subprocess on GPU (with CPU fallback & crash auto-recovery)
-- Fast KV-cache reuse with static system prompt prefix and formatter state caching
-- Multi-turn conversation context (single & multi-step) and native infinite memory integration
+- Native OpenAI tool-calling support (query_local_llm_agent_step) with XML/JSON fallback
+- Fast KV-cache reuse with static system prompt + static tool schema prefix and per-role slot pinning
+- Atomic tool-turn context shrinking (never orphans role='tool' messages)
+- Clean multi-turn conversation context, active draft preview, and native infinite memory integration
 - Real-time, non-destructive streaming sentence synthesis for TTS
 """
 
@@ -11,6 +13,7 @@ from __future__ import annotations
 import atexit
 import datetime
 import gc
+import html
 import json
 import logging
 import os
@@ -45,7 +48,6 @@ _PROJECT_ROOT = next(
 for _cand in (_PROJECT_ROOT, _PROJECT_ROOT / "amigo"):
     if _cand.is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
-
 
 from amigo.utils.common import env_float as _env_float, env_int as _env_int
 
@@ -232,7 +234,7 @@ class AgentSettings(BaseModel):
     precise_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_PRECISE_TEMPERATURE", 0.15))
     top_p: float = Field(default_factory=lambda: _env_float("AMIGO_TOP_P", 0.95))
     min_p: float = Field(default_factory=lambda: _env_float("AMIGO_MIN_P", 0.05))
-    repeat_penalty: float = Field(default_factory=lambda: _env_float("AMIGO_REPEAT_PENALTY", 1.15))
+    repeat_penalty: float = Field(default_factory=lambda: _env_float("AMIGO_REPEAT_PENALTY", 1.12))
     context_shrink_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_CONTEXT_SHRINK_MAX_CHARS", 0))
     background_idle_cooldown: float = Field(default_factory=lambda: _env_float("AMIGO_BG_IDLE_COOLDOWN", 4.5))
     stop_tokens: tuple[str, ...] = Field(default_factory=lambda: _env_tuple("AMIGO_STOP_TOKENS", _DEFAULT_STOP_TOKENS))
@@ -260,8 +262,10 @@ def _background_allowed() -> bool:
             return False
         return (time.monotonic() - _last_interactive_end) >= SETTINGS.background_idle_cooldown
 
-_RE_THINK_OPEN = re.compile(r"<think>", flags=re.IGNORECASE)
-_RE_THINK_CLOSE = re.compile(r"</think>", flags=re.IGNORECASE)
+
+_RE_THINK_OPEN = re.compile(r"<think(?:[^>]*)>", flags=re.IGNORECASE)
+_RE_THINK_CLOSE = re.compile(r"</think\s*>", flags=re.IGNORECASE)
+_RE_TOOL_CALL_STRIP = re.compile(r"<tool_call(?:[^>]*)>[\s\S]*?(?:</tool_call>|$)", flags=re.IGNORECASE)
 _RE_CTX_OVERFLOW = re.compile(
     r"(?:exceed|overflow|too\s+long|n_ctx|context\s*(?:window|size|length))",
     flags=re.IGNORECASE,
@@ -275,19 +279,20 @@ _STATIC_VOICE_SYSTEM_PROMPT = (
     "Core Instructions:\n"
     "- State the direct answer or solution immediately in the first sentence.\n"
     "- In [Mode: Voice], keep responses conversational and concise (1-3 spoken sentences) unless the user specifically asks for detailed explanations, lists, or steps.\n"
-    "- In [Mode: Text] and [Mode: Document Analysis], give thorough, well-structured, complete answers with clear explanations, relevant details, and formatted steps. Use standard markdown with proper newlines between bullet points (- item) and numbered steps. Never collapse multiple points or steps onto a single line.\n"
+    "- In [Mode: Text], [Mode: Web Search Answer], and [Mode: Document Analysis], give thorough, well-structured, complete answers with clear explanations, relevant details, and formatted steps. Use standard markdown with proper newlines between bullet points (- item) and numbered steps. Never collapse multiple points or steps onto a single line.\n"
     "- For multiple-choice questions or numerical problems, clearly state the final answer and option letter in bold on its own line, followed by distinct bullet points or numbered calculation steps.\n"
-    "- Your memory is built in natively via <native_memory> and the conversation history. Use remembered user details and past conversations naturally when directly relevant without mentioning internal memory tags, databases, or tools. When the user shares personal details, preferences, corrections, or asks you to remember or forget something, acknowledge naturally—memory updates automatically.\n"
+    "- Your memory is built in natively via <native_memory> and the conversation history. Use remembered user details and past conversations naturally only when directly relevant, without mentioning internal memory tags, databases, or tools. When the user shares personal details, preferences, corrections, or asks you to remember or forget something, acknowledge naturally—memory updates automatically.\n"
     "- If the user asks about past conversations, what you were discussing, or what they are working on and no relevant conversation history or saved fact is present in <native_memory> or the conversation history, say honestly that you do not have any saved conversation history on that topic. Never guess or present local document passages as past conversations.\n"
-    "- Answer ONLY the user's current question. Never bring up unrelated past topics, memories, previous commands, active links, or background media unless the user specifically asks about them or they are directly relevant.\n"
-    "- Speak naturally and confidently. Always reply in the same language as the user's message with natural, idiomatic grammar. Never use robotic filler phrases like 'Certainly!', 'Sure thing!', 'As an AI', or 'According to my knowledge'.\n"
+    "- Answer ONLY the user's current question. Treat a new question or entity as an independent topic unless the user clearly connects it to an earlier turn. Never force an unrelated person, entity, or topic into a previous turn, active media, or <native_memory>.\n"
+    "- When [Live Web Search Results] are provided, ground factual answers strictly in those results and preserve exact names, titles, and details. Never override or blend verified search results with unrelated earlier turns.\n"
+    "- Speak naturally and confidently. Always reply in the same language as the user's message with natural, idiomatic grammar, without robotic filler or disclaimers.\n"
     "- Never mention internal tool names, function names, commands with underscores, or system schemas in your responses; speak naturally.\n"
     "- Never deflect with multi-choice question menus. Answer directly with what you know.\n"
     "- Never claim you opened, launched, changed, or executed an OS/file/app action unless a tool actually ran and reported that result.\n"
-    "- Never invent, guess, or repeat fabricated song lyrics, verbatim quotes, statistics, or unverified facts. Never guess or fabricate personal details (degrees, qualifications, grades, ID numbers, phone numbers, or dates) unless explicitly stated in <native_memory> or [Retrieved Local Context]. If you do not know with certainty, say so honestly.\n"
-    "- Only reference 'available documents' or 'in your files' if the user specifically asked about their personal files.\n"
+    "- Never invent, guess, or fabricate song lyrics, verbatim quotes, statistics, biographies, or unverified facts. Never guess personal details unless explicitly stated in <native_memory> or [Retrieved Local Context]. If you do not know with certainty, say so honestly.\n"
+    "- Only reference local documents or files when the user specifically asks about them.\n"
     "- For riddles, physics puzzles, and logical word problems, reason carefully through physical space, geometry, and real-world mechanics before giving the direct answer.\n"
-    "- Resolve pronouns ('it', 'that', 'they', 'he', 'she', 'there') and follow-up questions naturally from conversation history and active environment state."
+    "- Resolve pronouns and explicit follow-ups naturally from relevant conversation history without dragging in unrelated background state."
 )
 
 
@@ -406,6 +411,44 @@ def _history_signature(conversation_history: list | None) -> tuple[int, str]:
     return (len(conversation_history), last_id)
 
 
+def _active_schedule_snapshot() -> tuple[tuple[Any, ...], list[str]]:
+    """Return a compact cache signature and formatted lines for active timers/reminders."""
+    try:
+        from amigo.core.reminder_timer import get_active_data
+
+        sched = get_active_data() or {}
+        timers = sched.get("timers") or []
+        reminders = sched.get("reminders") or []
+    except Exception:
+        return (), []
+
+    sig_parts: list[Any] = []
+    sched_lines: list[str] = []
+    now_dt = datetime.datetime.now()
+    for t in timers[:5]:
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("id", "")
+        lbl = t.get("label") or ""
+        end_raw = str(t.get("end_time", ""))
+        rem_s = t.get("duration_sec")
+        try:
+            rem_s = max(0, round((datetime.datetime.fromisoformat(end_raw) - now_dt).total_seconds()))
+        except Exception:
+            pass
+        sig_parts.append(("t", tid, lbl, end_raw))
+        sched_lines.append(f"  timer id={tid} label={lbl!r} remaining_sec={rem_s}")
+    for r in reminders[:5]:
+        if not isinstance(r, dict) or r.get("done"):
+            continue
+        rid = r.get("id", "")
+        msg = r.get("message", "")
+        ttime = r.get("target_time", "")
+        sig_parts.append(("r", rid, msg, ttime))
+        sched_lines.append(f"  reminder id={rid} message={msg!r} target_time={ttime}")
+    return tuple(sig_parts), sched_lines
+
+
 def _get_cached_user_profile() -> str:
     """Cache the non-semantic user profile prompt to avoid per-turn lookups."""
     global _profile_prompt_cache
@@ -433,11 +476,17 @@ def build_turn_runtime_context(
     pending_confirmation: str = "",
     use_memory: bool = True,
     conversation_history: list | None = None,
+    include_ambient: bool | None = None,
+    for_agent: bool = False,
 ) -> str:
     global _turn_context_cache
     now_ts = time.time()
+    ambient_enabled = (not bool(web_context or doc_context)) if include_ambient is None else bool(include_ambient)
+
     with _screen_state_lock:
-        screen_ts = _last_screen_time
+        screen_ts = _last_screen_time if (ambient_enabled and not for_agent) else 0.0
+    sched_sig, sched_lines = _active_schedule_snapshot() if ambient_enabled else ((), [])
+
     q_clean = (query or "").strip()
     cache_key = (
         q_clean,
@@ -445,10 +494,13 @@ def build_turn_runtime_context(
         doc_context,
         pending_confirmation.strip(),
         bool(use_memory),
+        ambient_enabled,
+        bool(for_agent),
         _current_profile_version(),
-        _current_state_version(),
+        _current_state_version() if ambient_enabled else 0,
         _history_signature(conversation_history),
         screen_ts,
+        sched_sig,
     )
     with _turn_context_lock:
         if _turn_context_cache is not None:
@@ -463,12 +515,15 @@ def build_turn_runtime_context(
 
     if use_memory:
         try:
+            eff_max_facts = min(10, SETTINGS.native_memory_max_facts) if for_agent else SETTINGS.native_memory_max_facts
+            eff_max_recalled = 0 if (doc_context or web_context) else (2 if for_agent else SETTINGS.native_memory_max_recalled)
+            eff_max_chars = min(1200, SETTINGS.native_memory_max_chars) if for_agent else SETTINGS.native_memory_max_chars
             native_mem = rag_engine.build_native_memory_context(
                 q_clean,
                 conversation_history=conversation_history,
-                max_facts=SETTINGS.native_memory_max_facts,
-                max_recalled=0 if doc_context else SETTINGS.native_memory_max_recalled,
-                max_chars=SETTINGS.native_memory_max_chars,
+                max_facts=eff_max_facts,
+                max_recalled=eff_max_recalled,
+                max_chars=eff_max_chars,
             )
             if native_mem:
                 ctx_blocks.append(native_mem)
@@ -478,75 +533,80 @@ def build_turn_runtime_context(
             if user_prof:
                 ctx_blocks.append(user_prof)
 
-    active_ctx = ""
-    try:
-        active_ctx = rag_engine.get_active_context_prompt() or ""
-    except Exception as exc:
-        logger.debug("[Runtime Context] Active context unavailable: %s", exc)
-    if active_ctx:
-        ctx_blocks.append(active_ctx)
+    if ambient_enabled:
+        active_ctx = ""
+        try:
+            active_ctx = rag_engine.get_active_context_prompt() or ""
+        except Exception as exc:
+            logger.debug("[Runtime Context] Active context unavailable: %s", exc)
+        if active_ctx:
+            ctx_blocks.append(active_ctx)
 
-    state: dict[str, Any] = {}
-    try:
-        state = rag_engine.get_active_state(clean_expired=True) or {}
-    except Exception as exc:
-        logger.debug("[Runtime Context] Active state unavailable: %s", exc)
+        state: dict[str, Any] = {}
+        try:
+            state = rag_engine.get_active_state(clean_expired=True) or {}
+        except Exception as exc:
+            logger.debug("[Runtime Context] Active state unavailable: %s", exc)
 
-    if gen_info := state.get("generated_content"):
-        if isinstance(gen_info, dict) and gen_info.get("content"):
-            ctx_blocks.append(f"[Active Draft: {gen_info.get('type', 'content')} about '{gen_info.get('topic', '')}']")
+        if gen_info := state.get("generated_content"):
+            if isinstance(gen_info, dict) and gen_info.get("content"):
+                content_str = str(gen_info.get("content") or "")
+                preview = " ".join(content_str.split())[:160]
+                dtype = gen_info.get("type", "text")
+                revs = gen_info.get("revisions", 1)
+                ctx_blocks.append(
+                    f"[Active Draft available (pass use_last_draft=true to reuse without rewriting): "
+                    f"type={dtype}, chars={len(content_str)}, revisions={revs}, preview={preview!r}]"
+                )
 
-    try:
-        from amigo.core.reminder_timer import get_active_data
-        sched = get_active_data() or {}
-        timers = sched.get("timers") or []
-        reminders = sched.get("reminders") or []
-        sched_lines: list[str] = []
-        now_dt = datetime.datetime.now()
-        for t in timers[:5]:
-            if not isinstance(t, dict):
-                continue
-            tid = t.get("id", "")
-            lbl = t.get("label") or ""
-            rem_s = t.get("duration_sec")
-            try:
-                rem_s = max(0, round((datetime.datetime.fromisoformat(str(t.get("end_time", ""))) - now_dt).total_seconds()))
-            except Exception:
-                pass
-            sched_lines.append(f"  timer id={tid} label={lbl!r} remaining_sec={rem_s}")
-        for r in reminders[:5]:
-            if not isinstance(r, dict) or r.get("done"):
-                continue
-            sched_lines.append(
-                f"  reminder id={r.get('id', '')} message={r.get('message', '')!r} target_time={r.get('target_time', '')}"
-            )
         if sched_lines:
             ctx_blocks.append("[Active Timers & Reminders]:\n" + "\n".join(sched_lines))
-    except Exception:
-        pass
 
-    recent_items = state.get("found_files") or state.get("recent_items") or []
-    if isinstance(recent_items, dict):
-        recent_items = recent_items.get("items", [])
-    item_lines: list[str] = []
-    if isinstance(recent_items, list) and recent_items:
-        for i, it in enumerate(recent_items[:10]):
-            val = os.path.basename(str(it)) if os.path.isabs(str(it)) else str(it)
-            item_lines.append(f"  [{i}]: {val}")
-        ctx_blocks.append("[Recent Results List (0=first, 1=second, ..., -1=last)]:\n" + "\n".join(item_lines))
+        recent_items = state.get("found_files") or state.get("recent_items") or []
+        if isinstance(recent_items, dict):
+            recent_items = recent_items.get("items", [])
+        item_lines: list[str] = []
+        if isinstance(recent_items, list) and recent_items:
+            for i, it in enumerate(recent_items[:10]):
+                val = os.path.basename(str(it)) if os.path.isabs(str(it)) else str(it)
+                item_lines.append(f"  [{i}]: {val}")
+            ctx_blocks.append("[Recent Results List (0=first, 1=second, ..., -1=last)]:\n" + "\n".join(item_lines))
 
-    screen = get_last_screen_text()
-    if screen:
-        ctx_blocks.append(f"[Screen OCR]: {screen[:300]}")
+        if for_agent and conversation_history:
+            recent_actions: list[str] = []
+            for turn in conversation_history[-3:]:
+                if not isinstance(turn, dict):
+                    continue
+                t_tool = str(turn.get("tool") or "").strip()
+                t_reply = _clean_history_reply(str(turn.get("assistant") or turn.get("assistant_reply") or turn.get("response") or ""))
+                t_user = str(turn.get("user") or turn.get("user_query") or turn.get("query") or "").strip()
+                if t_tool and t_tool != "chat" and not t_reply and t_user:
+                    recent_actions.append(f"{t_tool} ({t_user[:60]})")
+            if recent_actions:
+                ctx_blocks.append("[Recent Silent Actions]: " + "; ".join(recent_actions))
+
+        if not for_agent:
+            screen = get_last_screen_text()
+            if screen:
+                ctx_blocks.append(f"[Screen OCR]: {screen[:300]}")
 
     if web_context:
         ctx_blocks.append(f"[Live Web Search Results]:\n{web_context}")
     if doc_context:
         ctx_blocks.append(f"[Retrieved Local Context]:\n{doc_context}")
 
-    # Place dynamic timestamp last so static profile/context prefix stays KV-cacheable.
+    # Place dynamic timestamp + compact 7-day date reference last so static prefix stays KV-cacheable.
     now = datetime.datetime.now()
-    ctx_blocks.append(f"[Current Time: {now.strftime('%A, %B %d, %Y %I:%M %p').lstrip('0')} ({_day_period(now.hour)})]")
+    today = now.date()
+    tmr = today + datetime.timedelta(days=1)
+    days_to_mon = (7 - today.weekday()) % 7 or 7
+    next_mon = today + datetime.timedelta(days=days_to_mon)
+    ctx_blocks.append(
+        f"[Current Time: {now.strftime('%A, %B')} {today.day}, {today.year} "
+        f"{now.strftime('%I:%M %p').lstrip('0')} ({_day_period(now.hour)}) | "
+        f"Tomorrow: {tmr.strftime('%a %b')} {tmr.day} | "
+        f"Next Mon: {next_mon.strftime('%b')} {next_mon.day}]"
+    )
 
     res = "\n\n".join(ctx_blocks)
     with _turn_context_lock:
@@ -554,31 +614,42 @@ def build_turn_runtime_context(
     return res
 
 
+def _clean_history_reply(text: str) -> str:
+    if not text:
+        return ""
+    clean, _ = _strip_reasoning(text)
+    clean = _RE_TOOL_CALL_STRIP.sub("", clean).strip()
+    return clean
+
+
 def build_unified_history_messages(
     conversation_history: list | None = None,
     max_turns: int = 3,
     for_router: bool = False,
 ) -> list[dict[str, Any]]:
-    history = conversation_history if conversation_history is not None else rag_engine.get_recent_conversations(count=max_turns)
+    if max_turns <= 0:
+        return []
+    fetch_n = max_turns + 2 if for_router else max_turns
+    history = conversation_history if conversation_history is not None else rag_engine.get_recent_conversations(count=fetch_n)
+    if not history:
+        return []
     formatted: list[dict[str, Any]] = []
-    reply_limit = 260 if for_router else 400
-    for turn in history[-max_turns:]:
+    reply_limit = 260 if for_router else 450
+    for turn in history[-fetch_n:]:
         if not isinstance(turn, dict):
             continue
         u = str(turn.get("user") or turn.get("user_query") or turn.get("query") or "").strip()
         a = str(turn.get("assistant") or turn.get("assistant_reply") or turn.get("response") or "").strip()
-        tool = str(turn.get("tool") or "").strip()
-        if u:
-            clean_a, _ = _strip_reasoning(a) if a else ("", "")
-            spoken = (clean_a.strip() or a)[:reply_limit]
-            formatted.append({"role": "user", "content": u[:300]})
-            if spoken:
-                formatted.append({"role": "assistant", "content": spoken})
-            elif tool and tool != "chat":
-                formatted.append({"role": "assistant", "content": f"[action:{tool}]"})
-            else:
-                formatted.append({"role": "assistant", "content": "[ok]"})
-    return formatted
+        if not u:
+            continue
+        spoken = _clean_history_reply(a)[:reply_limit]
+        if for_router and not spoken:
+            # Never inject synthetic plain-text "Done." assistant turns without tool_calls
+            # into router history; doing so causes the model to skip tool calls on later turns.
+            continue
+        formatted.append({"role": "user", "content": u[:350]})
+        formatted.append({"role": "assistant", "content": spoken or "Done."})
+    return formatted[-(max_turns * 2):]
 
 
 def _build_ai_messages(
@@ -591,37 +662,59 @@ def _build_ai_messages(
     is_attached_doc: bool = False,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = [{"role": "system", "content": get_static_system_prompt()}]
-    if is_attached_doc or (isinstance(doc_context, str) and doc_context.lstrip().startswith("[Attached ")):
-        use_memory = False
+    effective_memory = False if is_attached_doc else bool(use_memory)
 
+    history_count = (
+        2
+        if (doc_context or web_context)
+        else (SETTINGS.voice_history_turns if is_voice else SETTINGS.text_history_turns)
+    )
     history_slice: list[dict[str, Any]] = []
-    if use_memory:
-        history_count = 2 if doc_context else (SETTINGS.voice_history_turns if is_voice else SETTINGS.text_history_turns)
-        raw_history = (
-            conversation_history
-            if conversation_history is not None
-            else rag_engine.get_recent_conversations(count=history_count)
-        )
-        history_slice = list(raw_history[-history_count:]) if raw_history else []
+    if conversation_history is not None:
+        raw_history = conversation_history
+    elif effective_memory:
+        raw_history = rag_engine.get_recent_conversations(count=history_count)
+    else:
+        raw_history = []
+
+    if raw_history and history_count > 0:
+        history_slice = list(raw_history[-history_count:])
         messages.extend(build_unified_history_messages(conversation_history=history_slice, max_turns=history_count))
 
     runtime_ctx = build_turn_runtime_context(
         query,
         web_context=web_context,
         doc_context=doc_context,
-        use_memory=use_memory,
+        use_memory=effective_memory,
         conversation_history=history_slice,
     )
     if doc_context:
         mode_tag = (
             "[Mode: Document Analysis | Base your answer STRICTLY on [Retrieved Local Context]. "
-            "Never invent or carry over unverified guesses (such as degrees, dates, or IDs) from earlier chat turns. "
+            "Never invent or carry over unverified guesses from earlier chat turns. "
             "If multiple documents are provided in the context, focus strictly on the document relevant to the inquiry and ignore irrelevant files. "
             "If the answer is not present in [Retrieved Local Context], say clearly that the document does not state it.]"
         )
+    elif web_context:
+        mode_tag = (
+            "[Mode: Web Search Answer | Base your answer STRICTLY on [Live Web Search Results]. "
+            "Preserve exact names, titles, and facts from the results and ignore unrelated earlier topics or background state. "
+            "If the search results do not confirm a detail, say so clearly instead of guessing.]"
+        )
     else:
         mode_tag = "[Mode: Voice | Output: Direct Spoken Answer]" if is_voice else "[Mode: Text | Output: Direct Formatted Answer]"
-    user_content = f"{runtime_ctx}\n\nUser Question: {query}\n{mode_tag}" if runtime_ctx else f"{query}\n{mode_tag}"
+
+    if runtime_ctx:
+        if doc_context or web_context:
+            user_content = f"{runtime_ctx}\n\nUser Question: {query}\n{mode_tag}"
+        else:
+            user_content = (
+                f"[Background Context — use only if directly relevant to the current question]\n"
+                f"{runtime_ctx}\n\n"
+                f"User Question: {query}\n{mode_tag}"
+            )
+    else:
+        user_content = f"{query}\n{mode_tag}"
     messages.append({"role": "user", "content": user_content})
     return messages
 
@@ -711,7 +804,6 @@ AVAILABLE_MODELS: dict[str, dict[str, Any]] = {
 
 _active_model_key = SETTINGS.active_model_key
 _local_llm_instance: _PrismLlamaServerClient | None = None
-_applied_thinking_state: bool | None = None
 _model_load_failed = False
 _model_load_error: str | None = None
 _model_load_failed_at = 0.0
@@ -733,8 +825,7 @@ def is_thinking_enabled() -> bool:
         return _thinking_enabled
 
 
-def get_current_thinking_enabled() -> bool:
-    return is_thinking_enabled()
+get_current_thinking_enabled = is_thinking_enabled
 
 
 def set_creativity_enabled(enabled: bool) -> None:
@@ -791,7 +882,7 @@ def _detect_gpu_backend() -> str:
     backend_probes = (
         ("CUDA", ("ggml-cuda.dll", "libggml-cuda.so")),
         ("Metal", ("libggml-metal.dylib",)),
-        ("Vulkan", ("ggml-vulkan.dll", "libggml-vulkan.so")),
+        ("Vulkan", ("ggml-vulkan.dll", "ggml-vulkan.so")),
     )
     for label, files in backend_probes:
         if any(os.path.isfile(os.path.join(d, f)) for d in probe_dirs for f in files):
@@ -818,7 +909,7 @@ def _get_llm_config() -> dict[str, Any]:
         default_threads = min(4, max(2, cores // 2)) if has_gpu else max(1, cores - 1)
         n_gpu_layers = _env_int("AMIGO_LLM_N_GPU_LAYERS", -1 if has_gpu else 0)
         gpu_active = has_gpu and n_gpu_layers != 0
-        default_parallel = 3 if gpu_active else 1
+        default_parallel = 2 if gpu_active else 1
         _LLM_CONFIG = {
             "n_ctx": _env_int("AMIGO_LLM_N_CTX", 8192),
             "n_parallel": max(1, _env_int("AMIGO_LLM_PARALLEL", default_parallel)),
@@ -1179,7 +1270,7 @@ class _PrismLlamaServerClient:
         temperature: float = 0.3,
         top_p: float = 0.95,
         min_p: float = 0.05,
-        repeat_penalty: float = 1.15,
+        repeat_penalty: float = 1.12,
         stop: list[str] | None = None,
         stream: bool = False,
         response_format: dict[str, Any] | None = None,
@@ -1187,8 +1278,10 @@ class _PrismLlamaServerClient:
         tool_choice: str | dict[str, Any] | None = None,
         id_slot: int | None = None,
         cache_prompt: bool = True,
+        enable_thinking: bool | None = None,
         **_,
     ) -> dict[str, Any] | _SSEStreamWrapper:
+        thinking_flag = self.enable_thinking if enable_thinking is None else bool(enable_thinking)
         payload: dict[str, Any] = {
             "messages": messages,
             "max_tokens": max_tokens,
@@ -1198,10 +1291,13 @@ class _PrismLlamaServerClient:
             "repeat_penalty": repeat_penalty,
             "stream": bool(stream),
             "cache_prompt": bool(cache_prompt),
-            "chat_template_kwargs": {"enable_thinking": bool(self.enable_thinking)},
+            "chat_template_kwargs": {"enable_thinking": thinking_flag},
         }
         if id_slot is not None and self.n_parallel > 1:
-            payload["id_slot"] = int(id_slot) % self.n_parallel
+            req_slot = max(0, int(id_slot))
+            # Reserve slot 0 exclusively for requests that explicitly ask for slot 0 (Agent+Tools).
+            # Non-zero slots clamp to [1, n_parallel - 1] so background jobs never evict slot 0.
+            payload["id_slot"] = 0 if req_slot == 0 else min(req_slot, self.n_parallel - 1)
         if stop:
             payload["stop"] = stop
         if response_format is not None:
@@ -1264,19 +1360,9 @@ class _PrismLlamaServerClient:
             pass
 
 
-def _setup_chat_formatter(llm, thinking_override: bool | None = None) -> None:
-    global _applied_thinking_state
-    target_thinking = is_thinking_enabled() if thinking_override is None else bool(thinking_override)
-    if getattr(llm, "enable_thinking", None) is target_thinking and _applied_thinking_state is target_thinking:
-        return
-    if hasattr(llm, "enable_thinking"):
-        llm.enable_thinking = target_thinking
-        _applied_thinking_state = target_thinking
-
-
 def _release_llm_instance_locked() -> None:
     """Caller must hold _llm_lock and _CONFIG_LOCK (and _inference_lock when mutating active instance)."""
-    global _local_llm_instance, _LLM_CONFIG, _applied_thinking_state
+    global _local_llm_instance, _LLM_CONFIG
     if _local_llm_instance is not None:
         try:
             if hasattr(_local_llm_instance, "close"):
@@ -1285,11 +1371,10 @@ def _release_llm_instance_locked() -> None:
             logger.debug("[Local AI Engine] Model close exception: %s", e)
         _local_llm_instance = None
     _LLM_CONFIG = None
-    _applied_thinking_state = None
 
 
 def init_local_llm(force_reload: bool = False):
-    global _local_llm_instance, _model_load_failed, _model_load_error, _model_load_failed_at, _applied_thinking_state
+    global _local_llm_instance, _model_load_failed, _model_load_error, _model_load_failed_at
 
     if not force_reload:
         with _llm_lock:
@@ -1390,8 +1475,7 @@ def init_local_llm(force_reload: bool = False):
                     instance = _PrismLlamaServerClient(**server_kwargs)
 
             with _inference_lock:
-                _applied_thinking_state = None
-                _setup_chat_formatter(instance)
+                instance.enable_thinking = is_thinking_enabled()
                 _local_llm_instance = instance
             _model_load_failed = False
             _model_load_error = None
@@ -1405,7 +1489,7 @@ def init_local_llm(force_reload: bool = False):
 
 
 def warmup_router_prefix() -> float:
-    """Pre-evaluates both the static router prompt (slot 0) and chat prompt (slot 1) into KV cache."""
+    """Pre-evaluates both the static agent+tools prompt (slot 0) and chat prompt (slot 1) into KV cache."""
     from amigo.utils.tool_registry import get_core_openai_tools, get_native_agent_prompt
 
     t0 = time.perf_counter()
@@ -1432,7 +1516,7 @@ def warmup_router_prefix() -> float:
     except Exception as e:
         logger.warning("[Local AI Engine] Prefix warm-up failed: %s", e)
     elapsed = time.perf_counter() - t0
-    logger.info("[Local AI Engine] Router & Chat KV caches pre-warmed in %.2f s", elapsed)
+    logger.info("[Local AI Engine] Agent & Chat KV caches pre-warmed in %.2f s", elapsed)
     return elapsed
 
 
@@ -1559,8 +1643,43 @@ def _prepare_chat_messages(
     return [{"role": "system", "content": system_prompt}, {"role": "user", "content": str(prompt)}]
 
 
+def _msg_char_len(msg: dict[str, Any]) -> int:
+    total = len(str(msg.get("content") or ""))
+    tcs = msg.get("tool_calls")
+    if isinstance(tcs, list):
+        for tc in tcs:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if isinstance(fn, dict):
+                total += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or ""))
+    return total
+
+
+def _group_atomic_message_clusters(other_msgs: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group assistant(tool_calls) + subsequent role='tool' responses into atomic clusters."""
+    clusters: list[list[dict[str, Any]]] = []
+    i = 0
+    n = len(other_msgs)
+    while i < n:
+        msg = dict(other_msgs[i])
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            cluster = [msg]
+            i += 1
+            while i < n and other_msgs[i].get("role") == "tool":
+                cluster.append(dict(other_msgs[i]))
+                i += 1
+            clusters.append(cluster)
+        elif msg.get("role") == "tool":
+            if clusters:
+                clusters[-1].append(msg)
+            i += 1
+        else:
+            clusters.append([msg])
+            i += 1
+    return clusters
+
+
 def _shrink_messages_for_context(messages: list[dict[str, Any]], max_chars: int | None = None) -> list[dict[str, Any]]:
-    """Progressively trim older turns first, then preserve head+tail of the latest turn on context overflow."""
+    """Trim oldest conversation clusters first without ever splitting assistant+tool pairs."""
     if not messages:
         return messages
     if max_chars is None:
@@ -1570,25 +1689,44 @@ def _shrink_messages_for_context(messages: list[dict[str, Any]], max_chars: int 
             n_ctx = int(_get_llm_config().get("n_ctx", 8192))
             max_chars = max(4000, int(n_ctx * 2.5))
 
-    system_msgs = [m for m in messages if m.get("role") == "system"]
+    system_msgs = [dict(m) for m in messages if m.get("role") == "system"]
     other_msgs = [dict(m) for m in messages if m.get("role") != "system"]
+    clusters = _group_atomic_message_clusters(other_msgs)
 
-    while len(other_msgs) > 1 and sum(len(str(m.get("content", ""))) for m in system_msgs + other_msgs) > max_chars:
-        other_msgs.pop(0)
+    def _total_len() -> int:
+        return sum(_msg_char_len(m) for m in system_msgs) + sum(_msg_char_len(m) for c in clusters for m in c)
 
-    if len(other_msgs) == 1:
-        content = str(other_msgs[0].get("content") or "")
-        sys_len = sum(len(str(m.get("content", ""))) for m in system_msgs)
+    while len(clusters) > 1 and _total_len() > max_chars:
+        clusters.pop(0)
+        while clusters and clusters[0] and clusters[0][0].get("role") == "tool":
+            clusters.pop(0)
+
+    flattened = [m for c in clusters for m in c]
+    if _total_len() > max_chars and flattened:
+        sys_len = sum(_msg_char_len(m) for m in system_msgs)
         budget = max(2000, max_chars - sys_len)
-        if len(content) > budget:
-            half = budget // 2
-            other_msgs[0]["content"] = f"{content[:half]}\n...[truncated]...\n{content[-half:]}"
+        per_msg = max(600, budget // max(1, len(flattened)))
+        for msg in flattened:
+            content = str(msg.get("content") or "")
+            if len(content) > per_msg:
+                half = per_msg // 2
+                msg["content"] = f"{content[:half]}\n...[truncated]...\n{content[-half:]}"
 
-    return system_msgs + other_msgs
+    return system_msgs + flattened
 
 
 def _is_context_overflow_error(exc: Exception) -> bool:
     return bool(_RE_CTX_OVERFLOW.search(str(exc)))
+
+
+def _serialize_tool_param(val: Any) -> str:
+    if isinstance(val, bool):
+        raw = "true" if val else "false"
+    elif isinstance(val, (dict, list)):
+        raw = json.dumps(val, ensure_ascii=False)
+    else:
+        raw = str(val)
+    return html.escape(raw, quote=False)
 
 
 def _format_openai_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
@@ -1600,22 +1738,262 @@ def _format_openai_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
         fn_name = str(fn.get("name") or "").strip()
         if not fn_name:
             continue
-        raw_args = fn.get("arguments", "{}")
-        try:
-            args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-        except Exception:
-            args = {}
+        raw_args = fn.get("arguments")
+        if not raw_args:
+            args: Any = {}
+        elif isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args)
+            except Exception:
+                args = {}
+        else:
+            args = raw_args
         if not isinstance(args, dict):
             args = {}
         param_xml = "".join(
-            f"\n<parameter={k}>\n{json.dumps(v) if isinstance(v, (dict, list)) else v}\n</parameter>"
+            f"\n<parameter={k}>\n{_serialize_tool_param(v)}\n</parameter>"
             for k, v in args.items()
+            if v is not None
         )
         parts.append(f"<tool_call>\n<function={fn_name}>{param_xml}\n</function>\n</tool_call>")
     return "\n".join(parts)
 
 
+def _normalize_native_tool_calls(raw_tcs: Any) -> list[dict[str, Any]]:
+    """Normalize OpenAI-style tool_calls from llama-server into a consistent structure."""
+    if not isinstance(raw_tcs, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for idx, tc in enumerate(raw_tcs):
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        fn_name = str(fn.get("name") or tc.get("name") or "").strip().lower()
+        if not fn_name:
+            continue
+        raw_args = fn.get("arguments") if "arguments" in fn else tc.get("arguments", {})
+        parsed_args: dict[str, Any] = {}
+        if isinstance(raw_args, dict):
+            parsed_args = raw_args
+            args_str = json.dumps(raw_args, ensure_ascii=False)
+        elif isinstance(raw_args, str) and raw_args.strip():
+            args_str = raw_args.strip()
+            try:
+                loaded = json.loads(args_str)
+                if isinstance(loaded, dict):
+                    parsed_args = loaded
+            except Exception:
+                parsed_args = {}
+        else:
+            args_str = "{}"
+
+        tc_id = str(tc.get("id") or f"call_{idx + 1}")
+        normalized.append({
+            "id": tc_id,
+            "type": "function",
+            "function": {"name": fn_name, "arguments": args_str},
+            "parsed_args": parsed_args,
+        })
+    return normalized
+
+
+def _downgrade_tool_messages_to_text(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fallback conversion if a custom GGUF Jinja template rejects role='tool' messages."""
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            txt = str(m.get("content") or "").strip()
+            tcs_txt = _format_openai_tool_calls(m.get("tool_calls") or [])
+            combined = f"{txt}\n{tcs_txt}".strip() if txt else tcs_txt
+            out.append({"role": "assistant", "content": combined})
+        elif role == "tool":
+            name = m.get("name") or "tool"
+            content = str(m.get("content") or "")
+            out.append({"role": "user", "content": f"[Tool Result: {name}]\n{content}"})
+        else:
+            out.append(dict(m))
+    return out
+
+
 # ── Core Inference APIs ─────────────────────────────────────────
+
+def _execute_completion_locked(
+    kwargs: dict[str, Any],
+    *,
+    non_blocking: bool = False,
+    raise_on_error: bool = False,
+) -> dict[str, Any] | None:
+    """Acquire inference lock with interactive priority, handle auto-restart and context overflow."""
+    global _interactive_waiters, _last_interactive_end
+
+    if non_blocking:
+        if not _background_allowed():
+            return None
+        cur = _local_llm_instance
+        if cur is None or not cur.is_alive():
+            return None
+    else:
+        llm = init_local_llm()
+        if not llm:
+            if raise_on_error:
+                raise RuntimeError(_model_load_error or "language model unavailable")
+            return None
+
+    lock_held = False
+    counted_interactive = False
+    try:
+        if non_blocking:
+            if not _inference_lock.acquire(blocking=False):
+                logger.debug("[LLM] Skipping non-blocking inference: lock is busy.")
+                return None
+            lock_held = True
+        else:
+            with _priority_lock:
+                _interactive_waiters += 1
+                counted_interactive = True
+            _inference_lock.acquire()
+            lock_held = True
+
+        active_llm = _local_llm_instance
+        if active_llm is None or not active_llm.is_alive():
+            if non_blocking:
+                return None
+            _inference_lock.release()
+            lock_held = False
+            active_llm = init_local_llm(force_reload=True)
+            _inference_lock.acquire()
+            lock_held = True
+            active_llm = _local_llm_instance
+            if active_llm is None or not active_llm.is_alive():
+                if raise_on_error:
+                    raise RuntimeError("language model unavailable after restart")
+                return None
+
+        try:
+            res = active_llm.create_chat_completion(**kwargs, stream=False)
+        except Exception as e:
+            err_text = str(e)
+            if _is_context_overflow_error(e):
+                kwargs["messages"] = _shrink_messages_for_context(kwargs["messages"])
+                overflow_cap = 320 if kwargs.get("tools") is not None else 160
+                if kwargs.get("max_tokens", 0) > overflow_cap:
+                    kwargs["max_tokens"] = overflow_cap
+                res = active_llm.create_chat_completion(**kwargs, stream=False)
+            elif "400" in err_text and any(m.get("role") == "tool" for m in kwargs.get("messages") or []):
+                logger.warning("[LLM] Template rejected role='tool'; retrying with text tool-result fallback.")
+                fallback_kwargs = dict(kwargs)
+                fallback_kwargs["messages"] = _downgrade_tool_messages_to_text(kwargs["messages"])
+                res = active_llm.create_chat_completion(**fallback_kwargs, stream=False)
+            elif "400" in err_text and kwargs.get("tool_choice") == "none":
+                fallback_kwargs = dict(kwargs)
+                fallback_kwargs.pop("tools", None)
+                fallback_kwargs.pop("tool_choice", None)
+                res = active_llm.create_chat_completion(**fallback_kwargs, stream=False)
+            else:
+                raise
+
+        if not isinstance(res, dict):
+            raise TypeError("LLM returned stream for non-streaming query")
+        return res
+    finally:
+        if lock_held:
+            _inference_lock.release()
+        if counted_interactive:
+            with _priority_lock:
+                _interactive_waiters = max(0, _interactive_waiters - 1)
+                _last_interactive_end = time.monotonic()
+
+
+def query_local_llm_agent_step(
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = "auto",
+    max_tokens: int = 768,
+    temperature: float = 0.1,
+    repeat_penalty: float = 1.05,
+    thinking: bool = False,
+    raise_on_error: bool = True,
+) -> dict[str, Any]:
+    """
+    Execute a single ReAct agent step on KV-cache slot 0 using native OpenAI tool calling.
+    Returns structured {content, raw_content, reasoning, tool_calls, raw_message, used_native_tool_calls, finish_reason}.
+    """
+    sampling = get_sampling_params()
+    is_greedy = temperature <= 0.0
+    kwargs: dict[str, Any] = {
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": 1.0 if is_greedy else sampling["top_p"],
+        "min_p": 0.0 if is_greedy else sampling["min_p"],
+        "repeat_penalty": repeat_penalty,
+        "stop": STOP_TOKENS,
+        "id_slot": 0,
+        "cache_prompt": True,
+        "enable_thinking": bool(thinking),
+    }
+    if tools is not None:
+        kwargs["tools"] = tools
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+
+    res = _execute_completion_locked(kwargs, non_blocking=False, raise_on_error=raise_on_error)
+    if not res:
+        return {
+            "content": "",
+            "raw_content": "",
+            "reasoning": "",
+            "tool_calls": [],
+            "raw_message": {"role": "assistant", "content": ""},
+            "used_native_tool_calls": False,
+            "finish_reason": "error",
+        }
+
+    choices = res.get("choices") or []
+    if not choices:
+        return {
+            "content": "",
+            "raw_content": "",
+            "reasoning": "",
+            "tool_calls": [],
+            "raw_message": {"role": "assistant", "content": ""},
+            "used_native_tool_calls": False,
+            "finish_reason": "empty",
+        }
+
+    choice0 = choices[0]
+    msg = choice0.get("message") or {}
+    finish_reason = str(choice0.get("finish_reason") or "")
+    reasoning = (msg.get("reasoning_content") or "").strip()
+    raw_content = (msg.get("content") or "").strip()
+
+    clean_content, inline_thought = _strip_reasoning(raw_content, fallback_to_thought=False)
+    combined_thought = "\n".join(t for t in (reasoning, inline_thought) if t).strip()
+    if combined_thought:
+        _thread_local.last_thought = combined_thought
+
+    native_tcs = _normalize_native_tool_calls(msg.get("tool_calls"))
+    used_native = bool(native_tcs)
+
+    raw_message: dict[str, Any] = {"role": "assistant", "content": clean_content}
+    if native_tcs:
+        raw_message["tool_calls"] = [
+            {"id": tc["id"], "type": "function", "function": tc["function"]}
+            for tc in native_tcs
+        ]
+
+    return {
+        "content": clean_content,
+        "raw_content": raw_content,
+        "reasoning": combined_thought,
+        "tool_calls": native_tcs,
+        "raw_message": raw_message,
+        "used_native_tool_calls": used_native,
+        "finish_reason": finish_reason,
+    }
+
 
 def query_local_llm(
     prompt: str | list[dict],
@@ -1633,36 +2011,40 @@ def query_local_llm(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
 ) -> str:
-    global _interactive_waiters, _last_interactive_end
-
-    if non_blocking:
-        if not _background_allowed():
-            return ""
-        cur = _local_llm_instance
-        if cur is None or not cur.is_alive():
-            return ""
+    # Reserve slot 0 exclusively for Agent/Tools; chat uses slot 1; background uses slot 2 only if available, else slot 1
+    if tools is not None:
+        slot_id = 0
+    elif non_blocking:
+        slot_id = 2 if int(_get_llm_config().get("n_parallel", 1)) >= 3 else 1
     else:
-        llm = init_local_llm()
-        if not llm:
-            if raise_on_error:
-                raise RuntimeError(_model_load_error or "language model unavailable")
-            return ""
-
-    # Pin each prompt family to its own KV-cache slot: 0=Router/Tools, 1=Chat, 2=Background
-    slot_id = 0 if tools is not None else (2 if non_blocking else 1)
+        slot_id = 1
 
     try:
         sampling = get_sampling_params()
+        effective_temp = sampling["temperature"] if temperature is None else temperature
+        is_greedy = effective_temp <= 0.0
+        if repeat_penalty is not None:
+            effective_rep_pen = repeat_penalty
+        elif tools is not None:
+            effective_rep_pen = 1.0
+        else:
+            effective_rep_pen = sampling["repeat_penalty"]
+
+        effective_top_p = 1.0 if is_greedy else sampling["top_p"]
+        effective_min_p = (0.0 if is_greedy else sampling["min_p"]) if min_p is None else min_p
+        target_thinking = is_thinking_enabled() if thinking is None else bool(thinking)
+
         kwargs: dict[str, Any] = {
             "messages": _prepare_chat_messages(system_prompt, prompt),
             "max_tokens": max_tokens,
-            "temperature": sampling["temperature"] if temperature is None else temperature,
-            "top_p": sampling["top_p"],
-            "min_p": sampling["min_p"] if min_p is None else min_p,
-            "repeat_penalty": sampling["repeat_penalty"] if repeat_penalty is None else repeat_penalty,
+            "temperature": effective_temp,
+            "top_p": effective_top_p,
+            "min_p": effective_min_p,
+            "repeat_penalty": effective_rep_pen,
             "stop": STOP_TOKENS if stop is None else stop,
             "id_slot": slot_id,
             "cache_prompt": True,
+            "enable_thinking": target_thinking,
         }
         if response_format is not None:
             kwargs["response_format"] = response_format
@@ -1670,57 +2052,9 @@ def query_local_llm(
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice or "auto"
 
-        lock_held = False
-        counted_interactive = False
-        try:
-            if non_blocking:
-                if not _inference_lock.acquire(blocking=False):
-                    logger.debug("[LLM] Skipping non-blocking inference: lock is busy.")
-                    return ""
-                lock_held = True
-            else:
-                with _priority_lock:
-                    _interactive_waiters += 1
-                    counted_interactive = True
-                _inference_lock.acquire()
-                lock_held = True
-
-            active_llm = _local_llm_instance
-            if active_llm is None or not active_llm.is_alive():
-                if non_blocking:
-                    return ""
-                _inference_lock.release()
-                lock_held = False
-                active_llm = init_local_llm(force_reload=True)
-                _inference_lock.acquire()
-                lock_held = True
-                active_llm = _local_llm_instance
-                if active_llm is None or not active_llm.is_alive():
-                    if raise_on_error:
-                        raise RuntimeError("language model unavailable after restart")
-                    return ""
-
-            _setup_chat_formatter(active_llm, thinking_override=thinking)
-            try:
-                res = active_llm.create_chat_completion(**kwargs, stream=False)
-            except Exception as e:
-                if _is_context_overflow_error(e):
-                    kwargs["messages"] = _shrink_messages_for_context(kwargs["messages"])
-                    if kwargs.get("max_tokens", 0) > 128:
-                        kwargs["max_tokens"] = 128
-                    res = active_llm.create_chat_completion(**kwargs, stream=False)
-                else:
-                    raise
-        finally:
-            if lock_held:
-                _inference_lock.release()
-            if counted_interactive:
-                with _priority_lock:
-                    _interactive_waiters = max(0, _interactive_waiters - 1)
-                    _last_interactive_end = time.monotonic()
-
-        if not isinstance(res, dict):
-            raise TypeError("LLM returned stream for non-streaming query")
+        res = _execute_completion_locked(kwargs, non_blocking=non_blocking, raise_on_error=raise_on_error)
+        if not res:
+            return ""
         choices = res.get("choices") or []
         if not choices:
             return ""
@@ -1728,12 +2062,17 @@ def query_local_llm(
         reasoning = (msg.get("reasoning_content") or "").strip()
         if reasoning:
             _thread_local.last_thought = reasoning
-        output = (msg.get("content") or "").strip() or reasoning
+        content = (msg.get("content") or "").strip()
         raw_tcs = msg.get("tool_calls")
-        if isinstance(raw_tcs, list) and raw_tcs:
-            tc_block = _format_openai_tool_calls(raw_tcs)
-            if tc_block:
-                output = f"{output}\n{tc_block}".strip() if output else tc_block
+        tc_block = _format_openai_tool_calls(raw_tcs) if isinstance(raw_tcs, list) and raw_tcs else ""
+
+        if tc_block:
+            output = f"{content}\n{tc_block}".strip() if content else tc_block
+        elif content:
+            output = content
+        else:
+            output = ""
+
         clean = output.strip()
         return (sanitize_for_tts(clean) or clean) if sanitize else clean
     except Exception as e:
@@ -1751,9 +2090,11 @@ def _iter_stream_chunks(
     top_p: float,
     min_p: float,
     repeat_penalty: float,
+    enable_thinking: bool,
     interruption_event: threading.Event | None,
 ) -> Generator[str, None, None]:
     stream_res = None
+    thought_chunks: list[str] = []
     try:
         stream_res = active_llm.create_chat_completion(
             messages=messages,
@@ -1766,6 +2107,7 @@ def _iter_stream_chunks(
             stream=True,
             id_slot=1,
             cache_prompt=True,
+            enable_thinking=enable_thinking,
         )
         if isinstance(stream_res, dict):
             raise TypeError("LLM returned non-stream response for streaming query")
@@ -1775,10 +2117,16 @@ def _iter_stream_chunks(
             choices = chunk.get("choices") or []
             if not choices:
                 continue
-            delta = (choices[0].get("delta") or {}).get("content")
+            delta_obj = choices[0].get("delta") or {}
+            r_delta = delta_obj.get("reasoning_content")
+            if r_delta:
+                thought_chunks.append(r_delta)
+            delta = delta_obj.get("content")
             if delta:
                 yield delta
     finally:
+        if thought_chunks:
+            _thread_local.last_thought = "".join(thought_chunks).strip()
         if stream_res is not None:
             close_stream = getattr(stream_res, "close", None)
             if callable(close_stream):
@@ -1806,9 +2154,11 @@ def query_local_llm_stream(
     try:
         sampling = get_sampling_params()
         temp = sampling["temperature"] if temperature is None else temperature
-        top_p = sampling["top_p"]
-        effective_min_p = sampling["min_p"] if min_p is None else min_p
+        is_greedy = temp <= 0.0
+        top_p = 1.0 if is_greedy else sampling["top_p"]
+        effective_min_p = (0.0 if is_greedy else sampling["min_p"]) if min_p is None else min_p
         rep_pen = sampling["repeat_penalty"] if repeat_penalty is None else repeat_penalty
+        target_thinking = is_thinking_enabled() if thinking is None else bool(thinking)
         prepared_messages = _prepare_chat_messages(system_prompt, prompt)
 
         lock_held = False
@@ -1830,7 +2180,6 @@ def query_local_llm_stream(
                 if active_llm is None or not active_llm.is_alive():
                     return
 
-            _setup_chat_formatter(active_llm, thinking_override=thinking)
             try:
                 yield from _iter_stream_chunks(
                     active_llm,
@@ -1840,6 +2189,7 @@ def query_local_llm_stream(
                     top_p=top_p,
                     min_p=effective_min_p,
                     repeat_penalty=rep_pen,
+                    enable_thinking=target_thinking,
                     interruption_event=interruption_event,
                 )
             except Exception as e:
@@ -1853,6 +2203,7 @@ def query_local_llm_stream(
                         top_p=top_p,
                         min_p=effective_min_p,
                         repeat_penalty=rep_pen,
+                        enable_thinking=target_thinking,
                         interruption_event=interruption_event,
                     )
                 else:
@@ -1981,9 +2332,20 @@ def get_ai_response(
         thinking=thinking_active,
         sanitize=False,
     )
-    response, thought = _strip_reasoning(response.strip(), fallback_to_thought=True)
+    response, thought = _strip_reasoning(response.strip(), fallback_to_thought=False)
     if thought:
         _thread_local.last_thought = thought
+    if not response.strip() and thinking_active:
+        logger.debug("[LLM] Thinking pass exhausted token budget before content; retrying directly.")
+        retry_resp = query_local_llm(
+            messages,
+            system_prompt="",
+            max_tokens=max_tokens or (SETTINGS.voice_max_tokens if is_voice else SETTINGS.text_max_tokens),
+            temperature=sampling["temperature"],
+            thinking=False,
+            sanitize=False,
+        )
+        response, _ = _strip_reasoning(retry_resp.strip(), fallback_to_thought=False)
     return response.strip()
 
 
@@ -1998,6 +2360,7 @@ def get_ai_response_stream(
     is_attached_doc: bool = False,
 ) -> Generator[str, None, None]:
     """Stream sentence chunks from the local model with full context."""
+    _thread_local.last_thought = ""
     if not query or not query.strip():
         return
 
@@ -2077,7 +2440,19 @@ def add_to_memory(
     )
 
 
-# ── Backward-Compatibility Forwarders ──────────────────────────
+# ── Agent Entry-Point Forwarders ───────────────────────────────
+
+def run_agent_turn(
+    query: str,
+    conversation_history: list | None = None,
+    *,
+    is_voice: bool = True,
+    max_steps: int | None = None,
+) -> dict[str, Any]:
+    from amigo.utils.tool_registry import run_agent_turn as _fn
+
+    return _fn(query, conversation_history=conversation_history, is_voice=is_voice, max_steps=max_steps)
+
 
 def get_agent_actions(query: str, conversation_history: list | None = None):
     from amigo.utils.tool_registry import get_agent_actions as _fn

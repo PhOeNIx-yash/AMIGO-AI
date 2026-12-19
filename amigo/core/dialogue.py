@@ -744,6 +744,8 @@ def process_turn(
 ) -> tuple[dict[str, Any], bool]:
     """Central end-to-end turn pipeline shared across web server, hotkey, and CLI.
 
+    Drives `tool_registry.run_agent_turn()` directly (true ReAct Observe-Act loop,
+    zero double LLM synthesis, real-time per-step intent callbacks).
     Returns `(result_dict, speech_dispatched)`.
     """
     from amigo.core import llm_agent, rag_engine
@@ -765,7 +767,7 @@ def process_turn(
         }
         return empty_payload, False
 
-    limit = history_limit if history_limit is not None else (4 if is_voice else 8)
+    limit = history_limit if history_limit is not None else (5 if is_voice else 8)
     history = rag_engine.get_recent_conversations(limit)
 
     logger.info(
@@ -775,25 +777,25 @@ def process_turn(
         bool(attached_context),
     )
 
-    structured_results: list[dict[str, Any]] = []
-    combined_direct: list[str] = []
     primary_tool = "chat"
-    last_params: dict[str, Any] = {}
-    last_remember = ""
+    primary_params: dict[str, Any] = {}
     last_url: str | None = None
     response_metadata: dict[str, Any] = {}
+    raw_reply = ""
     had_fatal_error = False
+    is_silent = False
+    emitted_intent = False
 
     if attached_context:
-        # Attached documents bypass tool routing and native memory completely to prevent memory bleed.
-        actions = [{"tool": "chat", "params": {"is_attached_doc": True}, "speak": ""}]
+        # Attached documents/images bypass tool routing and native memory completely to prevent memory bleed.
         if on_intent:
             try:
-                on_intent("chat", actions[0]["params"], actions)
+                on_intent("chat", {"is_attached_doc": True}, [{"tool": "chat", "params": {"is_attached_doc": True}}])
+                emitted_intent = True
             except Exception:
                 logger.exception("on_intent callback failed request_id=%s", request_id)
         try:
-            doc_reply = llm_agent.get_ai_response(
+            raw_reply = llm_agent.get_ai_response(
                 clean_user_query or "Summarize the attached document.",
                 use_memory=False,
                 doc_context=attached_context,
@@ -801,171 +803,86 @@ def process_turn(
                 is_attached_doc=True,
             )
             response_metadata = {"doc_context_used": True, "status": "success"}
-            structured_results = [extract_tool_result("chat", doc_reply, None, response_metadata)]
-            if doc_reply:
-                combined_direct.append(doc_reply)
         except Exception as exc:
             had_fatal_error = True
             logger.exception("Attached document analysis failed request_id=%s", request_id)
             err = error_result("document_analysis", "ANALYSIS_FAILED", str(exc))
-            structured_results = [err]
-            response_metadata = {"status": "error", "error": err["error"], "needs_dialogue_synthesis": True}
+            response_metadata = {"status": "error", "error": err["error"]}
+            raw_reply = generate_reply(clean_user_query, err, is_voice=is_voice)
     else:
+        def _on_agent_step(ui_tool: str, step_params: dict[str, Any], _step_idx: int) -> None:
+            nonlocal emitted_intent
+            if on_intent:
+                try:
+                    on_intent(ui_tool, step_params, [{"tool": ui_tool, "params": step_params}])
+                    emitted_intent = True
+                except Exception:
+                    logger.exception("on_intent callback failed request_id=%s", request_id)
+
         try:
-            raw_actions = tool_registry.get_agent_action(clean_user_query, conversation_history=history)
-            if isinstance(raw_actions, dict):
-                actions = [raw_actions]
-            elif isinstance(raw_actions, list):
-                actions = [a for a in raw_actions if isinstance(a, dict)]
-            else:
-                actions = []
+            turn = tool_registry.run_agent_turn(
+                clean_user_query,
+                conversation_history=history,
+                is_voice=is_voice,
+                on_step=_on_agent_step,
+            )
+            primary_tool = str(turn.get("primary_tool") or "chat")
+            primary_params = dict(turn.get("primary_params") or {})
+            raw_reply = str(turn.get("reply") or "")
+            last_url = turn.get("url")
+            response_metadata = dict(turn.get("meta") or {})
+            steps = list(turn.get("steps") or [])
+            if steps:
+                response_metadata["agent_steps_trace"] = steps
+
+            if not emitted_intent and on_intent:
+                try:
+                    on_intent(primary_tool, primary_params, [{"tool": primary_tool, "params": primary_params}])
+                except Exception:
+                    logger.exception("on_intent callback failed request_id=%s", request_id)
+
+            is_silent = bool(response_metadata.get("silent")) or (
+                str(response_metadata.get("status") or "").strip().lower() in _SILENT_STATUSES
+            )
+
+            # Safety fallback ONLY if the ReAct loop returned empty/raw JSON on a non-silent turn
+            if not is_silent and (not raw_reply.strip() or _looks_like_raw_json(raw_reply)):
+                tr = response_metadata.get("tool_result")
+                if isinstance(tr, dict) and tr.get("action"):
+                    raw_reply = generate_reply(
+                        clean_user_query,
+                        tr,
+                        conversation_history=history,
+                        is_voice=is_voice,
+                    ) or _degraded_factual_fallback([tr])
         except Exception as exc:
             had_fatal_error = True
-            logger.exception("Intent routing failed request_id=%s", request_id)
-            actions = []
-            err = error_result("route_intent", "ROUTING_FAILED", str(exc))
-            structured_results = [err]
-            response_metadata = {"status": "error", "error": err["error"], "needs_dialogue_synthesis": True}
-
-        first_tool = str(actions[0].get("tool") or "chat") if actions else "chat"
-        first_params = actions[0].get("params", {}) if actions and isinstance(actions[0].get("params"), dict) else {}
-        logger.info(
-            "intent_resolved request_id=%s tool=%s count=%d duration_ms=%.1f",
-            request_id,
-            first_tool,
-            len(actions),
-            (time.perf_counter() - t0) * 1000,
-        )
-
-        if on_intent and actions:
-            try:
-                on_intent(first_tool, first_params, actions)
-            except Exception:
-                logger.exception("on_intent callback failed request_id=%s", request_id)
-
-        exec_results: list[tuple[str, str | None, dict[str, Any]]] = []
-        if actions:
-            try:
-                exec_results = tool_registry.execute_actions(
-                    actions,
-                    query=clean_user_query,
-                    conversation_history=history,
-                )
-            except Exception as exc:
-                had_fatal_error = True
-                logger.exception("Action execution failed request_id=%s", request_id)
-                err = error_result(first_tool, "EXECUTION_FAILED", str(exc))
-                structured_results = [err]
-                response_metadata = {"status": "error", "error": err["error"], "needs_dialogue_synthesis": True}
-
-        last_tool = first_tool
-        last_params = first_params
-
-        for action, result_tuple in zip(actions, exec_results):
-            res_spoken, res_url, meta = result_tuple
-            tool = str(action.get("tool") or "chat")
-            params = action.get("params", {}) if isinstance(action.get("params"), dict) else {}
-            speak_prefix = action.get("speak_prefix", "")
-            if action.get("remember"):
-                last_remember = str(action["remember"])
-            last_tool, last_params = tool, params
-
-            step_meta = dict(meta) if isinstance(meta, dict) else {}
-            structured = extract_tool_result(tool, res_spoken, res_url, step_meta)
-            structured_results.append(structured)
-
-            # Merge non-silent metadata without letting an earlier silent step silence later steps
-            step_meta_for_merge = {k: v for k, v in step_meta.items() if k != "silent"}
-            if response_metadata.get("showGeneratedPanel") is True:
-                step_meta_for_merge["showGeneratedPanel"] = True
-            response_metadata.update(step_meta_for_merge)
-
-            if res_url:
-                last_url = res_url
-
-            raw_to_speak = res_spoken or action.get("speak", "")
-            final_to_speak = _join_prefix_and_body(speak_prefix, raw_to_speak)
-            if final_to_speak and final_to_speak not in combined_direct:
-                combined_direct.append(final_to_speak)
-
-        primary_tool = "multi_command" if len(actions) > 1 else last_tool
+            logger.exception("Agent turn failed request_id=%s", request_id)
+            err = error_result("agent_turn", "AGENT_TURN_FAILED", str(exc))
+            response_metadata = {"status": "error", "error": err["error"]}
+            raw_reply = generate_reply(clean_user_query, err, is_voice=is_voice)
 
     last_thought = llm_agent.get_last_thought()
-
-    raw_direct = "\n\n".join(combined_direct).strip()
-    final_reply, reply_thought = _clean_reply(raw_direct, clean_reply_fn)
-    if reply_thought and not last_thought:
-        last_thought = reply_thought
-
-    non_silent = [r for r in structured_results if not r.get("silent")]
-    is_silent = bool(structured_results) and not non_silent
     if is_silent:
+        final_reply = ""
         response_metadata["silent"] = True
     else:
+        final_reply, reply_thought = _clean_reply(raw_reply, clean_reply_fn)
+        if reply_thought and not last_thought:
+            last_thought = reply_thought
         response_metadata.pop("silent", None)
-
-    # Decide strictly from structured flags whether central synthesis is required (zero hardcoded tool names)
-    if is_silent:
-        needs_central_synthesis = False
-        final_reply = ""
-    elif len(non_silent) == 1 and _has_direct_prose(non_silent[0]):
-        needs_central_synthesis = False
-        direct_clean, direct_thought = _clean_reply(str(non_silent[0]["direct_reply"]), clean_reply_fn)
-        if direct_clean:
-            final_reply = direct_clean
-        if direct_thought and not last_thought:
-            last_thought = direct_thought
-    elif non_silent and all(_has_direct_prose(r) for r in non_silent):
-        needs_central_synthesis = False
-    else:
-        needs_central_synthesis = bool(
-            non_silent
-            and (
-                not final_reply
-                or _looks_like_raw_json(final_reply)
-                or any(r.get("needs_synthesis") for r in non_silent)
-                or len(non_silent) > 1
-            )
-        )
-
-    if needs_central_synthesis and non_silent:
-        synthesized = generate_reply(
-            clean_user_query,
-            non_silent,
-            conversation_history=history,
-            is_voice=is_voice,
-        )
-        synth_clean, synth_thought = _clean_reply(synthesized, clean_reply_fn)
-        if synth_clean and not _looks_like_raw_json(synth_clean):
-            final_reply = synth_clean
-        elif not final_reply or _looks_like_raw_json(final_reply):
-            final_reply = _degraded_factual_fallback(non_silent)
-        if synth_thought and not last_thought:
-            last_thought = synth_thought
-    elif not is_silent and (not final_reply or _looks_like_raw_json(final_reply)) and non_silent:
-        final_reply = _degraded_factual_fallback(non_silent)
 
     if last_thought:
         response_metadata["thought"] = last_thought
-    if structured_results:
-        response_metadata["results"] = [
-            {
-                "action": r.get("action"),
-                "success": r.get("success"),
-                "status": r.get("status"),
-                "data": r.get("data"),
-                "error": r.get("error"),
-            }
-            for r in structured_results
-        ]
 
     if response_metadata.get("requires_confirmation"):
         tool_registry.start_pending_confirmation_timer()
 
     logger.info(
-        "response_generated request_id=%s tool=%s silent=%s reply_len=%d total_ms=%.1f",
+        "response_generated request_id=%s tool=%s steps=%d silent=%s reply_len=%d total_ms=%.1f",
         request_id,
         primary_tool,
+        int(response_metadata.get("agent_steps") or 0),
         is_silent,
         len(final_reply or ""),
         (time.perf_counter() - t0) * 1000,
@@ -974,7 +891,7 @@ def process_turn(
     result_payload = {
         "request_id": request_id,
         "tool": primary_tool,
-        "params": last_params,
+        "params": primary_params,
         "response": final_reply,
         "url": last_url,
         "metadata": response_metadata,
@@ -1002,9 +919,9 @@ def process_turn(
                 clean_user_query,
                 final_reply,
                 tool=primary_tool,
-                params=last_params,
-                clipboard_used=bool(response_metadata.get("clipboard_used", False)),
-                remember=last_remember,
+                params=primary_params,
+                clipboard_used=bool(response_metadata.get("copied_to_clipboard") or response_metadata.get("clipboard_used")),
+                remember="",
                 url=last_url,
                 auto_consolidate=(not bool(attached_context) and primary_tool == "chat" and bool(final_reply)),
             )

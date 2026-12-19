@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1797412024.8556826,
-  "last_calendar_check": 1797412024.8556826,
-  "last_system_check": 1797412330.9276483,
+  "last_weather_check": 1797685686.279223,
+  "last_calendar_check": 1797685686.279223,
+  "last_system_check": 1797685992.2248387,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797409794.448923,
-  "active_window_start": 1797412147.1529386,
-  "current_window_title": "(108) \ud83d\udd34 IMMORTAL 3 SINGAPORE GRIND | VALORANT LIVE - YouTube and 2 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1797683857.2276964,
+  "active_window_start": 1797685992.2249,
+  "current_window_title": "Ascendion: Home | LinkedIn and 6 more pages - Personal - Microsoft\u200b Edge",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -40,12 +40,17 @@
     },
     "3_14": {
       "actions": {
-        "chat": 8,
+        "chat": 11,
         "find_file": 1,
         "document_qa": 1,
-        "web_search": 1
+        "web_search": 1,
+        "play_youtube": 5,
+        "media_control": 3,
+        "change_setting": 1,
+        "get_setting": 1,
+        "get_weather": 1
       },
-      "count": 11,
+      "count": 25,
       "common_action": "chat"
     },
     "3_16": {
@@ -75,18 +80,19 @@
         "stop_speaking": 1,
         "set_timer": 1,
         "web_search": 1,
-        "chat": 2,
-        "open_website": 1
+        "chat": 10,
+        "open_website": 1,
+        "play_youtube": 2
       },
-      "count": 6,
+      "count": 16,
       "common_action": "chat"
     },
     "3_20": {
       "actions": {
-        "chat": 20,
-        "web_search": 2
+        "chat": 21,
+        "web_search": 5
       },
-      "count": 22,
+      "count": 26,
       "common_action": "chat"
     },
     "3_21": {
@@ -139,9 +145,11 @@
     "4_21": {
       "actions": {
         "chat": 7,
-        "time_date": 1
+        "time_date": 1,
+        "document_qa": 1,
+        "stop_speaking": 1
       },
-      "count": 8,
+      "count": 10,
       "common_action": "chat"
     },
     "5_16": {
@@ -156,9 +164,11 @@
         "open_app": 1,
         "chat": 2,
         "open_website": 1,
-        "web_search": 1
+        "web_search": 1,
+        "stop_speaking": 2,
+        "document_qa": 1
       },
-      "count": 5,
+      "count": 8,
       "common_action": "chat"
     },
     "5_20": {
@@ -349,6 +359,108 @@
       },
       "count": 23,
       "common_action": "chat"
+    },
+    "2_17": {
+      "actions": {
+        "change_setting": 4,
+        "chat": 7,
+        "open_app": 1,
+        "web_search": 1
+      },
+      "count": 13,
+      "common_action": "chat"
+    },
+    "2_18": {
+      "actions": {
+        "chat": 2
+      },
+      "count": 2,
+      "common_action": "chat"
+    },
+    "3_13": {
+      "actions": {
+        "change_setting": 7,
+        "chat": 4,
+        "system_status": 1
+      },
+      "count": 12,
+      "common_action": "change_setting"
+    },
+    "3_15": {
+      "actions": {
+        "play_youtube": 3,
+        "stock_quote": 2,
+        "chat": 3,
+        "get_weather": 1,
+        "set_timer": 1,
+        "media_control": 1,
+        "set_volume": 1
+      },
+      "count": 12,
+      "common_action": "play_youtube"
+    },
+    "4_16": {
+      "actions": {
+        "generate_content": 2,
+        "change_setting": 3,
+        "chat": 4,
+        "open_app": 2,
+        "open_file": 1
+      },
+      "count": 12,
+      "common_action": "chat"
+    },
+    "4_17": {
+      "actions": {
+        "text_delivery": 1,
+        "media": 3,
+        "browser": 3,
+        "system": 1,
+        "info": 1
+      },
+      "count": 9,
+      "common_action": "media"
+    },
+    "4_18": {
+      "actions": {
+        "browser": 1,
+        "web_search": 2
+      },
+      "count": 3,
+      "common_action": "web_search"
+    },
+    "4_19": {
+      "actions": {
+        "mail_calendar": 1,
+        "text_delivery": 2,
+        "info": 3,
+        "stop_speaking": 3
+      },
+      "count": 9,
+      "common_action": "info"
+    },
+    "4_20": {
+      "actions": {
+        "browser": 1,
+        "system": 2
+      },
+      "count": 3,
+      "common_action": "system"
+    },
+    "5_14": {
+      "actions": {
+        "browser": 1,
+        "system": 1
+      },
+      "count": 2,
+      "common_action": "browser"
+    },
+    "5_15": {
+      "actions": {
+        "web_search": 2
+      },
+      "count": 2,
+      "common_action": "web_search"
     }
   },
   "dismissed_suggestions": [],
