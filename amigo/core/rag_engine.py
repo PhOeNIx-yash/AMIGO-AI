@@ -1,18 +1,21 @@
 """
-Amigo Simplified Pure-Memvid Memory & Document RAG Engine.
+Amigo Memvid-Backed Memory & Document RAG Engine (Rebuilt from Scratch).
 
-Two isolated Memvid (.mv2) Rust Tantivy capsules — zero JSON state files, zero custom BM25 engines:
-- `amigo_docs.mv2`: Local documents only (Document QA & file search).
-- `amigo_memory.mv2`: Infinite user chat history, durable user facts, user profile/settings,
+Two isolated Memvid (.mv2) Rust Tantivy capsules:
+- `amigo_docs.mv2`: Local documents only (Document QA & semantic file search).
+- `amigo_memory.mv2`: Conversation history, durable user facts, profile/settings,
   rolling session summary, and optional indexed emails/calendar.
 
-Key design principles:
-- Direct Memvid reads & writes (no duplicate JSON + RAM BM25 + Memvid triple stack).
-- Native chronological timeline recall (`get_conversation_timeline`) + full-text `find()`
-  so Turn 1 is always retrievable at Turn 30, Turn 300, or across restarts.
-- Lightweight background LLM consolidation (extracts durable user facts from user messages
-  and maintains a compact rolling summary of older turns — zero hardcoding).
-- Ephemeral PC runtime state (`active_state`) kept purely in RAM.
+Design guarantees:
+- Lossless Memvid compaction: preserves full canonical text for profile_state,
+  session_summary, conversations, user_facts, emails, and calendar even when
+  `memvid_sdk`'s `mv.frame(uri)` omits the `text` field.
+- True hard deletes: `delete_conversation_turn()` and `clear_memory()` compact
+  the `.mv2` capsule so zero deleted raw bytes remain on disk, then re-hydrate
+  in-memory frame IDs immediately.
+- Fast & efficient: single-pass hydration cache, version-keyed bounded LRU search
+  cache, non-blocking background LLM consolidation & rolling summary.
+- Zero hardcoding: no query regexes, keyword lists, or silent guesses.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ import memvid_sdk
 
 logger = logging.getLogger("amigo.rag_engine")
 
-for _noisy_logger in (
+for _noisy in (
     "urllib3",
     "pdfminer",
     "pdfminer.pdffont",
@@ -48,7 +51,7 @@ for _noisy_logger in (
     "pypdf",
     "pdfplumber",
 ):
-    logging.getLogger(_noisy_logger).setLevel(logging.ERROR)
+    logging.getLogger(_noisy).setLevel(logging.ERROR)
 
 try:
     from amigo.utils.common import (
@@ -77,7 +80,9 @@ class RAGEngineError(Exception):
         self.original_error = original_error
 
 
-# ── Configuration (Environment-Driven) ─────────────────────────
+# ═══════════════════════════════════════════════════════════════
+#  Configuration (Environment-Driven)
+# ═══════════════════════════════════════════════════════════════
 
 def _env_str(key: str, default: str) -> str:
     raw = os.getenv(key)
@@ -132,6 +137,7 @@ CALENDAR = "calendar"
 
 _TAG_PROFILE_STATE = "profile_state"
 _TAG_SESSION_SUMMARY = "session_summary"
+_META_RAW_TEXT = "raw_text"
 
 COLLECTION_TAGS: dict[str, str] = {
     CONVERSATIONS: "conversation",
@@ -149,7 +155,6 @@ class EngineConfig:
     data_dir: str
     memvid_path: str
     docs_memvid_path: str
-    legacy_state_path: str
     supported_extensions: frozenset[str]
     max_voice_context_chars: int
     max_text_context_chars: int
@@ -174,18 +179,15 @@ class EngineConfig:
     fact_dedup_jaccard: float
     assistant_name: str
     executor_workers: int
+    search_cache_size: int
 
     @classmethod
     def from_env(cls) -> "EngineConfig":
         data_dir = _env_str("AMIGO_RAG_DATA_DIR", os.path.join(_PROJECT_ROOT, "rag_data"))
-        memvid_path = _env_str("AMIGO_MEMVID_PATH", os.path.join(data_dir, "amigo_memory.mv2"))
-        docs_memvid_path = _env_str("AMIGO_DOCS_MEMVID_PATH", os.path.join(data_dir, "amigo_docs.mv2"))
-        legacy_state_path = _env_str("AMIGO_MEMORY_STATE_PATH", os.path.join(data_dir, "memory_state.json"))
         return cls(
             data_dir=data_dir,
-            memvid_path=memvid_path,
-            docs_memvid_path=docs_memvid_path,
-            legacy_state_path=legacy_state_path,
+            memvid_path=_env_str("AMIGO_MEMVID_PATH", os.path.join(data_dir, "amigo_memory.mv2")),
+            docs_memvid_path=_env_str("AMIGO_DOCS_MEMVID_PATH", os.path.join(data_dir, "amigo_docs.mv2")),
             supported_extensions=frozenset(
                 _env_set(
                     "AMIGO_SUPPORTED_EXTENSIONS",
@@ -215,12 +217,12 @@ class EngineConfig:
             fact_dedup_jaccard=_env_float("AMIGO_FACT_DEDUP_JACCARD", 0.86, floor=0.5),
             assistant_name=_env_str("AMIGO_ASSISTANT_NAME", "Amigo").lower(),
             executor_workers=_env_int("AMIGO_EXECUTOR_WORKERS", 3, floor=1),
+            search_cache_size=_env_int("AMIGO_SEARCH_CACHE_SIZE", 128, floor=16),
         )
 
 
 CONFIG = EngineConfig.from_env()
 
-# Public configuration exports for downstream callers (rag_indexer, server, etc.)
 RAG_DATA_DIR = CONFIG.data_dir
 MEMVID_PATH = CONFIG.memvid_path
 DOCS_MEMVID_PATH = CONFIG.docs_memvid_path
@@ -232,19 +234,19 @@ CHUNK_SIZE = CONFIG.chunk_size
 CHUNK_OVERLAP = CONFIG.chunk_overlap
 
 
-# ── Precompiled Structural Regexes ─────────────────────────────
+# ═══════════════════════════════════════════════════════════════
+#  Structural Regexes & Prompts
+# ═══════════════════════════════════════════════════════════════
 
 _RX_TOKEN = re.compile(r"[^\W_]+(?:['_-][^\W_]+)*", re.UNICODE)
 _RX_SPACE = re.compile(r"\s+")
 _RX_NON_ALNUM = re.compile(r"[^\w]+", re.UNICODE)
 _RX_TANTIVY_ESCAPE = re.compile(r'([+\-!(){}[\]^"~*?:\\/])')
-_RX_PDF_WRAP = re.compile(r"(?<=[a-zA-Z0-9])\r?\n(?=[a-zA-Z0-9])")
-_RX_PDF_GLUE = re.compile(r"([A-Z0-9]{2,})([A-Z][a-z]+)")
-_RX_MD_HEADER = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 _RX_PARA_BREAK = re.compile(r"(?:\r?\n){2,}")
 _RX_SENT_BREAK = re.compile(r"(?<=[.!?])\s+")
 _RX_THINK_BLOCK = re.compile(r"<think>[\s\S]*?</think>", flags=re.IGNORECASE)
 _RX_JSON_FENCE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", flags=re.IGNORECASE)
+_RX_MEMVID_TRAILER = re.compile(r"\s+title:\s+", flags=re.IGNORECASE)
 
 _NATIVE_CONSOLIDATION_PROMPT = (
     "You are the internal long-term memory consolidator for a personal AI assistant.\n"
@@ -277,11 +279,12 @@ _ROLLING_SUMMARY_PROMPT = (
 )
 
 
-# ── Pure Helpers ───────────────────────────────────────────────
+# ═══════════════════════════════════════════════════════════════
+#  Pure Helpers
+# ═══════════════════════════════════════════════════════════════
 
 def _canonical_path(path: str) -> str:
-    resolved = os.path.realpath(os.path.abspath(path))
-    return resolved.lower() if os.name == "nt" else resolved
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
 
 def _utc_now_iso() -> str:
@@ -289,46 +292,44 @@ def _utc_now_iso() -> str:
 
 
 def _parse_iso_dt(ts: str | None) -> datetime.datetime | None:
-    if not ts:
+    if not ts or not isinstance(ts, str):
         return None
+    s = ts.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
     try:
-        cleaned = str(ts).strip().strip('"').replace("Z", "+00:00")
-        if not cleaned:
-            return None
-        parsed = datetime.datetime.fromisoformat(cleaned)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
-        return parsed.astimezone(datetime.timezone.utc)
-    except Exception:
+        dt = datetime.datetime.fromisoformat(s)
+        return dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
         return None
 
 
 def _parse_iso_age_seconds(ts: str | None, now: datetime.datetime | None = None) -> float | None:
-    parsed = _parse_iso_dt(ts)
-    if parsed is None:
+    dt = _parse_iso_dt(ts)
+    if dt is None:
         return None
     ref = now or datetime.datetime.now(datetime.timezone.utc)
-    if ref.tzinfo is None:
-        ref = ref.replace(tzinfo=datetime.timezone.utc)
-    return max(0.0, (ref.astimezone(datetime.timezone.utc) - parsed).total_seconds())
+    return max(0.0, (ref - dt).total_seconds())
 
 
 def _human_age(ts: str | None, now: datetime.datetime | None = None) -> str:
-    secs = _parse_iso_age_seconds(ts, now=now)
-    if secs is None:
-        return "saved"
-    if secs < 60:
+    age = _parse_iso_age_seconds(ts, now=now)
+    if age is None:
+        return "earlier"
+    if age < 60:
         return "just now"
-    if secs < 3600:
-        return f"{int(secs // 60)}m ago"
-    if secs < 86400:
-        return f"{int(secs // 3600)}h ago"
-    days = int(secs // 86400)
-    return f"{days}d ago" if days < 365 else f"{days // 365}y ago"
+    if age < 3600:
+        return f"{int(age // 60)}m ago"
+    if age < 86400:
+        return f"{int(age // 3600)}h ago"
+    return f"{int(age // 86400)}d ago"
 
 
 def _field(obj: Any, key: str, default: Any = None) -> Any:
-    """Safely read a key from either a dict or an SDK object."""
+    if obj is None:
+        return default
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
@@ -349,163 +350,173 @@ def _unquote(val: Any, default: Any = "") -> Any:
 
 
 def _decode_metadata(raw: Any) -> dict[str, Any]:
-    if not raw or not isinstance(raw, dict):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    if not isinstance(raw, dict):
         return {}
-    decoded: dict[str, Any] = {}
-    for key, value in raw.items():
-        v = _unquote(value, value)
-        if isinstance(v, str) and v.startswith(("{", "[")):
-            try:
-                v = json.loads(v)
-            except Exception:
-                pass
-        elif key in ("chunk_index", "total_chunks", "turn_seq", "revision", "up_to_seq") and isinstance(v, str) and v.isdigit():
-            v = int(v)
-        elif key in ("importance", "confidence") and isinstance(v, str):
-            try:
-                v = float(v)
-            except ValueError:
-                pass
-        decoded[key] = v
-    return decoded
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if isinstance(v, str):
+            s = v.strip()
+            if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                try:
+                    out[k] = json.loads(s)
+                    continue
+                except Exception:
+                    pass
+            if s.lower() == "true":
+                out[k] = True
+                continue
+            if s.lower() == "false":
+                out[k] = False
+                continue
+            out[k] = _unquote(v)
+        else:
+            out[k] = v
+    return out
 
 
 def _encode_metadata(meta: dict[str, Any] | None) -> dict[str, Any]:
-    if not meta or not isinstance(meta, dict):
+    if not meta:
         return {}
     out: dict[str, Any] = {}
-    for key, val in meta.items():
-        if val is None:
+    for k, v in meta.items():
+        if v is None:
             continue
-        if isinstance(val, (str, int, float, bool)):
-            out[str(key)] = val
+        if isinstance(v, (bool, int, float, str)):
+            out[k] = v
         else:
             try:
-                out[str(key)] = json.dumps(val, ensure_ascii=False)
+                out[k] = json.dumps(v, ensure_ascii=False)
             except Exception:
-                out[str(key)] = str(val)
+                out[k] = str(v)
     return out
 
 
 def _is_frame_deleted(frame: Any) -> bool:
-    if frame is None:
-        return True
-    if _field(frame, "deleted") is True or _field(frame, "is_deleted") is True:
-        return True
+    if not frame:
+        return False
     status = str(_field(frame, "status") or "").strip().lower()
-    return status in ("deleted", "removed", "tombstone", "inactive")
+    if status in ("deleted", "removed", "tombstoned"):
+        return True
+    return bool(_field(frame, "deleted", False))
 
 
-def _tokenize_preserve_case(text: str) -> list[str]:
+def _strip_memvid_trailer(text: str) -> str:
     if not text:
-        return []
-    return [
-        m for m in _RX_TOKEN.findall(text)
-        if len(m) >= 2 or any(_is_dense_script_char(ch) for ch in m)
-    ]
+        return ""
+    m = _RX_MEMVID_TRAILER.search(text)
+    if m and m.start() > 0:
+        return text[: m.start()].strip()
+    return text.strip()
+
+
+def _reconstruct_frame_text(meta: dict[str, Any], raw_text: str = "") -> str:
+    """Recover canonical text for any memory frame when `mv.frame(uri)` omits `text`."""
+    if raw_text and raw_text.strip():
+        return raw_text.strip()
+    if isinstance(meta.get(_META_RAW_TEXT), str) and meta[_META_RAW_TEXT].strip():
+        return meta[_META_RAW_TEXT].strip()
+    rec_type = str(meta.get("record_type") or "")
+    if rec_type == CONVERSATIONS or ("user_msg" in meta or "assistant_msg" in meta):
+        u = str(meta.get("user_msg") or "").strip()
+        a = str(meta.get("assistant_msg") or "").strip()
+        if u and a:
+            return f"User: {u}\nAssistant: {a}"
+        return u or a
+    if rec_type == USER_FACTS or "fact" in meta:
+        return str(meta.get("fact") or "").strip()
+    return ""
 
 
 def _tokenize(text: str) -> list[str]:
-    return [t.lower() for t in _tokenize_preserve_case(text)]
+    return [m.group(0).lower() for m in _RX_TOKEN.finditer(text or "")]
 
 
 def _normalize_dedup_text(text: str) -> str:
-    return _RX_NON_ALNUM.sub(" ", (text or "").strip().lower()).strip()
+    return _RX_NON_ALNUM.sub(" ", (text or "").lower()).strip()
 
 
 def _build_tantivy_query(query: str, max_terms: int = 16) -> str:
-    tokens = _tokenize(query)
-    if not tokens:
-        return ""
+    tokens: list[str] = []
     seen: set[str] = set()
-    unique: list[str] = []
-    for tok in tokens:
-        if tok not in seen:
-            seen.add(tok)
-            unique.append(tok)
-    if len(unique) > max_terms:
-        # Prefer longer / more informative terms while preserving order
-        ranked = sorted(enumerate(unique), key=lambda x: (-len(x[1]), x[0]))[:max_terms]
-        unique = [tok for _, tok in sorted(ranked, key=lambda x: x[0])]
-    escaped = [_RX_TANTIVY_ESCAPE.sub(r"\\\1", t) for t in unique if t]
-    return " OR ".join(escaped)
+    for t in _tokenize(query):
+        if t in seen or (len(t) < 2 and not any(_is_dense_script_char(c) for c in t)):
+            continue
+        seen.add(t)
+        esc = _RX_TANTIVY_ESCAPE.sub(r"\\\1", t)
+        if esc:
+            tokens.append(esc)
+        if len(tokens) >= max_terms:
+            break
+    return " OR ".join(tokens) if tokens else ""
 
 
 def _token_overlap(query_tokens: list[str], doc_token_set: set[str]) -> float:
     if not query_tokens or not doc_token_set:
         return 0.0
-    hits = 0.0
-    for tok in query_tokens:
-        if tok in doc_token_set:
-            hits += 1.0
-        elif len(tok) >= 5:
-            prefix = tok[: max(4, len(tok) - 2)]
-            if any(dt.startswith(prefix) for dt in doc_token_set if len(dt) >= 4):
-                hits += 0.75
-    return round(min(1.0, hits / len(query_tokens)), 4)
+    hits = sum(1 for t in query_tokens if t in doc_token_set)
+    return hits / len(query_tokens)
+
+
+def _jaccard_similarity(a: str, b: str) -> float:
+    sa, sb = set(_tokenize(a)), set(_tokenize(b))
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
 
 
 def _extract_json_object(raw: str) -> dict[str, Any] | None:
-    if not raw or not isinstance(raw, str):
+    if not raw:
         return None
-    cleaned = _RX_THINK_BLOCK.sub("", raw).strip()
+    cleaned = _RX_THINK_BLOCK.sub("", str(raw)).strip()
     fence = _RX_JSON_FENCE.search(cleaned)
     if fence:
         cleaned = fence.group(1).strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
     if start == -1 or end <= start:
         return None
     try:
-        parsed = json.loads(cleaned[start : end + 1])
-        return parsed if isinstance(parsed, dict) else None
+        obj = json.loads(cleaned[start : end + 1])
+        return obj if isinstance(obj, dict) else None
     except Exception:
         return None
 
 
 def _is_trivial_utterance(query: str) -> bool:
-    if not query or not query.strip():
+    if not query:
         return True
-    stripped = query.strip()
-    toks = _tokenize_preserve_case(stripped)
+    toks = _tokenize(query)
     if not toks:
         return True
-    if len(toks) == 1:
-        tok = toks[0]
-        if any(_is_dense_script_char(c) for c in tok):
-            return False
-        if len(tok) <= 2 and not any(sym in stripped for sym in ("?", "!", "$", "%")):
-            return True
-    return False
+    return len(toks) == 1 and len(toks[0]) <= 2 and not any(_is_dense_script_char(c) for c in toks[0])
 
 
 def _normalize_source_label(source: str | None, category: str = "") -> str:
-    raw = str(_unquote(source, "")).strip().lower().replace("_", "-")
-    if raw in ("user-stated", "inferred", "correction"):
-        return raw
-    cat = str(_unquote(category, "")).strip().lower()
-    if "correction" in cat:
-        return "correction"
-    if cat in ("inferred", "auto"):
-        return "inferred"
-    return "user-stated"
+    s = str(source or "").strip().lower()
+    if s in ("user-stated", "correction", "manual", "profile", "migrated"):
+        return s
+    return "profile" if category == "identity" else "user-stated"
 
 
 def _default_confidence(source: str) -> float:
-    return {"correction": 1.0, "user-stated": 0.95, "inferred": 0.75}.get(source, 0.95)
+    return 1.0 if source in ("manual", "correction") else 0.95
 
 
 def _match_metadata_filter(meta: dict[str, Any], flt: dict[str, Any] | None) -> bool:
     if not flt:
         return True
     for key, expected in flt.items():
-        if key not in meta:
-            return False
-        actual = meta[key]
-        if key == "filepath" and isinstance(actual, str) and isinstance(expected, str):
-            if _canonical_path(actual) != _canonical_path(expected):
+        actual = meta.get(key)
+        if key == "filepath" and actual and expected:
+            if _canonical_path(str(actual)) != _canonical_path(str(expected)):
                 return False
-        elif key == "filename" and isinstance(actual, str) and isinstance(expected, str):
-            if actual.strip().lower() != expected.strip().lower():
+        elif isinstance(expected, str):
+            if str(actual or "").strip().lower() != expected.strip().lower():
                 return False
         elif actual != expected:
             return False
@@ -524,40 +535,40 @@ def _default_settings() -> dict[str, Any]:
 def _default_profile() -> dict[str, Any]:
     return {
         "identity": {"name": "", "role": ""},
+        "preferences": {"favorite_city": ""},
+        "stats": {"total_turns": 0, "last_active": ""},
         "ui_settings": {},
-        "preferences": {},
-        "stats": {"total_interactions": 0, "last_active": None},
-        "recent_conversations": [],
     }
 
 
 def _default_active_state() -> dict[str, Any]:
     return {
+        "active_app": None,
         "current_media": None,
-        "active_app": {"name": "", "timestamp": None},
-        "last_search": {"query": "", "timestamp": None},
-        "active_subject": {"name": "", "category": "", "timestamp": None},
-        "active_file": {"path": "", "name": "", "timestamp": None},
+        "last_link": None,
+        "active_file": None,
+        "updated_at": {},
     }
 
 
 # ═══════════════════════════════════════════════════════════════
-#  1. Clean Single-File Memvid Capsule Wrapper
+#  1. Lossless Thread-Safe Memvid Capsule Wrapper
 # ═══════════════════════════════════════════════════════════════
 
 class MemvidCapsule:
     """
-    Minimal, thread-safe wrapper around a single Memvid (.mv2) file.
-    Directly exposes Memvid's native put / commit / find / timeline / frame / remove / compact.
+    Thread-safe wrapper around a single Memvid (.mv2) file.
+    Fixes `memvid_sdk`'s empty `frame()['text']` behavior by persisting
+    `raw_text` in metadata for small critical records and reconstructing
+    structured memory frames during `iter_frames()` and compaction.
     """
 
     def __init__(self, path: str, *, is_docs: bool = False):
         self.path = path
-        self.is_docs = is_docs
+        self._is_docs = is_docs
         self._lock = threading.RLock()
         self._mv: memvid_sdk.Memvid | None = None
         self._init_error: Exception | None = None
-        self._last_temp_cleanup: float = 0.0
 
     @property
     def is_open(self) -> bool:
@@ -568,26 +579,24 @@ class MemvidCapsule:
         return self._init_error
 
     def _clear_doc_hashes(self) -> None:
-        if not self.is_docs:
+        if not self._is_docs:
             return
         try:
-            from amigo.core import rag_indexer
-            for attr in ("FILE_HASHES_PATH", "FAILED_FILES_PATH"):
-                p = getattr(rag_indexer, attr, None)
-                if p and os.path.exists(p):
-                    os.remove(p)
-        except Exception:
+            p = os.path.join(os.path.dirname(self.path), "file_hashes.json")
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
             pass
 
     def cleanup_temps(self, max_age_seconds: float = 300.0) -> int:
+        parent = os.path.dirname(self.path)
+        base = os.path.basename(self.path)
+        if not parent or not os.path.isdir(parent):
+            return 0
+        now = time.time()
         removed = 0
         try:
-            parent_dir = os.path.dirname(os.path.abspath(self.path))
-            if not os.path.isdir(parent_dir):
-                return 0
-            base = os.path.basename(self.path)
-            now = time.time()
-            for entry in os.scandir(parent_dir):
+            for entry in os.scandir(parent):
                 if not entry.is_file():
                     continue
                 if not (entry.name.startswith(f".{base}.") or entry.name.startswith(f"{base}.compact.")):
@@ -598,8 +607,7 @@ class MemvidCapsule:
                         removed += 1
                 except OSError:
                     pass
-            self._last_temp_cleanup = now
-        except Exception:
+        except OSError:
             pass
         return removed
 
@@ -607,58 +615,49 @@ class MemvidCapsule:
         with self._lock:
             if self._mv is not None:
                 return self._mv
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            self.cleanup_temps(max_age_seconds=300.0)
             try:
-                os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-                self.cleanup_temps(max_age_seconds=300.0)
                 if os.path.exists(self.path) and os.path.getsize(self.path) > 0:
-                    mv = None
-                    for attempt in range(4):
-                        try:
-                            mv = memvid_sdk.use("basic", self.path, enable_lex=True)
-                            break
-                        except Exception as err:
-                            if attempt < 3:
-                                time.sleep(0.15 * (attempt + 1))
-                                continue
-                            backup = f"{self.path}.corrupt.{int(time.time())}"
-                            logger.warning("[Memvid] Open failed (%s); backing up to %s", err, backup)
-                            os.replace(self.path, backup)
-                            self._clear_doc_hashes()
-                            mv = memvid_sdk.create(self.path, enable_lex=True)
+                    self._mv = memvid_sdk.use("basic", self.path, enable_lex=True)
                 else:
-                    self._clear_doc_hashes()
-                    mv = memvid_sdk.create(self.path, enable_lex=True)
-
-                self._mv = mv
+                    self._mv = memvid_sdk.create(self.path, enable_lex=True)
                 self._init_error = None
-                return mv
+                return self._mv
             except Exception as exc:
                 self._init_error = exc
-                logger.error("[Memvid] Initialization error (%s): %s", self.path, exc)
-                raise
+                logger.warning("[Memvid] Reopening fresh capsule %s after error: %s", os.path.basename(self.path), exc)
+                try:
+                    if os.path.exists(self.path):
+                        os.replace(self.path, f"{self.path}.corrupt.{int(time.time())}")
+                    self._mv = memvid_sdk.create(self.path, enable_lex=True)
+                    self._init_error = None
+                    self._clear_doc_hashes()
+                    return self._mv
+                except Exception as exc2:
+                    self._init_error = exc2
+                    raise RAGEngineError(f"Failed to open Memvid capsule {self.path}", exc2) from exc2
 
     def close(self) -> None:
         with self._lock:
             mv = self._mv
             self._mv = None
-            if mv is not None:
-                for fn_name in ("seal", "close"):
-                    fn = getattr(mv, fn_name, None)
-                    if callable(fn):
-                        try:
-                            fn()
-                            break
-                        except Exception:
-                            pass
+            if mv is None:
+                return
+            for fn_name in ("seal", "close"):
+                fn = getattr(mv, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        break
+                    except Exception:
+                        pass
 
     def _commit_unlocked(self, mv: memvid_sdk.Memvid) -> None:
         try:
             mv.commit()
-            if time.time() - self._last_temp_cleanup >= 300.0:
-                self.cleanup_temps(max_age_seconds=300.0)
         except Exception as exc:
-            self.cleanup_temps(max_age_seconds=5.0)
-            logger.debug("[Memvid] Commit note: %s", exc)
+            logger.debug("[Memvid] commit warning (%s): %s", os.path.basename(self.path), exc)
 
     def commit(self) -> None:
         with self._lock:
@@ -667,41 +666,40 @@ class MemvidCapsule:
 
     def put(
         self,
+        *,
         title: str,
         text: str,
-        tags: list[str],
+        tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
-        *,
         do_commit: bool = True,
-    ) -> str | None:
-        enc_meta = _encode_metadata(metadata)
-        for attempt in range(3):
-            mv = self.open()
-            with self._lock:
-                try:
-                    fid = mv.put(title=title, text=text, tags=tags, metadata=enc_meta)
-                    if do_commit:
-                        self._commit_unlocked(mv)
-                    return str(fid)
-                except Exception as exc:
-                    msg = str(exc).lower()
-                    if any(k in msg for k in ("unavailable", "access is denied", "os error 5", "locked", "sharing")) and attempt < 2:
-                        self.close()
-                        time.sleep(0.12 * (attempt + 1))
-                        continue
-                    logger.error("[Memvid] put error (%s): %s", os.path.basename(self.path), exc)
-                    return None
-        return None
+        persist_raw_text: bool = False,
+    ) -> str:
+        clean_text = (text or "").strip()
+        meta = dict(metadata or {})
+        if persist_raw_text and clean_text and _META_RAW_TEXT not in meta:
+            meta[_META_RAW_TEXT] = clean_text
+        mv = self.open()
+        with self._lock:
+            res = mv.put(
+                title=title or "Record",
+                text=clean_text,
+                tags=list(tags or []),
+                metadata=_encode_metadata(meta),
+            )
+            if do_commit:
+                self._commit_unlocked(mv)
+        if isinstance(res, dict):
+            return str(res.get("frame_id") or res.get("id") or "")
+        return str(res) if res is not None else ""
 
     def remove(self, frame_id: int | str, *, do_commit: bool = True) -> bool:
         if frame_id is None or str(frame_id).strip() == "":
             return False
         mv = self.open()
-        candidates: list[Any] = [frame_id]
-        if isinstance(frame_id, str) and frame_id.isdigit():
-            candidates.insert(0, int(frame_id))
+        raw_str = str(frame_id).strip()
+        cands: list[Any] = [int(raw_str), raw_str] if raw_str.isdigit() else [raw_str]
         with self._lock:
-            for cand in candidates:
+            for cand in cands:
                 try:
                     mv.remove(cand)
                     if do_commit:
@@ -724,7 +722,7 @@ class MemvidCapsule:
             return 10000
 
     def iter_frames(self) -> list[dict[str, Any]]:
-        """Read all non-deleted frames in chronological order via Memvid's native timeline()."""
+        """Read all non-deleted frames chronologically with reliable full text recovery."""
         mv = self.open()
         out: list[dict[str, Any]] = []
         with self._lock:
@@ -745,12 +743,13 @@ class MemvidCapsule:
                     continue
                 tags = list(_field(fd, "tags") or _field(item, "tags") or [])
                 meta = _decode_metadata(_field(fd, "extra_metadata") or _field(fd, "metadata"))
+                text = _reconstruct_frame_text(meta, str(_field(fd, "text") or ""))
                 out.append(
                     {
                         "frame_id": str(fid) if fid is not None else "",
                         "uri": str(uri),
                         "title": str(_field(fd, "title") or _field(item, "title") or ""),
-                        "text": str(_field(fd, "text") or ""),
+                        "text": text,
                         "tags": tags,
                         "metadata": meta,
                         "created_at": str(_field(fd, "created_at") or _field(item, "created_at") or ""),
@@ -759,7 +758,7 @@ class MemvidCapsule:
         return out
 
     def find(self, query_str: str, k: int = 20) -> list[dict[str, Any]]:
-        """Run native Memvid Rust Tantivy search and return hydrated full frames."""
+        """Run native Memvid Rust Tantivy search and return hydrated frames."""
         if not query_str or not query_str.strip():
             return []
         try:
@@ -771,13 +770,12 @@ class MemvidCapsule:
         seen_uris: set[str] = set()
         with self._lock:
             try:
-                res = mv.find(query_str, k=k)
+                raw_res = mv.find(query_str, k=max(1, k))
             except Exception as exc:
-                logger.debug("[Memvid] find(%r) note: %s", query_str, exc)
+                logger.debug("[Memvid] find(%r) error: %s", query_str[:60], exc)
                 return []
-
-            raw_hits = _field(res, "hits", []) or []
-            for hit in raw_hits:
+            raw_hits = _field(raw_res, "hits", []) if isinstance(raw_res, dict) else (raw_res or [])
+            for hit in raw_hits or []:
                 if _is_frame_deleted(hit):
                     continue
                 uri = str(_field(hit, "uri") or "")
@@ -785,7 +783,6 @@ class MemvidCapsule:
                     continue
                 if uri:
                     seen_uris.add(uri)
-
                 fd = None
                 if uri:
                     try:
@@ -794,21 +791,18 @@ class MemvidCapsule:
                         fd = None
                 if fd is not None and _is_frame_deleted(fd):
                     continue
-
                 tags = list(set(_field(hit, "tags") or []) | set(_field(fd, "tags") or [] if fd else []))
                 meta = {
                     **_decode_metadata(_field(hit, "extra_metadata") or _field(hit, "metadata")),
                     **(_decode_metadata(_field(fd, "extra_metadata") or _field(fd, "metadata")) if fd else {}),
                 }
-                text = str(
+                raw_text = (
                     (_field(fd, "text") if fd else None)
-                    or _field(hit, "text")
-                    or _field(hit, "snippet")
-                    or ""
-                ).strip()
+                    or _strip_memvid_trailer(str(_field(hit, "text") or _field(hit, "snippet") or ""))
+                )
+                text = _reconstruct_frame_text(meta, str(raw_text or ""))
                 if not text:
                     continue
-
                 results.append(
                     {
                         "uri": uri,
@@ -834,22 +828,17 @@ class MemvidCapsule:
     ) -> int:
         """
         Remove frames matching `predicate`.
-        When `compact=True`, rebuilds the .mv2 cleanly without matching frames so
-        Rust Tantivy retains zero deleted frames.
+        When `compact=True`, rebuilds the `.mv2` cleanly without matching frames
+        so zero deleted raw bytes remain on disk, preserving full text for kept frames.
         """
         with self._lock:
             frames = self.iter_frames()
             if not frames:
                 return 0
-
             kept: list[dict[str, Any]] = []
             to_drop: list[dict[str, Any]] = []
             for f in frames:
-                if predicate(f):
-                    to_drop.append(f)
-                else:
-                    kept.append(f)
-
+                (to_drop if predicate(f) else kept).append(f)
             if not to_drop:
                 return 0
 
@@ -868,11 +857,22 @@ class MemvidCapsule:
             try:
                 new_mv = memvid_sdk.create(tmp_path, enable_lex=True)
                 for f in kept:
+                    meta = dict(f["metadata"] or {})
+                    txt = f["text"]
+                    tags = list(f["tags"] or [])
+                    if not txt and self._is_docs:
+                        # Best-effort recovery from Tantivy when frame() lacked text
+                        q = _build_tantivy_query(f["title"] or "", max_terms=6)
+                        if q:
+                            for hit in self.find(q, k=5):
+                                if hit.get("uri") == f["uri"]:
+                                    txt = hit.get("text") or ""
+                                    break
                     new_mv.put(
                         title=f["title"] or "Record",
-                        text=f["text"],
-                        tags=f["tags"],
-                        metadata=_encode_metadata(f["metadata"]),
+                        text=txt,
+                        tags=tags,
+                        metadata=_encode_metadata(meta),
                     )
                 new_mv.commit()
                 for fn_name in ("seal", "close"):
@@ -927,419 +927,252 @@ class MemvidCapsule:
             except OSError:
                 pass
             self._clear_doc_hashes()
-            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
             self._mv = memvid_sdk.create(self.path, enable_lex=True)
             self._init_error = None
 
 
 # ═══════════════════════════════════════════════════════════════
-#  2. Document Extractor, Optional Local OCR & Chunker
+#  2. Document Extraction & Structure-Aware Chunking
 # ═══════════════════════════════════════════════════════════════
 
 class DocumentProcessor:
-    """Extracts text/tables from local files (PDF/DOCX/XLSX/CSV/PPTX/TXT/MD) with optional local OCR."""
+    """Lightweight extractor & overlapping chunker for local documents."""
 
     def __init__(self, cfg: EngineConfig):
-        self._cfg = cfg
-        self._ocr_lock = threading.Lock()
+        self.cfg = cfg
         self._ocr_checked = False
         self._ocr_backend: str | None = None
-        self._rapidocr_instance: Any = None
-        self._ocr_warned = False
 
     def _detect_ocr_backend(self) -> str | None:
-        with self._ocr_lock:
-            if self._ocr_checked:
-                return self._ocr_backend
-            self._ocr_checked = True
-            has_renderer = False
-            for mod in ("pypdfium2", "pdf2image"):
-                try:
-                    __import__(mod)
-                    has_renderer = True
-                    break
-                except Exception:
-                    continue
-            if not has_renderer:
-                return None
-
-            for mod_name in ("rapidocr", "rapidocr_onnxruntime"):
-                try:
-                    mod = __import__(mod_name, fromlist=["RapidOCR"])
-                    self._rapidocr_instance = getattr(mod, "RapidOCR")()
-                    self._ocr_backend = mod_name
-                    return self._ocr_backend
-                except Exception:
-                    continue
-
-            try:
-                import pytesseract  # type: ignore
-                pytesseract.get_tesseract_version()
-                self._ocr_backend = "pytesseract"
-                return self._ocr_backend
-            except Exception:
-                return None
+        if self._ocr_checked:
+            return self._ocr_backend
+        self._ocr_checked = True
+        try:
+            import winocr  # noqa: F401
+            self._ocr_backend = "winocr"
+            return self._ocr_backend
+        except Exception:
+            pass
+        try:
+            import pytesseract  # noqa: F401
+            self._ocr_backend = "tesseract"
+            return self._ocr_backend
+        except Exception:
+            pass
+        self._ocr_backend = None
+        return None
 
     def is_ocr_available(self) -> bool:
         return self._detect_ocr_backend() is not None
 
-    def _ocr_pil_image(self, image: Any) -> str:
+    def _ocr_pdf(self, filepath: str) -> str:
         backend = self._detect_ocr_backend()
         if not backend:
             return ""
         try:
-            if backend in ("rapidocr", "rapidocr_onnxruntime") and self._rapidocr_instance is not None:
-                import numpy as np  # type: ignore
-                raw_res = self._rapidocr_instance(np.array(image.convert("RGB")))
-                if hasattr(raw_res, "txts") and raw_res.txts:
-                    return "\n".join(str(t).strip() for t in raw_res.txts if str(t).strip())
-                res = raw_res[0] if isinstance(raw_res, tuple) and raw_res else raw_res
-                if not res:
-                    return ""
-                return "\n".join(str(line[1]).strip() for line in res if len(line) >= 2 and str(line[1]).strip())
-            if backend == "pytesseract":
-                import pytesseract  # type: ignore
-                return str(pytesseract.image_to_string(image) or "").strip()
-        except Exception as exc:
-            logger.debug("[Docs] OCR image note: %s", exc)
-        return ""
-
-    def _ocr_pdf(self, filepath: str) -> str:
-        if not self._detect_ocr_backend():
-            if not self._ocr_warned:
-                self._ocr_warned = True
-                logger.warning("[Docs] Scanned PDF detected (%s) and no local OCR backend is installed.", os.path.basename(filepath))
+            import pypdfium2 as pdfium
+        except Exception:
             return ""
-
-        pages_text: list[str] = []
-        max_pages = self._cfg.ocr_max_pages
+        parts: list[str] = []
         try:
-            try:
-                import pypdfium2 as pdfium  # type: ignore
-                doc = pdfium.PdfDocument(filepath)
-                try:
-                    for idx in range(min(len(doc), max_pages)):
-                        page = doc[idx]
-                        try:
-                            txt = self._ocr_pil_image(page.render(scale=2.2).to_pil())
-                            if txt:
-                                pages_text.append(txt)
-                        finally:
-                            page.close()
-                finally:
-                    doc.close()
-                return "\n\n".join(pages_text)
-            except ImportError:
-                pass
-
-            try:
-                from pdf2image import convert_from_path  # type: ignore
-                for img in convert_from_path(filepath, dpi=200, first_page=1, last_page=max_pages):
-                    txt = self._ocr_pil_image(img)
-                    if txt:
-                        pages_text.append(txt)
-            except ImportError:
-                pass
+            pdf = pdfium.PdfDocument(filepath)
+            n_pages = min(len(pdf), self.cfg.ocr_max_pages)
+            for idx in range(n_pages):
+                img = pdf[idx].render(scale=2.0).to_pil()
+                if backend == "tesseract":
+                    import pytesseract
+                    txt = str(pytesseract.image_to_string(img) or "").strip()
+                else:
+                    import asyncio
+                    import winocr
+                    res = asyncio.run(winocr.recognize_pil(img, "en"))
+                    txt = str(getattr(res, "text", "") or "").strip()
+                if txt:
+                    parts.append(txt)
         except Exception as exc:
-            logger.debug("[Docs] PDF OCR note (%s): %s", filepath, exc)
-        return "\n\n".join(pages_text)
+            logger.debug("[OCR] Failed on %s: %s", filepath, exc)
+        return "\n\n".join(parts)
 
     @staticmethod
     def _markdown_table(rows: list[list[Any]]) -> str:
-        clean_rows: list[list[str]] = []
-        width = 0
-        for row in rows:
-            cells = [
-                str(c or "").strip().replace("\r\n", " ").replace("\n", " ").replace("|", "\\|")
-                for c in row
-            ]
-            if any(cells):
-                clean_rows.append(cells)
-                width = max(width, len(cells))
-        if not clean_rows or width == 0:
+        clean = [[str(c or "").replace("\n", " ").strip() for c in r] for r in rows if any(str(c or "").strip() for c in r)]
+        if not clean:
             return ""
-        for r in clean_rows:
-            if len(r) < width:
-                r.extend([""] * (width - len(r)))
-        lines = ["| " + " | ".join(clean_rows[0]) + " |", "| " + " | ".join(["---"] * width) + " |"]
-        lines.extend("| " + " | ".join(r) + " |" for r in clean_rows[1:])
+        header = clean[0]
+        lines = ["| " + " | ".join(header) + " |", "| " + " | ".join("---" for _ in header) + " |"]
+        for r in clean[1:]:
+            lines.append("| " + " | ".join(r) + " |")
         return "\n".join(lines)
 
-    @staticmethod
-    def _non_ws_len(text: str) -> int:
-        return sum(1 for ch in (text or "") if not ch.isspace())
-
     def extract(self, filepath: str) -> str:
-        if not filepath or not os.path.exists(filepath):
-            return ""
-        ext = os.path.splitext(filepath)[1].lower()
-        if ext not in self._cfg.supported_extensions:
+        if not filepath or not os.path.isfile(filepath):
             return ""
         try:
+            size = os.path.getsize(filepath)
+            if size <= 0 or size > self.cfg.max_file_size:
+                return ""
+        except OSError:
+            return ""
+
+        ext = os.path.splitext(filepath)[1].lower()
+        try:
+            if ext in (".txt", ".md"):
+                with open(filepath, "r", encoding="utf-8", errors="replace") as fp:
+                    return fp.read().strip()
+            if ext == ".csv":
+                return self._extract_csv(filepath)
             if ext == ".pdf":
                 return self._extract_pdf(filepath)
             if ext == ".docx":
                 return self._extract_docx(filepath)
             if ext == ".xlsx":
                 return self._extract_xlsx(filepath)
-            if ext == ".csv":
-                return self._extract_csv(filepath)
             if ext == ".pptx":
                 return self._extract_pptx(filepath)
-            if ext in (".png", ".jpg", ".jpeg", ".bmp", ".tiff", ".webp"):
-                from PIL import Image  # type: ignore
-                with Image.open(filepath) as img:
-                    return self._ocr_pil_image(img)
-            with open(filepath, "r", encoding="utf-8", errors="ignore") as fh:
-                return fh.read(self._cfg.max_file_size)
         except Exception as exc:
-            logger.debug("[Docs] Extraction error (%s): %s", filepath, exc)
-            return ""
+            logger.debug("[Docs] Extraction failed for %s: %s", filepath, exc)
+        return ""
 
     def _extract_csv(self, filepath: str) -> str:
         rows: list[list[Any]] = []
-        with open(filepath, "r", encoding="utf-8", errors="ignore", newline="") as fh:
-            for row in csv.reader(fh):
-                if any(c.strip() for c in row):
-                    rows.append(row)
-                    if len(rows) >= self._cfg.table_max_rows:
-                        break
+        with open(filepath, "r", encoding="utf-8", errors="replace", newline="") as fp:
+            for i, row in enumerate(csv.reader(fp)):
+                if i >= self.cfg.table_max_rows:
+                    break
+                rows.append(row)
         return self._markdown_table(rows)
 
     def _extract_pdf(self, filepath: str) -> str:
-        extracted = ""
+        parts: list[str] = []
         try:
-            import pdfplumber
-
-            pages: list[str] = []
-            with pdfplumber.open(filepath) as pdf:
-                for page in pdf.pages:
-                    full_raw = page.extract_text(x_tolerance=2, y_tolerance=2) or ""
-                    full_clean = _RX_PDF_GLUE.sub(r"\1 \2", _RX_PDF_WRAP.sub(" ", full_raw)).strip()
-
-                    tables_md: list[str] = []
-                    boxes: list[tuple[float, float, float, float]] = []
-                    try:
-                        for tbl in page.find_tables():
-                            raw_rows = tbl.extract() or []
-                            non_empty = [r for r in raw_rows if r and any(str(c or "").strip() for c in r)]
-                            max_cols = max((sum(1 for c in r if str(c or "").strip()) for r in non_empty), default=0)
-                            if len(non_empty) >= 2 and max_cols >= 2:
-                                md = self._markdown_table(non_empty)
-                                if self._non_ws_len(md) >= 15:
-                                    boxes.append(tbl.bbox)
-                                    tables_md.append(md)
-                    except Exception:
-                        pass
-
-                    blocks: list[str] = []
-                    if boxes:
-                        non_table = page.filter(
-                            lambda obj: not any(
-                                not (
-                                    obj.get("x1", 0) < b[0]
-                                    or obj.get("x0", 0) > b[2]
-                                    or obj.get("bottom", 0) < b[1]
-                                    or obj.get("top", 0) > b[3]
-                                )
-                                for b in boxes
-                            )
-                        )
-                        nt_raw = non_table.extract_text(x_tolerance=2, y_tolerance=2) or ""
-                        nt_clean = _RX_PDF_GLUE.sub(r"\1 \2", _RX_PDF_WRAP.sub(" ", nt_raw)).strip()
-                        combined_tables = "\n\n".join(tables_md)
-                        if self._non_ws_len(nt_clean) + self._non_ws_len(combined_tables) < int(self._non_ws_len(full_clean) * 0.85):
-                            if full_clean:
-                                blocks.append(full_clean)
-                        else:
-                            if nt_clean:
-                                blocks.append(nt_clean)
-                            blocks.extend(tables_md)
-                    elif full_clean:
-                        blocks.append(full_clean)
-
-                    if blocks:
-                        pages.append("\n\n".join(blocks))
-            extracted = "\n\n".join(pages)
+            import pypdf
+            reader = pypdf.PdfReader(filepath)
+            for page in reader.pages:
+                t = (page.extract_text() or "").strip()
+                if t:
+                    parts.append(t)
         except Exception:
-            extracted = ""
-
-        if self._non_ws_len(extracted) < 30:
+            pass
+        text = "\n\n".join(parts).strip()
+        if len(_RX_SPACE.sub("", text)) < 40:
             try:
-                from pypdf import PdfReader
-
-                out = []
-                for page in PdfReader(filepath).pages:
-                    cleaned = _RX_PDF_GLUE.sub(r"\1 \2", _RX_PDF_WRAP.sub(" ", page.extract_text() or "")).strip()
-                    if cleaned:
-                        out.append(cleaned)
-                pypdf_txt = "\n\n".join(out)
-                if self._non_ws_len(pypdf_txt) > self._non_ws_len(extracted):
-                    extracted = pypdf_txt
+                import pdfplumber
+                with pdfplumber.open(filepath) as pdf:
+                    p_parts = [(p.extract_text() or "").strip() for p in pdf.pages]
+                alt = "\n\n".join(p for p in p_parts if p).strip()
+                if len(alt) > len(text):
+                    text = alt
             except Exception:
                 pass
-
-        if self._non_ws_len(extracted) < 30:
-            ocr_txt = self._ocr_pdf(filepath)
-            if self._non_ws_len(ocr_txt) > self._non_ws_len(extracted):
-                extracted = ocr_txt
-
-        return extracted
+        if len(_RX_SPACE.sub("", text)) < 40:
+            ocr = self._ocr_pdf(filepath)
+            if len(ocr) > len(text):
+                text = ocr
+        return text
 
     def _extract_docx(self, filepath: str) -> str:
         import docx
-
-        doc = docx.Document(filepath)
-        parts: list[str] = []
-        for para in doc.paragraphs:
-            txt = para.text.strip()
-            if not txt:
-                continue
-            parts.append(f"## {txt}" if para.style and para.style.name.startswith("Heading") else txt)
-        for tbl in doc.tables:
-            md = self._markdown_table([[cell.text for cell in row.cells] for row in tbl.rows])
-            if md:
-                parts.append(md)
+        d = docx.Document(filepath)
+        parts = [p.text.strip() for p in d.paragraphs if p.text and p.text.strip()]
+        for table in d.tables:
+            rows = [[c.text for c in r.cells] for r in table.rows]
+            tbl = self._markdown_table(rows)
+            if tbl:
+                parts.append(tbl)
         return "\n\n".join(parts)
 
     def _extract_xlsx(self, filepath: str) -> str:
         import openpyxl
-
         wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+        parts: list[str] = []
         try:
-            sheets: list[str] = []
-            for ws in wb.worksheets:
+            for name in wb.sheetnames:
+                ws = wb[name]
                 rows: list[list[Any]] = []
-                for row in ws.iter_rows(values_only=True):
-                    if any(v is not None and str(v).strip() for v in row):
-                        rows.append(["" if v is None else v for v in row])
-                        if len(rows) >= self._cfg.table_max_rows:
-                            break
-                md = self._markdown_table(rows)
-                if md:
-                    sheets.append(f"## Sheet: {ws.title}\n\n{md}")
-            return "\n\n".join(sheets)
+                for i, row in enumerate(ws.iter_rows(values_only=True)):
+                    if i >= self.cfg.table_max_rows:
+                        break
+                    rows.append(list(row))
+                tbl = self._markdown_table(rows)
+                if tbl:
+                    parts.append(f"## Sheet: {name}\n{tbl}")
         finally:
             wb.close()
+        return "\n\n".join(parts)
 
     def _extract_pptx(self, filepath: str) -> str:
         from pptx import Presentation
-
-        slides: list[str] = []
-        for idx, slide in enumerate(Presentation(filepath).slides, start=1):
-            lines = [f"## Slide {idx}"]
+        prs = Presentation(filepath)
+        parts: list[str] = []
+        for idx, slide in enumerate(prs.slides, start=1):
+            lines = []
             for shape in slide.shapes:
-                if shape.has_text_frame:
-                    lines.extend(p.text.strip() for p in shape.text_frame.paragraphs if p.text.strip())
-                elif shape.has_table:
-                    md = self._markdown_table([[c.text for c in r.cells] for r in shape.table.rows])
-                    if md:
-                        lines.append(md)
-            if len(lines) > 1:
-                slides.append("\n".join(lines))
-        return "\n\n".join(slides)
+                if getattr(shape, "has_text_frame", False):
+                    t = (shape.text_frame.text or "").strip()
+                    if t:
+                        lines.append(t)
+            if lines:
+                parts.append(f"Slide {idx}:\n" + "\n".join(lines))
+        return "\n\n".join(parts)
 
-    @staticmethod
     def chunk(
+        self,
         text: str,
-        chunk_size: int = CHUNK_SIZE,
-        overlap: int = CHUNK_OVERLAP,
+        chunk_size: int | None = None,
+        overlap: int | None = None,
         document_title: str = "",
     ) -> list[str]:
-        if not text or len(text.strip()) < 12:
+        clean = (text or "").strip()
+        if not clean:
             return []
-        headers = list(_RX_MD_HEADER.finditer(text))
-        sections: list[tuple[str, str]] = []
-        if not headers:
-            sections.append(("", text))
-        else:
-            if headers[0].start() > 0:
-                sections.append(("", text[: headers[0].start()].strip()))
-            for i, match in enumerate(headers):
-                end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
-                sections.append((match.group(2).strip(), text[match.end() : end].strip()))
-
+        size = max(200, chunk_size or self.cfg.chunk_size)
+        ov = max(0, min(overlap if overlap is not None else self.cfg.chunk_overlap, size // 2))
+        paras = [p.strip() for p in _RX_PARA_BREAK.split(clean) if p.strip()]
         chunks: list[str] = []
-        for heading, body in sections:
-            if not body:
-                continue
-            prefix = f"[{' > '.join(filter(None, [document_title, heading]))}]\n" if (document_title or heading) else ""
-            budget = max(120, chunk_size - len(prefix))
-            buf: list[str] = []
-            buf_len = 0
+        buf = ""
 
-            def _emit(keep_overlap: bool) -> None:
-                nonlocal buf, buf_len
-                if not buf:
-                    return
-                merged = " ".join(buf).strip()
-                if merged:
-                    chunks.append((prefix + merged).strip())
-                if keep_overlap and overlap > 0:
-                    carry: list[str] = []
-                    carry_len = 0
-                    for sent in reversed(buf):
-                        if carry_len + len(sent) + 1 <= overlap:
-                            carry.insert(0, sent)
-                            carry_len += len(sent) + 1
-                        else:
-                            break
-                    buf, buf_len = carry, carry_len
-                else:
-                    buf, buf_len = [], 0
+        def _flush() -> None:
+            nonlocal buf
+            if buf.strip():
+                prefix = f"{document_title}\n" if document_title and not buf.startswith(document_title) else ""
+                chunks.append((prefix + buf.strip()).strip())
+            buf = buf[-ov:].strip() if ov > 0 and len(buf) > ov else ""
 
-            for para in _RX_PARA_BREAK.split(body):
-                p = para.strip()
-                if not p:
-                    continue
-                lines = [ln.strip() for ln in p.splitlines() if ln.strip()]
-                if len(lines) >= 2 and lines[0].startswith("|") and lines[0].endswith("|"):
-                    _emit(keep_overlap=False)
-                    tbl_hdr = "\n".join(lines[:2]) + "\n"
-                    acc: list[str] = []
-                    for row in lines[2:]:
-                        if len(prefix + tbl_hdr + "\n".join(acc + [row])) > chunk_size and acc:
-                            chunks.append((prefix + tbl_hdr + "\n".join(acc)).strip())
-                            acc = [row]
-                        else:
-                            acc.append(row)
-                    if acc:
-                        chunks.append((prefix + tbl_hdr + "\n".join(acc)).strip())
-                    continue
-
-                flat = _RX_SPACE.sub(" ", p)
-                for sent in (s.strip() for s in _RX_SENT_BREAK.split(flat) if s.strip()):
-                    if len(sent) > budget:
-                        _emit(keep_overlap=False)
-                        step = max(60, budget - overlap)
-                        for pos in range(0, len(sent), step):
-                            piece = sent[pos : pos + budget].strip()
-                            if len(piece) > 12:
-                                chunks.append((prefix + piece).strip())
+        for p in paras:
+            if len(p) > size:
+                for sent in _RX_SENT_BREAK.split(p):
+                    s = sent.strip()
+                    if not s:
                         continue
-                    if buf_len + len(sent) + 1 <= budget:
-                        buf.append(sent)
-                        buf_len += len(sent) + 1
+                    if len(buf) + len(s) + 1 > size and buf:
+                        _flush()
+                    if len(s) > size:
+                        step = max(1, size - ov)
+                        for i in range(0, len(s), step):
+                            piece = s[i : i + size].strip()
+                            if piece:
+                                prefix = f"{document_title}\n" if document_title else ""
+                                chunks.append((prefix + piece).strip())
+                        buf = ""
                     else:
-                        _emit(keep_overlap=True)
-                        buf.append(sent)
-                        buf_len += len(sent) + 1
-            _emit(keep_overlap=False)
+                        buf = f"{buf} {s}".strip() if buf else s
+            else:
+                if len(buf) + len(p) + 2 > size and buf:
+                    _flush()
+                buf = f"{buf}\n\n{p}".strip() if buf else p
 
-        return [c for c in chunks if len(c) >= 12]
+        if buf.strip():
+            prefix = f"{document_title}\n" if document_title and not buf.startswith(document_title) else ""
+            chunks.append((prefix + buf.strip()).strip())
+        return chunks
 
 
 # ═══════════════════════════════════════════════════════════════
-#  3. Simplified Pure-Memvid Engine (2 Files: Memory + Docs)
+#  3. Unified Memory & Document Engine
 # ═══════════════════════════════════════════════════════════════
 
 class AmigoMemoryEngine:
-    """
-    Two-capsule Memvid engine:
-    - `self.memory_mv` (`amigo_memory.mv2`): conversations, user facts, profile/settings, rolling summary, emails/calendar.
-    - `self.docs_mv` (`amigo_docs.mv2`): local documents only.
-    - Ephemeral live PC `active_state` stays purely in RAM.
-    """
+    """Central engine coordinating Memvid capsules, caching, search, and consolidation."""
 
     def __init__(self, cfg: EngineConfig):
         self.cfg = cfg
@@ -1349,64 +1182,75 @@ class AmigoMemoryEngine:
 
         self._lock = threading.RLock()
         self._hydrated = False
-        self._initialized = False
-        self._shutdown = False
+        self._state_version = 0
+        self._profile_version = 0
 
-        # In-RAM view hydrated directly from amigo_memory.mv2
         self._settings: dict[str, Any] = _default_settings()
         self._profile: dict[str, Any] = _default_profile()
-        self._profile_frame_id: str = ""
-        self._profile_rev: int = 0
-        self._facts: dict[str, dict[str, Any]] = {}
-        self._turns: list[dict[str, Any]] = []
-        self._turn_counter: int = 0
-        self._session_summary: str = ""
-        self._summary_frame_id: str = ""
-        self._summary_rev: int = 0
-        self._summarized_up_to_seq: int = 0
+        self._profile_frame_id = ""
+        self._profile_rev = 0
 
-        # Ephemeral live PC state (RAM only — never written to disk)
-        self._active_state: dict[str, Any] = _default_active_state()
-        self._profile_version: int = 0
-        self._state_version: int = 0
-
-        # Background executor & LLM consolidation worker
-        self._exec_lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=cfg.executor_workers, thread_name_prefix="AmigoMem")
-        self._llm_fn_lock = threading.Lock()
-        self._memory_llm_fn: Callable[..., str] | None = None
-
-        self._consolidation_q: queue.Queue[tuple[int, str] | None] = queue.Queue(maxsize=64)
-        self._consolidation_lock = threading.Lock()
-        self._consolidation_started = False
-        self._consolidation_thread: threading.Thread | None = None
-        self._clear_generation: int = 0
+        self._session_summary = ""
+        self._summary_frame_id = ""
+        self._summary_rev = 0
+        self._summarized_up_to_seq = 0
         self._summary_in_flight = False
 
-    def _submit_bg(self, fn: Callable[..., Any], *args: Any, **kwargs: Any):
-        with self._exec_lock:
-            if self._shutdown:
-                return None
-            try:
-                return self._executor.submit(fn, *args, **kwargs)
-            except RuntimeError:
-                return None
+        self._facts: dict[str, dict[str, Any]] = {}
+        self._turns: list[dict[str, Any]] = []
+        self._turn_seq = 0
+        self._active_state: dict[str, Any] = _default_active_state()
 
-    def register_memory_llm(self, fn: Callable[..., str] | None) -> None:
-        with self._llm_fn_lock:
-            self._memory_llm_fn = fn
+        # Bounded versioned LRU search cache
+        self._cache_lock = threading.Lock()
+        self._search_cache: collections.OrderedDict[tuple[Any, ...], list[dict[str, Any]]] = collections.OrderedDict()
+        self._search_cache_version = -1
 
-    def _resolve_memory_llm(self) -> Callable[..., str] | None:
-        with self._llm_fn_lock:
-            if self._memory_llm_fn is not None:
-                return self._memory_llm_fn
+        # Background workers
+        self._executor = ThreadPoolExecutor(max_workers=cfg.executor_workers, thread_name_prefix="amigo-rag")
+        self._shutdown = False
+        self._memory_llm: Callable[..., str] | None = None
+        self._consolidation_lock = threading.Lock()
+        self._clear_generation = 0
+        self._consolidation_queue: queue.Queue[tuple[str, int]] = queue.Queue()
+        self._worker_started = False
+
+    def _submit_bg(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        if self._shutdown:
+            return
         try:
-            from amigo.core.llm_agent import query_local_llm
-            return query_local_llm
-        except Exception:
-            return None
+            self._executor.submit(fn, *args, **kwargs)
+        except RuntimeError:
+            pass
 
-    # ── Lazy Hydration from amigo_memory.mv2 (+ One-Time Legacy Migration) ──
+    def _invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._search_cache.clear()
+            self._search_cache_version = self._state_version
+
+    def _cache_get(self, key: tuple[Any, ...]) -> list[dict[str, Any]] | None:
+        with self._cache_lock:
+            if self._search_cache_version != self._state_version:
+                self._search_cache.clear()
+                self._search_cache_version = self._state_version
+                return None
+            val = self._search_cache.get(key)
+            if val is None:
+                return None
+            self._search_cache.move_to_end(key)
+            return copy.deepcopy(val)
+
+    def _cache_put(self, key: tuple[Any, ...], value: list[dict[str, Any]]) -> None:
+        with self._cache_lock:
+            if self._search_cache_version != self._state_version:
+                self._search_cache.clear()
+                self._search_cache_version = self._state_version
+            self._search_cache[key] = copy.deepcopy(value)
+            self._search_cache.move_to_end(key)
+            while len(self._search_cache) > self.cfg.search_cache_size:
+                self._search_cache.popitem(last=False)
+
+    # ── Hydration & Persistence ────────────────────────────────
 
     def _ensure_hydrated(self) -> None:
         with self._lock:
@@ -1432,17 +1276,19 @@ class AmigoMemoryEngine:
                 if _TAG_PROFILE_STATE in tags or rec_type == _TAG_PROFILE_STATE:
                     rev = int(meta.get("revision") or 0)
                     if rev >= best_prof_rev:
-                        try:
-                            payload = json.loads(f["text"])
-                            if isinstance(payload, dict):
-                                self._settings = {**_default_settings(), **(payload.get("settings") or {})}
-                                prof = payload.get("profile") or {}
-                                self._profile = {**_default_profile(), **prof}
-                                self._profile_frame_id = f["frame_id"]
-                                self._profile_rev = rev
-                                best_prof_rev = rev
-                        except Exception:
-                            pass
+                        raw_txt = str(f.get("text") or "").strip()
+                        if raw_txt:
+                            try:
+                                payload = json.loads(raw_txt)
+                                if isinstance(payload, dict):
+                                    self._settings = {**_default_settings(), **(payload.get("settings") or {})}
+                                    prof = payload.get("profile") or {}
+                                    self._profile = {**_default_profile(), **prof}
+                                    self._profile_frame_id = f["frame_id"]
+                                    self._profile_rev = rev
+                                    best_prof_rev = rev
+                            except Exception:
+                                pass
                     continue
 
                 if _TAG_SESSION_SUMMARY in tags or rec_type == _TAG_SESSION_SUMMARY:
@@ -1497,95 +1343,25 @@ class AmigoMemoryEngine:
                     }
 
             self._facts = facts_by_id
-            ordered_turns = sorted(
+            ordered = sorted(
                 turns_by_id.values(),
                 key=lambda t: (int(t.get("seq") or 0), str(t.get("timestamp") or "")),
             )
-            # Ensure clean monotonic 1-based seq numbers
-            next_seq = 0
-            for t in ordered_turns:
-                s = int(t.get("seq") or 0)
-                if s <= next_seq:
-                    next_seq += 1
-                    t["seq"] = next_seq
-                else:
-                    next_seq = s
-            self._turns = ordered_turns
-            self._turn_counter = next_seq
+            max_seq = 0
+            for idx, t in enumerate(ordered, start=1):
+                if not int(t.get("seq") or 0):
+                    t["seq"] = idx
+                max_seq = max(max_seq, int(t["seq"]))
+            self._turns = ordered
+            self._turn_seq = max_seq
 
-            # Sync profile interaction stats from actual Memvid conversation archive
-            stats = self._profile.setdefault("stats", {"total_interactions": 0, "last_active": None})
-            stats["total_interactions"] = max(int(stats.get("total_interactions") or 0), len(self._turns))
-            if self._turns and not stats.get("last_active"):
-                stats["last_active"] = self._turns[-1].get("timestamp")
-
-            # One-time migration if legacy memory_state.json exists and amigo_memory.mv2 is brand new
-            if best_prof_rev < 0 and not self._facts and not self._turns:
-                self._migrate_legacy_json_if_present()
-
-    def _migrate_legacy_json_if_present(self) -> None:
-        legacy = self.cfg.legacy_state_path
-        if not legacy or not os.path.isfile(legacy):
-            return
-        try:
-            with open(legacy, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
-            if not isinstance(raw, dict):
-                return
-
-            self._settings = {**_default_settings(), **(raw.get("settings") or {})}
-            prof = raw.get("profile") or {}
-            self._profile = {**_default_profile(), **prof}
-            self._persist_profile_state_unlocked()
-
-            for frec in (raw.get("facts") or {}).values():
-                if isinstance(frec, dict) and str(frec.get("text") or "").strip():
-                    self.add_user_fact(
-                        str(frec["text"]),
-                        category=str(frec.get("category") or "user_profile"),
-                        importance=float(frec.get("importance", 1.0)),
-                        confidence=frec.get("confidence"),
-                        source=frec.get("source"),
-                    )
-
-            for t in raw.get("hot_turns") or []:
-                if isinstance(t, dict) and str(t.get("user") or "").strip():
-                    self.add_conversation(
-                        user_msg=str(t["user"]),
-                        assistant_msg=str(t.get("assistant") or ""),
-                        tool=str(t.get("tool") or "chat"),
-                        params=t.get("params") if isinstance(t.get("params"), dict) else None,
-                        importance=float(t.get("importance", 1.0)),
-                        url=t.get("url"),
-                        auto_consolidate=False,
-                    )
-
-            bak_path = legacy + ".migrated.bak"
-            try:
-                if not os.path.exists(bak_path):
-                    os.replace(legacy, bak_path)
-            except OSError:
-                pass
-            logger.info("[Memory] Migrated legacy memory_state.json into amigo_memory.mv2")
-        except Exception as exc:
-            logger.warning("[Memory] Legacy JSON migration skipped: %s", exc)
-
-    def _persist_profile_state_unlocked(self) -> None:
-        """Persist profile + settings as a single frame inside amigo_memory.mv2 (replaces previous)."""
+    def _persist_profile_unlocked(self) -> None:
         self._profile_rev += 1
         old_fid = self._profile_frame_id
-        payload = {
-            "settings": dict(self._settings),
-            "profile": {
-                "identity": dict(self._profile.get("identity") or {}),
-                "ui_settings": dict(self._profile.get("ui_settings") or {}),
-                "preferences": dict(self._profile.get("preferences") or {}),
-                "stats": dict(self._profile.get("stats") or {}),
-            },
-        }
-        new_fid = self.memory_mv.put(
+        payload = json.dumps({"settings": self._settings, "profile": self._profile}, ensure_ascii=False)
+        fid = self.memory_mv.put(
             title="Amigo Profile & Settings",
-            text=json.dumps(payload, ensure_ascii=False),
+            text=payload,
             tags=[_TAG_PROFILE_STATE],
             metadata={
                 "record_type": _TAG_PROFILE_STATE,
@@ -1593,19 +1369,19 @@ class AmigoMemoryEngine:
                 "timestamp": _utc_now_iso(),
             },
             do_commit=True,
+            persist_raw_text=True,
         )
-        if new_fid:
-            self._profile_frame_id = new_fid
-            if old_fid and old_fid != new_fid:
-                self.memory_mv.remove(old_fid, do_commit=True)
+        self._profile_frame_id = fid
+        if old_fid and old_fid != fid:
+            self.memory_mv.remove(old_fid, do_commit=True)
 
     def _persist_session_summary_unlocked(self, summary_text: str, up_to_seq: int) -> None:
         self._summary_rev += 1
         old_fid = self._summary_frame_id
         self._session_summary = summary_text
         self._summarized_up_to_seq = up_to_seq
-        new_fid = self.memory_mv.put(
-            title=f"Session Summary (up to Turn {up_to_seq})",
+        fid = self.memory_mv.put(
+            title="Session Rolling Summary",
             text=summary_text,
             tags=[_TAG_SESSION_SUMMARY],
             metadata={
@@ -1615,152 +1391,79 @@ class AmigoMemoryEngine:
                 "timestamp": _utc_now_iso(),
             },
             do_commit=True,
+            persist_raw_text=True,
         )
-        if new_fid:
-            self._summary_frame_id = new_fid
-            if old_fid and old_fid != new_fid:
-                self.memory_mv.remove(old_fid, do_commit=True)
+        self._summary_frame_id = fid
+        if old_fid and old_fid != fid:
+            self.memory_mv.remove(old_fid, do_commit=True)
 
     def init_engine(self, background: bool = True) -> None:
-        with self._lock:
-            if self._initialized:
-                return
-
-        def _boot() -> None:
-            with self._lock:
-                if self._initialized:
-                    return
-                try:
-                    self.memory_mv.open()
-                    self.docs_mv.open()
-                    self._ensure_hydrated()
-                    self._initialized = True
-                except Exception as exc:
-                    logger.error("[Memory] Boot error: %s", exc)
-                    return
-            self._auto_index_documents_if_empty()
+        def _do() -> None:
+            self.docs_mv.open()
+            self.memory_mv.open()
+            self._ensure_hydrated()
 
         if background:
-            self._submit_bg(_boot)
+            self._submit_bg(_do)
         else:
-            _boot()
-            err = self.memory_mv.init_error or self.docs_mv.init_error
-            if err is not None:
-                raise RAGEngineError("Memvid initialization failed", err) from err
+            _do()
 
-    def _auto_index_documents_if_empty(self) -> None:
-        try:
-            if self.get_stats().get(DOCUMENTS, 0) == 0:
-                import sys
-                from amigo.core.rag_indexer import get_indexer
+    # ── Background LLM Consolidation ───────────────────────────
 
-                indexer = get_indexer(sys.modules[__name__])
-                threading.Thread(
-                    target=indexer.full_index,
-                    kwargs={"force": True},
-                    daemon=True,
-                    name="rag-auto-reindex",
-                ).start()
-        except Exception as exc:
-            logger.debug("[Memory] Auto-reindex note: %s", exc)
+    def register_memory_llm(self, fn: Callable[..., str] | None) -> None:
+        self._memory_llm = fn
 
-    # ── Background LLM Consolidation & Rolling Session Summary ──
+    def _resolve_memory_llm(self) -> Callable[..., str] | None:
+        return self._memory_llm
 
     def _ensure_consolidation_worker(self) -> None:
         with self._consolidation_lock:
-            if self._consolidation_started or self._shutdown:
+            if self._worker_started or self._shutdown:
                 return
-            self._consolidation_started = True
-            self._consolidation_thread = threading.Thread(
-                target=self._consolidation_loop,
-                name="AmigoMemoryConsolidator",
-                daemon=True,
-            )
-            self._consolidation_thread.start()
+            self._worker_started = True
+            t = threading.Thread(target=self._consolidation_loop, name="amigo-consolidate", daemon=True)
+            t.start()
 
     def _cancel_pending_consolidations(self) -> int:
         with self._consolidation_lock:
             self._clear_generation += 1
-            gen = self._clear_generation
-        while True:
-            try:
-                item = self._consolidation_q.get_nowait()
-                if item is None:
-                    self._consolidation_q.put_nowait(None)
-                    self._consolidation_q.task_done()
+            dropped = 0
+            while True:
+                try:
+                    self._consolidation_queue.get_nowait()
+                    dropped += 1
+                except queue.Empty:
                     break
-                self._consolidation_q.task_done()
-            except queue.Empty:
-                break
-        return gen
+            return dropped
 
     def _enqueue_consolidation(self, user_msg: str) -> None:
         if self._shutdown or not self.cfg.auto_consolidate_memory:
             return
-        if not user_msg or len(user_msg.strip()) < 3 or _is_trivial_utterance(user_msg):
-            return
         self._ensure_consolidation_worker()
         with self._consolidation_lock:
             gen = self._clear_generation
-        try:
-            self._consolidation_q.put_nowait((gen, user_msg))
-        except queue.Full:
-            try:
-                self._consolidation_q.get_nowait()
-                self._consolidation_q.task_done()
-            except queue.Empty:
-                pass
-            try:
-                self._consolidation_q.put_nowait((gen, user_msg))
-            except queue.Full:
-                pass
+        self._consolidation_queue.put((user_msg, gen))
 
     def _consolidation_loop(self) -> None:
-        while True:
-            item = self._consolidation_q.get()
-            if item is None:
-                self._consolidation_q.task_done()
-                return
-
-            batch: list[tuple[int, str]] = [item]
-            while True:
-                try:
-                    nxt = self._consolidation_q.get(timeout=self.cfg.consolidate_idle_delay)
-                except queue.Empty:
-                    break
-                if nxt is None:
-                    for _ in batch:
-                        self._consolidation_q.task_done()
-                    self._consolidation_q.task_done()
-                    return
-                batch.append(nxt)
-
+        while not self._shutdown:
             try:
-                if not self._shutdown:
-                    with self._consolidation_lock:
-                        cur_gen = self._clear_generation
-                    valid = [msg for gen, msg in batch if gen == cur_gen and msg.strip()]
-                    if valid:
-                        self.consolidate_turn_memory(
-                            "\n".join(valid[-4:])[:900],
-                            non_blocking=True,
-                            _expected_gen=cur_gen,
-                        )
-                    self._maybe_refresh_rolling_summary(expected_gen=cur_gen)
+                user_msg, gen = self._consolidation_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            time.sleep(self.cfg.consolidate_idle_delay)
+            if self._shutdown:
+                break
+            try:
+                self.consolidate_turn_memory(user_msg, non_blocking=True, _expected_gen=gen)
             except Exception as exc:
-                logger.debug("[Memory] Background consolidation note: %s", exc)
-            finally:
-                for _ in batch:
-                    self._consolidation_q.task_done()
+                logger.debug("[Memory] Background consolidation error: %s", exc)
 
     def _maybe_refresh_rolling_summary(self, *, expected_gen: int | None = None) -> None:
-        """Compress older turns beyond the recent window into a compact chronological summary in amigo_memory.mv2."""
         if self._shutdown:
             return
         llm_fn = self._resolve_memory_llm()
         if llm_fn is None:
             return
-
         with self._lock:
             if self._summary_in_flight:
                 return
@@ -1782,11 +1485,11 @@ class AmigoMemoryEngine:
             self._summary_in_flight = True
 
         try:
-            lines = []
-            for t in new_turns[-24:]:
-                u = str(t.get("user") or "")[:200]
-                a = str(t.get("assistant") or "")[:160]
-                lines.append(f"Turn {t['seq']}: User: {u}" + (f" | Assistant: {a}" if a else ""))
+            lines = [
+                f"Turn {t['seq']}: User: {str(t.get('user') or '')[:200]}"
+                + (f" | Assistant: {str(t.get('assistant') or '')[:160]}" if t.get("assistant") else "")
+                for t in new_turns[-24:]
+            ]
             user_prompt = (
                 (f"Previous chronological summary:\n{prev_summary}\n\n" if prev_summary else "")
                 + "Newly archived turns:\n"
@@ -1811,13 +1514,13 @@ class AmigoMemoryEngine:
             cleaned = _RX_THINK_BLOCK.sub("", str(raw or "")).strip()[: self.cfg.summary_max_chars]
             if not cleaned:
                 return
-
             with self._consolidation_lock:
                 if expected_gen is not None and expected_gen != self._clear_generation:
                     return
             with self._lock:
                 self._persist_session_summary_unlocked(cleaned, up_to_seq=int(new_turns[-1]["seq"]))
                 self._state_version += 1
+            self._invalidate_cache()
         except Exception as exc:
             logger.debug("[Memory] Rolling summary skipped: %s", exc)
         finally:
@@ -1832,7 +1535,7 @@ class AmigoMemoryEngine:
         non_blocking: bool = True,
         _expected_gen: int | None = None,
     ) -> dict[str, int]:
-        """LLM-driven fact consolidation using ONLY `user_msg` so assistant errors never become user facts."""
+        """LLM-driven fact consolidation using ONLY `user_msg` so assistant errors never become facts."""
         del assistant_msg
         summary = {"added": 0, "updated": 0, "deleted": 0, "profile_updated": 0}
         if self._shutdown or not user_msg or _is_trivial_utterance(user_msg):
@@ -1843,7 +1546,6 @@ class AmigoMemoryEngine:
             gen = self._clear_generation if _expected_gen is None else _expected_gen
             if gen != self._clear_generation:
                 return summary
-
         with self._lock:
             if not (self._settings.get("infinite_memory", True) and self._settings.get("persist_facts", True)):
                 return summary
@@ -1865,7 +1567,6 @@ class AmigoMemoryEngine:
             f"role={ident.get('role') or 'unknown'}, "
             f"city={prefs.get('favorite_city') or 'unknown'}"
         )
-
         messages = [
             {"role": "system", "content": _NATIVE_CONSOLIDATION_PROMPT},
             {
@@ -1931,7 +1632,6 @@ class AmigoMemoryEngine:
             ftoks = set(_tokenize(fact_text))
             return assistant_name in ftoks and ((assistant_name not in user_tokens) or cat.lower() == "identity")
 
-        # 1. Profile updates
         if isinstance(prof_upd := parsed.get("profile"), dict):
             clean_prof: dict[str, Any] = {}
             for k in ("name", "role", "city"):
@@ -1946,7 +1646,6 @@ class AmigoMemoryEngine:
                 self.extract_profile_updates(profile_updates=clean_prof)
                 summary["profile_updated"] += len(clean_prof)
 
-        # 2. Deletes
         if isinstance(raw_del := parsed.get("delete"), list):
             for entry in raw_del:
                 try:
@@ -1956,7 +1655,6 @@ class AmigoMemoryEngine:
                 if tid and self.delete_user_memory(tid):
                     summary["deleted"] += 1
 
-        # 3. Updates
         if isinstance(raw_upd := parsed.get("update"), list):
             for entry in raw_upd:
                 if not isinstance(entry, dict):
@@ -1977,7 +1675,6 @@ class AmigoMemoryEngine:
                 if self.update_user_memory(tid, text=fact_text, category=cat, source="correction"):
                     summary["updated"] += 1
 
-        # 4. Adds
         if isinstance(raw_add := parsed.get("add"), list):
             for entry in raw_add:
                 if isinstance(entry, str):
@@ -2024,27 +1721,23 @@ class AmigoMemoryEngine:
                 self._settings["persist_facts"] = bool(persist_facts)
             if clear_on_exit is not None:
                 self._settings["clear_on_exit"] = bool(clear_on_exit)
-            self._persist_profile_state_unlocked()
+            self._persist_profile_unlocked()
             self._state_version += 1
-            return dict(self._settings)
+            out = dict(self._settings)
+        self._invalidate_cache()
+        return out
 
     def clear_memory(self, scope: str = "session") -> dict[str, Any]:
         self._ensure_hydrated()
         norm = (scope or "session").strip().lower()
         result: dict[str, Any] = {"scope": norm, "removed": 0}
 
-        if norm == "session":
-            with self._lock:
-                self._active_state = _default_active_state()
-                self._state_version += 1
-            return result
-
-        if norm == "conversations":
+        if norm in ("session", "conversations"):
             self._cancel_pending_consolidations()
             with self._lock:
                 had_data = bool(self._turns or self._session_summary)
                 self._turns.clear()
-                self._turn_counter = 0
+                self._turn_seq = 0
                 self._session_summary = ""
                 self._summary_frame_id = ""
                 self._summarized_up_to_seq = 0
@@ -2059,6 +1752,10 @@ class AmigoMemoryEngine:
                     ),
                     compact=True,
                 )
+                with self._lock:
+                    self._hydrated = False
+                self._ensure_hydrated()
+            self._invalidate_cache()
             return result
 
         if norm == "facts":
@@ -2076,12 +1773,17 @@ class AmigoMemoryEngine:
                     ),
                     compact=True,
                 )
+                with self._lock:
+                    self._hydrated = False
+                self._ensure_hydrated()
+            self._invalidate_cache()
             return result
 
         if norm == DOCUMENTS:
             self.docs_mv.recreate_empty()
             with self._lock:
                 self._state_version += 1
+            self._invalidate_cache()
             result["removed"] = -1
             return result
 
@@ -2092,65 +1794,52 @@ class AmigoMemoryEngine:
                 compact=True,
             )
             with self._lock:
+                self._hydrated = False
                 self._state_version += 1
+            self._ensure_hydrated()
+            self._invalidate_cache()
             return result
 
         if norm == "all":
             self._cancel_pending_consolidations()
             with self._lock:
-                preserved_settings = dict(self._settings)
-                self._profile = _default_profile()
-                self._profile_frame_id = ""
-                self._profile_rev = 0
-                self._facts.clear()
                 self._turns.clear()
-                self._turn_counter = 0
+                self._turn_seq = 0
+                self._facts.clear()
                 self._session_summary = ""
                 self._summary_frame_id = ""
-                self._summary_rev = 0
                 self._summarized_up_to_seq = 0
+                self._profile = _default_profile()
+                self._profile_frame_id = ""
                 self._active_state = _default_active_state()
-                self._settings = preserved_settings
-                self.memory_mv.recreate_empty()
-                self.docs_mv.recreate_empty()
-                self._persist_profile_state_unlocked()
                 self._profile_version += 1
                 self._state_version += 1
+            self.memory_mv.recreate_empty()
+            self._invalidate_cache()
             result["removed"] = -1
             return result
 
-        raise ValueError(f"Unknown memory clear scope: {scope!r}")
-
-    # ── Stats ──────────────────────────────────────────────────
+        return result
 
     def get_stats(self) -> dict[str, int]:
         self._ensure_hydrated()
-        counts = {col: 0 for col in ALL_COLLECTIONS}
         with self._lock:
-            counts[CONVERSATIONS] = len(self._turns)
-            counts[USER_FACTS] = len(self._facts)
-
+            n_turns = len(self._turns)
+            n_facts = len(self._facts)
+        doc_count = 0
         try:
-            for f in self.memory_mv.iter_frames():
-                tags = set(f.get("tags") or [])
-                rtype = str((f.get("metadata") or {}).get("record_type") or "")
-                if "email" in tags or rtype == EMAILS:
-                    counts[EMAILS] += 1
-                elif "calendar" in tags or rtype == CALENDAR:
-                    counts[CALENDAR] += 1
+            st = self.docs_mv.open().stats() if self.docs_mv.is_open else {}
+            doc_count = int(_field(st, "active_frame_count") or _field(st, "frame_count") or 0)
         except Exception:
             pass
+        return {
+            CONVERSATIONS: n_turns,
+            USER_FACTS: n_facts,
+            DOCUMENTS: doc_count,
+            "total": n_turns + n_facts + doc_count,
+        }
 
-        try:
-            doc_frames = self.docs_mv.iter_frames()
-            counts[DOCUMENTS] = len(doc_frames)
-        except Exception:
-            pass
-
-        counts["total"] = sum(counts[c] for c in ALL_COLLECTIONS)
-        return counts
-
-    # ── Conversations (Direct amigo_memory.mv2 + Chronological Timeline) ──
+    # ── Conversations & Timeline Recall ────────────────────────
 
     def add_conversation(
         self,
@@ -2164,97 +1853,74 @@ class AmigoMemoryEngine:
         url: str | None = None,
         auto_consolidate: bool = True,
     ) -> str | None:
-        if not user_msg or not user_msg.strip():
+        u = str(user_msg or "").strip()
+        a = str(assistant_msg or "").strip()
+        if not u:
             return None
         self._ensure_hydrated()
 
+        if remember:
+            self.add_user_fact(remember, category="user_profile", source="user-stated")
         if isinstance(state_update, dict):
-            for slot, data in state_update.items():
-                self.update_active_state(slot, data)
-
-        clean_u = _RX_SPACE.sub(" ", user_msg).strip()[:1200]
-        clean_a = re.sub(r"[ \t]+", " ", assistant_msg or "").strip()[:1800]
-        now_iso = _utc_now_iso()
-        eff_imp = round(
-            max(min(1.0, importance * 0.65), min(0.95, 0.45 + ((len(clean_u) + len(clean_a)) / 600.0) * 0.50)),
-            2,
-        )
-        turn_id = uuid.uuid4().hex
-        combined_text = f"User: {clean_u}\nAssistant: {clean_a}" if clean_a else f"User: {clean_u}"
+            for k, v in state_update.items():
+                self.update_active_state(k, v)
 
         with self._lock:
-            self._turn_counter += 1
-            seq = self._turn_counter
-            settings = dict(self._settings)
-
-            turn_record: dict[str, Any] = {
-                "id": turn_id,
-                "frame_id": "",
-                "seq": seq,
-                "user": clean_u,
-                "assistant": clean_a,
-                "tool": tool,
-                "params": params or {},
-                "timestamp": now_iso,
-                "importance": eff_imp,
+            if not (self._settings.get("infinite_memory", True) and self._settings.get("persist_conversations", True)):
+                return None
+            self._turn_seq += 1
+            seq = self._turn_seq
+            tid = uuid.uuid4().hex
+            ts = _utc_now_iso()
+            meta: dict[str, Any] = {
+                "record_id": tid,
+                "record_type": CONVERSATIONS,
+                "turn_seq": seq,
+                "user_msg": u,
+                "assistant_msg": a,
+                "tool": str(tool or "chat"),
+                "params": params if isinstance(params, dict) else {},
+                "timestamp": ts,
+                "importance": float(importance),
             }
             if url:
-                turn_record["url"] = url
-
-            if settings.get("infinite_memory", True) and settings.get("persist_conversations", True):
-                meta: dict[str, Any] = {
-                    "record_id": turn_id,
-                    "record_type": CONVERSATIONS,
-                    "user_msg": clean_u,
-                    "assistant_msg": clean_a,
-                    "tool": tool,
-                    "params": params or {},
-                    "timestamp": now_iso,
-                    "importance": eff_imp,
-                    "turn_seq": seq,
-                }
-                if url:
-                    meta["url"] = url
-                fid = self.memory_mv.put(
-                    title=f"Turn {seq}: {clean_u[:48]}",
-                    text=combined_text,
-                    tags=["conversation", tool],
-                    metadata=meta,
-                    do_commit=True,
-                )
-                if fid:
-                    turn_record["frame_id"] = fid
-
-            self._turns.append(turn_record)
-            stats = self._profile.setdefault("stats", {"total_interactions": 0, "last_active": None})
-            stats["total_interactions"] = int(stats.get("total_interactions") or 0) + 1
-            stats["last_active"] = now_iso
+                meta["url"] = str(url)
+            body = f"User: {u}\nAssistant: {a}" if a else f"User: {u}"
+            fid = self.memory_mv.put(
+                title=f"Turn {seq}: {u[:60]}",
+                text=body,
+                tags=["conversation", str(tool or "chat").lower()],
+                metadata=meta,
+                do_commit=True,
+            )
+            turn = {
+                "id": tid,
+                "frame_id": fid,
+                "uri": f"mv2://frames/{fid}" if fid else "",
+                "seq": seq,
+                "user": u,
+                "assistant": a,
+                "tool": str(tool or "chat"),
+                "params": params if isinstance(params, dict) else {},
+                "timestamp": ts,
+                "importance": float(importance),
+                "url": url or None,
+            }
+            self._turns.append(turn)
+            self._profile.setdefault("stats", {})["total_turns"] = seq
+            self._profile["stats"]["last_active"] = ts
             self._state_version += 1
 
-        if url:
-            self.update_active_state("last_link", {"url": url, "title": clean_a[:80], "tool": tool})
-
-        if remember and remember.strip():
-            self.extract_profile_updates(remember=remember)
-        elif (
-            auto_consolidate
-            and tool == "chat"
-            and settings.get("infinite_memory", True)
-            and settings.get("persist_facts", True)
-        ):
-            self._enqueue_consolidation(clean_u)
-        elif (
-            settings.get("infinite_memory", True)
-            and settings.get("persist_conversations", True)
-            and len(self._turns) - self._summarized_up_to_seq >= self.cfg.summary_window_turns + self.cfg.summary_batch_stride
-        ):
+        self._invalidate_cache()
+        if auto_consolidate:
+            self._enqueue_consolidation(u)
             with self._consolidation_lock:
                 cur_gen = self._clear_generation
             self._submit_bg(self._maybe_refresh_rolling_summary, expected_gen=cur_gen)
-
-        return turn_id
+        return tid
 
     def delete_conversation_turn(self, turn_id: str) -> bool:
+        """Hard-delete a single conversation turn and compact `.mv2` so zero raw bytes remain."""
         tid = str(turn_id or "").strip()
         if not tid:
             return False
@@ -2274,13 +1940,19 @@ class AmigoMemoryEngine:
             if found:
                 self._state_version += 1
 
-        if frame_id:
-            self.memory_mv.remove(frame_id, do_commit=True)
-        elif found:
-            self.memory_mv.remove_matching(
-                lambda f: str((f.get("metadata") or {}).get("record_id") or "") == tid,
-                compact=False,
+        if found:
+            removed = self.memory_mv.remove_matching(
+                lambda f: (
+                    str((f.get("metadata") or {}).get("record_id") or "") == tid
+                    or (bool(frame_id) and str(f.get("frame_id") or "") == frame_id)
+                ),
+                compact=True,
             )
+            if removed:
+                with self._lock:
+                    self._hydrated = False
+                self._ensure_hydrated()
+            self._invalidate_cache()
         return found
 
     def get_recent_conversations(self, count: int = 4) -> list[dict[str, Any]]:
@@ -2293,10 +1965,8 @@ class AmigoMemoryEngine:
         with self._lock:
             ordered = [dict(t) for t in self._turns]
         if offset > 0:
-            end = max(0, len(ordered) - offset)
-            start = max(0, end - limit)
-            return ordered[start:end]
-        return ordered[-limit:]
+            ordered = ordered[offset:]
+        return ordered[-limit:] if limit > 0 and len(ordered) > limit else ordered
 
     def get_conversation_timeline(
         self,
@@ -2307,83 +1977,43 @@ class AmigoMemoryEngine:
         start_turn: int | None = None,
         end_turn: int | None = None,
     ) -> dict[str, Any]:
-        """
-        Chronological access over the complete conversation archive in `amigo_memory.mv2`.
-        Supports fetching from Turn 1 (`order='oldest'`), most recent (`order='newest'`),
-        or an exact turn range (`start_turn`..`end_turn`).
-        """
         self._ensure_hydrated()
-        lim = max(1, min(25, int(limit or 10)))
-        off = max(0, int(offset or 0))
-        norm_order = "newest" if str(order or "").strip().lower() == "newest" else "oldest"
-
         with self._lock:
-            total = len(self._turns)
-            turns = list(self._turns)
+            turns = [dict(t) for t in self._turns]
             summary = self._session_summary
-
+        total = len(turns)
         if start_turn is not None or end_turn is not None:
-            s_seq = int(start_turn) if start_turn is not None else 1
-            e_seq = int(end_turn) if end_turn is not None else (turns[-1]["seq"] if turns else s_seq)
-            selected = [t for t in turns if s_seq <= int(t.get("seq") or 0) <= e_seq]
-            if norm_order == "newest":
-                selected = list(reversed(selected))
-            selected = selected[off : off + lim]
-        elif norm_order == "newest":
-            selected = list(reversed(turns))[off : off + lim]
+            lo = int(start_turn) if start_turn is not None else 1
+            hi = int(end_turn) if end_turn is not None else (turns[-1]["seq"] if turns else 0)
+            selected = [t for t in turns if lo <= int(t.get("seq") or 0) <= hi]
         else:
-            selected = turns[off : off + lim]
-
-        now = datetime.datetime.now(datetime.timezone.utc)
-        formatted = [
-            {
-                "turn": int(t.get("seq") or 0),
-                "id": str(t.get("id") or ""),
-                "age": _human_age(t.get("timestamp"), now=now),
-                "timestamp": str(t.get("timestamp") or ""),
-                "tool": str(t.get("tool") or "chat"),
-                "user": str(t.get("user") or ""),
-                "assistant": str(t.get("assistant") or "")[:500],
-            }
-            for t in selected
-        ]
+            ordered = list(reversed(turns)) if str(order).lower() == "newest" else turns
+            selected = ordered[max(0, offset) : max(0, offset) + max(1, limit)]
         return {
             "total_turns": total,
-            "order": norm_order,
-            "returned": len(formatted),
+            "order": order,
+            "turns": selected,
             "session_summary": summary,
-            "turns": formatted,
         }
 
     def get_important_conversations(self, min_importance: float = 0.7, limit: int = 20) -> list[dict[str, Any]]:
         self._ensure_hydrated()
         with self._lock:
-            return [dict(t) for t in self._turns if float(t.get("importance", 1.0)) >= min_importance][-limit:]
+            hits = [dict(t) for t in self._turns if float(t.get("importance", 1.0)) >= min_importance]
+        return hits[-max(1, limit) :]
 
     def working_memory_snapshot(self, max_turns: int = 8) -> dict[str, Any]:
-        recent = self.get_recent_conversations(max_turns)
+        self._ensure_hydrated()
         with self._lock:
-            total = len(self._turns)
-            summary = self._session_summary
-        return {
-            "turn_count": len(recent),
-            "total_turns": total,
-            "session_summary": summary,
-            "active_topics": [],
-            "recent_turns": [
-                {
-                    "id": t.get("id", ""),
-                    "seq": t.get("seq", 0),
-                    "user": t.get("user", ""),
-                    "assistant": t.get("assistant", ""),
-                    "tool": t.get("tool", "chat"),
-                    "timestamp": t.get("timestamp", ""),
-                }
-                for t in recent
-            ],
-        }
+            return {
+                "total_turns": len(self._turns),
+                "recent_turns": [dict(t) for t in self._turns[-max(0, max_turns) :]],
+                "session_summary": self._session_summary,
+                "summarized_up_to_seq": self._summarized_up_to_seq,
+                "facts_count": len(self._facts),
+            }
 
-    # ── User Facts (Stored Directly in amigo_memory.mv2) ───────
+    # ── User Facts & Profile ───────────────────────────────────
 
     def add_user_fact(
         self,
@@ -2393,97 +2023,61 @@ class AmigoMemoryEngine:
         confidence: float | None = None,
         source: str | None = None,
     ) -> str | None:
-        if not fact or len(fact.strip()) < 3:
+        clean = str(fact or "").strip()
+        if len(clean) < 2:
             return None
         self._ensure_hydrated()
-        clean = fact.strip()
-        norm_clean = _normalize_dedup_text(clean)
-        clean_toks = set(_tokenize(clean))
         norm_src = _normalize_source_label(source, category)
-        eff_conf = round(max(0.05, min(1.0, float(confidence if confidence is not None else _default_confidence(norm_src)))), 2)
-        eff_imp = round(max(0.1, min(1.0, float(importance))), 2)
-        now_iso = _utc_now_iso()
+        conf = float(confidence) if confidence is not None else _default_confidence(norm_src)
 
-        near_dup_id: str | None = None
         with self._lock:
-            for fid, existing in self._facts.items():
-                if _normalize_dedup_text(existing["text"]) == norm_clean:
+            if not (self._settings.get("infinite_memory", True) and self._settings.get("persist_facts", True)):
+                return None
+            norm_new = _normalize_dedup_text(clean)
+            for existing in self._facts.values():
+                etxt = str(existing.get("text") or "")
+                if _normalize_dedup_text(etxt) == norm_new or _jaccard_similarity(etxt, clean) >= self.cfg.fact_dedup_jaccard:
                     return "existing"
-                if clean_toks:
-                    ex_toks = set(_tokenize(existing["text"]))
-                    if ex_toks and (len(clean_toks & ex_toks) / max(1, len(clean_toks | ex_toks))) >= self.cfg.fact_dedup_jaccard:
-                        near_dup_id = fid
-                        break
-
-        if near_dup_id is not None:
-            self.update_user_memory(
-                near_dup_id,
-                text=clean,
-                category=category,
-                confidence=eff_conf,
-                source=norm_src,
-                importance=eff_imp,
-            )
-            return near_dup_id
-
-        fact_id = uuid.uuid4().hex
-        with self._lock:
-            settings = dict(self._settings)
-            frame_id = ""
-            if settings.get("infinite_memory", True) and settings.get("persist_facts", True):
-                frame_id = self.memory_mv.put(
-                    title=f"Memory: {category}",
-                    text=clean,
-                    tags=["user_fact", category],
-                    metadata={
-                        "record_id": fact_id,
-                        "record_type": USER_FACTS,
-                        "category": category,
-                        "fact": clean,
-                        "importance": eff_imp,
-                        "confidence": eff_conf,
-                        "source": norm_src,
-                        "timestamp": now_iso,
-                    },
-                    do_commit=True,
-                ) or ""
-
-            self._facts[fact_id] = {
-                "id": fact_id,
-                "frame_id": frame_id,
-                "uri": "",
-                "text": clean,
-                "category": category,
-                "importance": eff_imp,
-                "confidence": eff_conf,
+            mid = uuid.uuid4().hex
+            ts = _utc_now_iso()
+            meta = {
+                "record_id": mid,
+                "record_type": USER_FACTS,
+                "fact": clean,
+                "category": str(category or "user_profile"),
+                "importance": float(importance),
+                "confidence": conf,
                 "source": norm_src,
-                "timestamp": now_iso,
+                "timestamp": ts,
+            }
+            fid = self.memory_mv.put(
+                title=f"Memory: {category}",
+                text=clean,
+                tags=["user_fact", str(category or "user_profile").lower()],
+                metadata=meta,
+                do_commit=True,
+            )
+            self._facts[mid] = {
+                "id": mid,
+                "frame_id": fid,
+                "uri": f"mv2://frames/{fid}" if fid else "",
+                "text": clean,
+                "category": str(category or "user_profile"),
+                "importance": float(importance),
+                "confidence": conf,
+                "source": norm_src,
+                "timestamp": ts,
             }
             self._profile_version += 1
             self._state_version += 1
-
-        return fact_id
+        self._invalidate_cache()
+        return mid
 
     def list_user_memories(self) -> list[dict[str, Any]]:
         self._ensure_hydrated()
         with self._lock:
-            items = []
-            for f in self._facts.values():
-                conf = float(f.get("confidence", 0.95))
-                imp = float(f.get("importance", 1.0))
-                items.append(
-                    {
-                        "id": str(f["id"]),
-                        "text": f["text"],
-                        "category": f.get("category", "user_profile"),
-                        "importance": imp,
-                        "confidence": round(conf, 2),
-                        "source": _normalize_source_label(f.get("source"), f.get("category", "")),
-                        "timestamp": f.get("timestamp", ""),
-                        "effective_weight": round(max(0.05, min(1.0, conf * imp)), 4),
-                    }
-                )
-        items.sort(key=lambda x: (x.get("timestamp") or "", x.get("effective_weight", 0.0)), reverse=True)
+            items = [dict(v) for v in self._facts.values()]
+        items.sort(key=lambda m: (float(m.get("importance", 1.0)), str(m.get("timestamp") or "")), reverse=True)
         return items
 
     def update_user_memory(
@@ -2499,59 +2093,40 @@ class AmigoMemoryEngine:
         if not mid:
             return None
         self._ensure_hydrated()
-
         with self._lock:
             old = self._facts.get(mid)
-            if old is None:
+            if not old:
                 return None
-            new_text = text.strip() if text and text.strip() else old["text"]
-            new_cat = category.strip() if category and category.strip() else old.get("category", "user_profile")
-            new_src = _normalize_source_label(source if source is not None else old.get("source"), new_cat)
-            new_conf = round(max(0.05, min(1.0, float(confidence if confidence is not None else old.get("confidence", 0.95)))), 2)
-            new_imp = round(max(0.1, min(1.0, float(importance if importance is not None else old.get("importance", 1.0)))), 2)
-
-            if (
-                _normalize_dedup_text(new_text) == _normalize_dedup_text(old["text"])
-                and new_cat == old.get("category", "user_profile")
-                and (confidence is None or abs(new_conf - float(old.get("confidence", 0.95))) < 1e-6)
-                and (importance is None or abs(new_imp - float(old.get("importance", 1.0))) < 1e-6)
-            ):
-                return {
-                    "id": mid,
-                    "text": old["text"],
-                    "category": old.get("category", "user_profile"),
-                    "importance": float(old.get("importance", 1.0)),
-                    "confidence": round(float(old.get("confidence", 0.95)), 2),
-                    "source": _normalize_source_label(old.get("source"), old.get("category", "")),
-                    "timestamp": old.get("timestamp", ""),
-                    "effective_weight": round(max(0.05, min(1.0, float(old.get("confidence", 0.95)) * float(old.get("importance", 1.0)))), 4),
-                }
-
+            new_text = str(text).strip() if text is not None and str(text).strip() else str(old["text"])
+            new_cat = str(category).strip() if category is not None and str(category).strip() else str(old["category"])
+            new_src = _normalize_source_label(source, new_cat) if source is not None else str(old["source"])
+            new_conf = float(confidence) if confidence is not None else float(old["confidence"])
+            new_imp = float(importance) if importance is not None else float(old["importance"])
             old_fid = str(old.get("frame_id") or "")
             ts = _utc_now_iso()
-            new_fid = self.memory_mv.put(
+            meta = {
+                "record_id": mid,
+                "record_type": USER_FACTS,
+                "fact": new_text,
+                "category": new_cat,
+                "importance": new_imp,
+                "confidence": new_conf,
+                "source": new_src,
+                "timestamp": ts,
+            }
+            fid = self.memory_mv.put(
                 title=f"Memory: {new_cat}",
                 text=new_text,
-                tags=["user_fact", new_cat],
-                metadata={
-                    "record_id": mid,
-                    "record_type": USER_FACTS,
-                    "category": new_cat,
-                    "fact": new_text,
-                    "importance": new_imp,
-                    "confidence": new_conf,
-                    "source": new_src,
-                    "timestamp": ts,
-                },
+                tags=["user_fact", new_cat.lower()],
+                metadata=meta,
                 do_commit=True,
-            ) or ""
-            if old_fid and old_fid != new_fid:
+            )
+            if old_fid and old_fid != fid:
                 self.memory_mv.remove(old_fid, do_commit=True)
-
-            self._facts[mid] = {
+            updated = {
                 "id": mid,
-                "frame_id": new_fid,
-                "uri": "",
+                "frame_id": fid,
+                "uri": f"mv2://frames/{fid}" if fid else "",
                 "text": new_text,
                 "category": new_cat,
                 "importance": new_imp,
@@ -2559,297 +2134,172 @@ class AmigoMemoryEngine:
                 "source": new_src,
                 "timestamp": ts,
             }
+            self._facts[mid] = updated
             self._profile_version += 1
             self._state_version += 1
-            return {
-                "id": mid,
-                "text": new_text,
-                "category": new_cat,
-                "importance": new_imp,
-                "confidence": new_conf,
-                "source": new_src,
-                "timestamp": ts,
-                "effective_weight": round(max(0.05, min(1.0, new_conf * new_imp)), 4),
-            }
+        self._invalidate_cache()
+        return dict(updated)
 
     def delete_user_memory(self, memory_id: str) -> bool:
         mid = str(memory_id or "").strip()
         if not mid:
             return False
         self._ensure_hydrated()
-
         with self._lock:
             old = self._facts.pop(mid, None)
-            if old is None:
+            if not old:
                 return False
             self._profile_version += 1
             self._state_version += 1
-
-        if old.get("frame_id"):
-            self.memory_mv.remove(old["frame_id"], do_commit=True)
-        else:
-            self.memory_mv.remove_matching(
-                lambda f: str((f.get("metadata") or {}).get("record_id") or "") == mid,
-                compact=False,
-            )
+            old_fid = str(old.get("frame_id") or "")
+        removed = self.memory_mv.remove_matching(
+            lambda f: (
+                str((f.get("metadata") or {}).get("record_id") or "") == mid
+                or (bool(old_fid) and str(f.get("frame_id") or "") == old_fid)
+            ),
+            compact=True,
+        )
+        if removed:
+            with self._lock:
+                self._hydrated = False
+            self._ensure_hydrated()
+        self._invalidate_cache()
         return True
 
     def forget_matching_facts(self, query: str) -> list[str]:
-        """Delete facts matching a user query via Memvid search or token overlap."""
-        q_clean = (query or "").strip()
-        if not q_clean:
+        qtoks = set(_tokenize(query))
+        if not qtoks:
             return []
-        hits = self.search(q_clean, target_collections=[USER_FACTS], top_k=5, query_type="memory")
         removed: list[str] = []
-        for h in hits:
-            fid = str(h.get("id") or "")
-            if fid and float(h.get("lexical_overlap") or 0.0) >= 0.40 and self.delete_user_memory(fid):
-                removed.append(str(h.get("text") or ""))
+        for mem in self.list_user_memories():
+            mtoks = set(_tokenize(str(mem.get("text") or "")))
+            if mtoks and _token_overlap(list(qtoks), mtoks) >= 0.5:
+                if self.delete_user_memory(mem["id"]):
+                    removed.append(mem["text"])
         return removed
-
-    # ── Profile & Ephemeral Live PC State ──────────────────────
 
     def load_profile(self) -> dict[str, Any]:
         self._ensure_hydrated()
         with self._lock:
-            return {
-                "identity": dict(self._profile.get("identity") or {}),
-                "ui_settings": dict(self._profile.get("ui_settings") or {}),
-                "preferences": dict(self._profile.get("preferences") or {}),
-                "stats": dict(self._profile.get("stats") or {}),
-                "recent_conversations": [dict(t) for t in self._turns[-30:]],
-            }
+            return copy.deepcopy(self._profile)
 
     def save_profile(self, profile: dict[str, Any]) -> None:
+        if not isinstance(profile, dict):
+            return
         self._ensure_hydrated()
         with self._lock:
-            cur_stats = dict(self._profile.get("stats") or {})
-            new_stats = dict(profile.get("stats") or {})
-            merged_stats = {**cur_stats, **new_stats}
-            merged_stats["total_interactions"] = max(
-                int(cur_stats.get("total_interactions") or 0),
-                int(new_stats.get("total_interactions") or 0),
-                len(self._turns),
-            )
-            self._profile = {
-                "identity": dict(profile.get("identity") or {}),
-                "ui_settings": dict(profile.get("ui_settings") or {}),
-                "preferences": dict(profile.get("preferences") or {}),
-                "stats": merged_stats,
-                "recent_conversations": [dict(c) for c in (profile.get("recent_conversations") or [])],
-            }
-            self._persist_profile_state_unlocked()
+            self._profile = {**_default_profile(), **copy.deepcopy(profile)}
+            self._persist_profile_unlocked()
             self._profile_version += 1
             self._state_version += 1
+        self._invalidate_cache()
 
     def extract_profile_updates(self, remember: str = "", profile_updates: dict | None = None) -> None:
-        profile = self.load_profile()
-        identity = profile.setdefault("identity", {"name": "", "role": ""})
-        preferences = profile.setdefault("preferences", {})
+        if remember:
+            self.add_user_fact(remember, category="user_profile", source="user-stated")
+        if not isinstance(profile_updates, dict):
+            return
+        prof = self.load_profile()
         changed = False
-
-        if isinstance(profile_updates, dict):
-            if name := str(profile_updates.get("name") or "").strip():
-                if identity.get("name") != name:
-                    identity["name"] = name
-                    self.add_user_fact(f"User's name is {name}", category="identity", importance=0.95, source="user-stated")
-                    changed = True
-            if role := str(profile_updates.get("role") or "").strip():
-                if identity.get("role") != role:
-                    identity["role"] = role
-                    self.add_user_fact(f"User's role is {role}", category="identity", importance=0.90, source="user-stated")
-                    changed = True
-            if city := str(profile_updates.get("city") or profile_updates.get("favorite_city") or "").strip():
-                if preferences.get("favorite_city") != city:
-                    preferences["favorite_city"] = city
-                    self.add_user_fact(f"User lives in {city}", category="preference", importance=0.85, source="user-stated")
-                    changed = True
-            for k, v in (profile_updates.get("preferences") or {}).items():
-                if k and v is not None and preferences.get(str(k)) != v:
-                    preferences[str(k)] = v
-                    changed = True
-
-        if remember and len(remember.strip()) >= 3:
-            self.add_user_fact(remember.strip(), category="custom", importance=0.90, source="user-stated")
+        if name := str(profile_updates.get("name") or "").strip():
+            prof.setdefault("identity", {})["name"] = name
             changed = True
-
+        if role := str(profile_updates.get("role") or "").strip():
+            prof.setdefault("identity", {})["role"] = role
+            changed = True
+        if city := str(profile_updates.get("city") or profile_updates.get("favorite_city") or "").strip():
+            prof.setdefault("preferences", {})["favorite_city"] = city
+            changed = True
         if changed:
-            self.save_profile(profile)
+            self.save_profile(prof)
+
+    # ── Ephemeral Active State (RAM Only) ──────────────────────
 
     def get_active_state(self, clean_expired: bool = False) -> dict[str, Any]:
         with self._lock:
-            snapshot = copy.deepcopy(self._active_state)
-        if not clean_expired:
-            return snapshot
-
-        now = datetime.datetime.now(datetime.timezone.utc)
-        base_ttl = self.cfg.active_state_ttl_seconds
-        slot_ttls = {
-            "active_app": min(base_ttl, 300.0),
-            "last_link": min(base_ttl, 300.0),
-            "last_search": min(base_ttl, 300.0),
-            "active_subject": min(base_ttl, 300.0),
-            "generated_content": max(base_ttl, 3600.0),
-        }
-        cleaned: dict[str, Any] = {}
-        for slot, val in snapshot.items():
-            if isinstance(val, dict) and val.get("timestamp"):
-                age = _parse_iso_age_seconds(val.get("timestamp"), now=now)
-                if age is not None and age > slot_ttls.get(slot, base_ttl):
-                    cleaned[slot] = (
-                        None
-                        if slot in ("current_media", "generated_content")
-                        else {k: (None if k == "timestamp" else "") for k in val}
-                    )
-                    continue
-            cleaned[slot] = val
-        return cleaned
+            if clean_expired:
+                now = datetime.datetime.now(datetime.timezone.utc)
+                updated = self._active_state.get("updated_at") or {}
+                for slot in ("active_app", "current_media", "last_link", "active_file"):
+                    if self._active_state.get(slot) is not None:
+                        age = _parse_iso_age_seconds(updated.get(slot), now=now)
+                        if age is not None and age > self.cfg.active_state_ttl_seconds:
+                            self._active_state[slot] = None
+                            updated.pop(slot, None)
+            return copy.deepcopy(self._active_state)
 
     def update_active_state(self, slot: str, data: dict | list | None) -> None:
         if not slot:
             return
         with self._lock:
-            if slot == "found_files":
-                if isinstance(data, list):
-                    data = data[:5]
-                elif isinstance(data, dict) and isinstance(data.get("items"), list):
-                    data = {**data, "items": data["items"][:5]}
+            self._active_state[slot] = copy.deepcopy(data)
+            self._active_state.setdefault("updated_at", {})[slot] = _utc_now_iso()
 
-            if data is None:
-                existing = self._active_state.get(slot)
-                if slot == "current_media" or not isinstance(existing, dict):
-                    self._active_state[slot] = None
-                else:
-                    self._active_state[slot] = {k: (None if k == "timestamp" else "") for k in existing}
-            else:
-                slot_val = {"items": list(data)} if isinstance(data, list) else (dict(data) if isinstance(data, dict) else {})
-                if slot_val:
-                    slot_val["timestamp"] = _utc_now_iso()
-                    self._active_state[slot] = slot_val
-            self._state_version += 1
-
-    # ── Query Resolution (Lightweight, Zero Hardcoding) ────────
+    # ── Search & Ranking ───────────────────────────────────────
 
     def resolve_query(self, query: str, conversation_history: list[dict] | None = None) -> str:
-        clean = (query or "").strip()
-        if not clean:
-            return ""
-        raw_toks = _tokenize_preserve_case(clean)
-        if not raw_toks or len(raw_toks) > 4:
-            return clean
-
-        has_specific_anchor = any(
-            any(ch.isdigit() for ch in tok)
-            or (idx > 0 and tok[0].isupper() and not tok.isupper())
-            for idx, tok in enumerate(raw_toks)
-        )
-        if has_specific_anchor:
-            return clean
-
-        turns = conversation_history[-1:] if conversation_history else self.get_recent_conversations(1)
-        if not turns or not isinstance(turns[0], dict):
-            return clean
-
-        prev_text = f"{turns[0].get('user') or ''} {str(turns[0].get('assistant') or '')[:200]}".strip()
-        existing = set(_tokenize(clean))
-        candidates = [
-            tok for tok in _tokenize_preserve_case(prev_text)
-            if tok.lower() not in existing and (len(tok) >= 5 or (tok[0].isupper() and len(tok) >= 3))
-        ]
-        # Prefer capitalized proper nouns, then longer words
-        candidates.sort(key=lambda t: (t[0].isupper() and not t.isupper(), len(t)), reverse=True)
-        anchors: list[str] = []
-        seen: set[str] = set()
-        for c in candidates:
-            low = c.lower()
-            if low not in seen:
-                seen.add(low)
-                anchors.append(c)
-            if len(anchors) >= 2:
-                break
-        return f"{clean} {' '.join(anchors)}".strip() if anchors else clean
-
-    # ── Direct Memvid Search (Memory Capsule + Docs Capsule) ───
+        del conversation_history
+        return (query or "").strip()
 
     def _search_capsule(
         self,
         capsule: MemvidCapsule,
-        allowed_cols: set[str],
-        tantivy_q: str,
-        query_tokens: list[str],
-        fetch_k: int,
-        metadata_filter: dict[str, Any] | None,
-        excl_ids: set[str],
-        excl_msgs: set[str],
-        active_fact_ids: set[str],
-        active_turn_ids: set[str],
+        query: str,
+        target_collections: set[str],
+        *,
+        top_k: int,
+        metadata_filter: dict | None = None,
+        exclude_turn_ids: set[str] | None = None,
+        exclude_user_msgs: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        if not allowed_cols or not tantivy_q:
+        tq = _build_tantivy_query(query, max_terms=self.cfg.max_tantivy_terms)
+        if not tq:
             return []
-
-        allowed_tags = {COLLECTION_TAGS[c] for c in allowed_cols if c in COLLECTION_TAGS}
-        hits = capsule.find(tantivy_q, k=fetch_k)
+        qtoks = _tokenize(query)
+        raw_hits = capsule.find(tq, k=max(top_k * 4, 24))
+        now = datetime.datetime.now(datetime.timezone.utc)
         out: list[dict[str, Any]] = []
 
-        for h in hits:
+        for h in raw_hits:
             tags = set(h.get("tags") or [])
             meta = dict(h.get("metadata") or {})
-            matched_tags = tags & allowed_tags
-
-            if matched_tags:
-                col = TAG_TO_COLLECTION[next(iter(matched_tags))]
-            else:
-                rec_type = str(meta.get("record_type") or "")
-                if rec_type in allowed_cols:
-                    col = rec_type
-                else:
-                    continue
-
-            rid = str(meta.get("record_id") or h.get("uri") or "")
-            if col == USER_FACTS and active_fact_ids and rid and rid not in active_fact_ids:
+            rec_type = str(meta.get("record_type") or "")
+            source = rec_type if rec_type in COLLECTION_TAGS else ""
+            if not source:
+                for t in tags:
+                    if t in TAG_TO_COLLECTION:
+                        source = TAG_TO_COLLECTION[t]
+                        break
+            if not source or source not in target_collections:
                 continue
-            if col == CONVERSATIONS:
-                if active_turn_ids and rid and rid not in active_turn_ids:
-                    continue
-                if rid and rid in excl_ids:
-                    continue
-                u_norm = _RX_SPACE.sub(" ", str(meta.get("user_msg") or "")).strip().lower()
-                if u_norm and u_norm in excl_msgs:
-                    continue
-            if col == DOCUMENTS and _is_excluded_project_path(meta.get("filepath")):
+            if not _match_metadata_filter(meta, metadata_filter):
                 continue
-            if metadata_filter and not _match_metadata_filter(meta, metadata_filter):
-                continue
+            if source == CONVERSATIONS:
+                tid = str(meta.get("record_id") or "")
+                umsg = _RX_SPACE.sub(" ", str(meta.get("user_msg") or "")).strip().lower()
+                if exclude_turn_ids and tid in exclude_turn_ids:
+                    continue
+                if exclude_user_msgs and umsg in exclude_user_msgs:
+                    continue
+                meta["relative_age"] = _human_age(meta.get("timestamp"), now=now)
 
-            txt = h["text"]
-            score_text = txt
-            if col == DOCUMENTS and meta.get("filename") and str(meta["filename"]).lower() not in txt.lower():
-                score_text = f"{meta['filename']} {txt}"
-
-            tok_set = set(_tokenize(score_text))
-            lex = _token_overlap(query_tokens, tok_set)
-            raw_bm25 = float(h.get("raw_score") or 0.0)
-            bm25_norm = raw_bm25 / (raw_bm25 + 2.0)
-            score = round(min(1.0, max(0.0, 0.55 * bm25_norm + 0.45 * lex)), 4)
-
-            ts = str(meta.get("timestamp") or h.get("created_at") or "")
-            if ts:
-                meta["relative_age"] = _human_age(ts)
-            meta["memory_tier"] = "docs_mv2" if col == DOCUMENTS else "memory_mv2"
-
+            body = str(h.get("text") or "").strip()
+            overlap = _token_overlap(qtoks, set(_tokenize(body + " " + str(h.get("title") or ""))))
+            raw_score = float(h.get("raw_score") or 0.0)
+            norm_lex = raw_score / (raw_score + 2.0) if raw_score > 0 else 0.0
+            score = round(min(1.0, 0.55 * norm_lex + 0.45 * overlap), 4)
             out.append(
                 {
-                    "id": rid,
-                    "text": txt,
-                    "source": col,
+                    "id": str(meta.get("record_id") or h.get("uri") or ""),
+                    "source": source,
+                    "title": str(h.get("title") or ""),
+                    "text": body,
                     "score": score,
-                    "raw_score": round(raw_bm25, 4),
-                    "lexical_overlap": lex,
-                    "salient_coverage": lex,
                     "metadata": meta,
                 }
             )
-        return out
+        out.sort(key=lambda r: r["score"], reverse=True)
+        return out[: max(1, top_k)]
 
     def search(
         self,
@@ -2867,84 +2317,52 @@ class AmigoMemoryEngine:
         del kwargs
         if skip_rag or not query or not query.strip() or _is_trivial_utterance(query):
             return []
-        self._ensure_hydrated()
+        resolved = self.resolve_query(query, conversation_history=conversation_history)
+        cols = set(target_collections) if target_collections else {DOCUMENTS, USER_FACTS, CONVERSATIONS}
 
-        if target_collections is None:
-            if query_type in ("conversation_recall", "memory", "fact_lookup"):
-                target_collections = [USER_FACTS, CONVERSATIONS]
-            elif query_type in ("document_qa", "document", "file"):
-                target_collections = [DOCUMENTS]
-            else:
-                target_collections = [DOCUMENTS, USER_FACTS, CONVERSATIONS]
+        use_cache = not exclude_turn_ids and not exclude_user_msgs
+        cache_key = (
+            resolved.lower(),
+            tuple(sorted(cols)),
+            int(top_k),
+            str(query_type),
+            json.dumps(metadata_filter, sort_keys=True) if metadata_filter else "",
+        )
+        if use_cache:
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                return cached
 
-        if not target_collections:
-            return []
-
-        effective_q = self.resolve_query(query, conversation_history)
-        tq = _build_tantivy_query(effective_q, self.cfg.max_tantivy_terms)
-        if not tq:
-            return []
-        q_tokens = _tokenize(effective_q) or _tokenize(query)
-
-        excl_ids = set(exclude_turn_ids or ())
-        excl_msgs = {_RX_SPACE.sub(" ", m).strip().lower() for m in (exclude_user_msgs or ()) if m and m.strip()}
-        fetch_k = min(80, max(top_k * 6, 30)) if metadata_filter else min(40, max(top_k * 4, 20))
-
-        with self._lock:
-            active_fact_ids = set(self._facts.keys())
-            active_turn_ids = {str(t.get("id") or "") for t in self._turns if t.get("id")}
-
-        candidates: list[dict[str, Any]] = []
-        target_set = set(target_collections)
-
-        if DOCUMENTS in target_set:
-            candidates.extend(
+        hits: list[dict[str, Any]] = []
+        if DOCUMENTS in cols:
+            hits.extend(
                 self._search_capsule(
                     self.docs_mv,
+                    resolved,
                     {DOCUMENTS},
-                    tq,
-                    q_tokens,
-                    fetch_k,
-                    metadata_filter,
-                    excl_ids,
-                    excl_msgs,
-                    active_fact_ids,
-                    active_turn_ids,
+                    top_k=top_k,
+                    metadata_filter=metadata_filter,
                 )
             )
-
-        mem_cols = target_set & {CONVERSATIONS, USER_FACTS, EMAILS, CALENDAR}
+        mem_cols = cols - {DOCUMENTS}
         if mem_cols:
-            candidates.extend(
+            hits.extend(
                 self._search_capsule(
                     self.memory_mv,
+                    resolved,
                     mem_cols,
-                    tq,
-                    q_tokens,
-                    fetch_k,
-                    metadata_filter,
-                    excl_ids,
-                    excl_msgs,
-                    active_fact_ids,
-                    active_turn_ids,
+                    top_k=top_k,
+                    metadata_filter=metadata_filter,
+                    exclude_turn_ids=exclude_turn_ids,
+                    exclude_user_msgs=exclude_user_msgs,
                 )
             )
 
-        # Deduplicate and rank by score
-        best_by_key: dict[str, dict[str, Any]] = {}
-        for item in candidates:
-            src = item["source"]
-            meta = item.get("metadata") or {}
-            if src == DOCUMENTS and meta.get("filepath"):
-                dkey = f"doc::{_canonical_path(str(meta['filepath']))}::{meta.get('chunk_index', 0)}"
-            else:
-                dkey = f"{src}::{item.get('id') or item['text'][:160]}"
-            prev = best_by_key.get(dkey)
-            if prev is None or item["score"] > prev["score"]:
-                best_by_key[dkey] = item
-
-        ordered = sorted(best_by_key.values(), key=lambda r: (r["score"], r["raw_score"]), reverse=True)
-        return ordered[:top_k]
+        hits.sort(key=lambda r: float(r.get("score") or 0.0), reverse=True)
+        final = hits[: max(1, top_k)]
+        if use_cache:
+            self._cache_put(cache_key, final)
+        return final
 
     # ── Context Builders ───────────────────────────────────────
 
@@ -2956,12 +2374,6 @@ class AmigoMemoryEngine:
         max_recalled: int = 4,
         max_chars: int = 2400,
     ) -> str:
-        """
-        Builds `<native_memory>` directly from `amigo_memory.mv2`:
-        1. User profile + durable facts.
-        2. Total archived turns + compact rolling summary of earlier turns (when turns exceed window).
-        3. Relevant past conversations recalled via Memvid Rust Tantivy `find()` (excluding active window).
-        """
         self._ensure_hydrated()
         profile = self.load_profile()
         fact_lines: list[str] = []
@@ -2989,8 +2401,7 @@ class AmigoMemoryEngine:
             _add_fact(f"- Location: {city}", f"user lives in {city}")
 
         cap = max_facts if max_facts is not None else self.cfg.profile_max_facts
-        all_memories = self.list_user_memories()
-        for mem in all_memories[:cap]:
+        for mem in self.list_user_memories()[:cap]:
             if txt := str(mem.get("text") or "").strip():
                 _add_fact(f"- {txt}", txt)
 
@@ -3020,7 +2431,7 @@ class AmigoMemoryEngine:
                 summary_block = cand
                 used += len(cand) + 2
 
-        recalled_conv_lines: list[str] = []
+        recalled_lines: list[str] = []
         q_clean = (query or "").strip()
         if q_clean and not _is_trivial_utterance(q_clean) and max_recalled > 0 and total_turns > len(history):
             hits = self.search(
@@ -3042,7 +2453,7 @@ class AmigoMemoryEngine:
                 snippet = str(h.get("text") or "").strip()[:300].replace("\n", " | ")
                 line = f"- [{prefix}] {snippet}"
                 if used + len(line) + 2 <= max_chars:
-                    recalled_conv_lines.append(line)
+                    recalled_lines.append(line)
                     used += len(line) + 2
 
         sections: list[str] = []
@@ -3050,12 +2461,9 @@ class AmigoMemoryEngine:
             sections.append("Known About User:\n" + "\n".join(fact_lines))
         if summary_block:
             sections.append(summary_block)
-        if recalled_conv_lines:
-            sections.append("Relevant Past Conversations:\n" + "\n".join(recalled_conv_lines))
-
-        if not sections:
-            return ""
-        return "<native_memory>\n" + "\n\n".join(sections) + "\n</native_memory>"
+        if recalled_lines:
+            sections.append("Relevant Past Conversations:\n" + "\n".join(recalled_lines))
+        return "<native_memory>\n" + "\n\n".join(sections) + "\n</native_memory>" if sections else ""
 
     def build_rag_context(
         self,
@@ -3069,7 +2477,6 @@ class AmigoMemoryEngine:
     ) -> str:
         if not query or not query.strip() or _is_trivial_utterance(query):
             return ""
-
         history = conversation_history if conversation_history is not None else self.get_recent_conversations(6)
         results = (
             search_results
@@ -3081,12 +2488,10 @@ class AmigoMemoryEngine:
                 conversation_history=history,
             )
         )
-
         max_chars = self.cfg.max_voice_context_chars if for_voice else self.cfg.max_text_context_chars
         floor = min_score if min_score is not None else 0.22
         parts: list[str] = []
         used = 0
-
         for r in results:
             if float(r.get("score") or 0.0) < floor:
                 continue
@@ -3110,7 +2515,6 @@ class AmigoMemoryEngine:
                 label = body
             parts.append(label)
             used += len(label)
-
         if not parts:
             return ""
         return (
@@ -3131,7 +2535,6 @@ class AmigoMemoryEngine:
     ) -> tuple[str, list[dict[str, Any]]]:
         if not query or not query.strip() or _is_trivial_utterance(query):
             return "", []
-
         flt = {"filepath": os.path.realpath(os.path.abspath(filepath))} if filepath else None
         history = conversation_history if conversation_history is not None else self.get_recent_conversations(4)
 
@@ -3169,7 +2572,6 @@ class AmigoMemoryEngine:
         passages: list[str] = []
         sources: list[dict[str, Any]] = []
         source_map: dict[tuple[str, int], int] = {}
-
         for item in chosen:
             txt = str(item.get("text") or "").strip()
             meta = item.get("metadata") or {}
@@ -3200,7 +2602,6 @@ class AmigoMemoryEngine:
                 "active_file",
                 {"path": str(first_meta.get("filepath") or ""), "name": str(first_meta.get("filename") or "")},
             )
-
         instructions = (
             "Answer using only the verified document passages below.\n"
             "- State only facts explicitly attributed to the asked subject.\n"
@@ -3222,7 +2623,6 @@ class AmigoMemoryEngine:
         canon = os.path.realpath(os.path.abspath(filepath))
         fname = os.path.basename(canon)
         resolved_q = self.resolve_query(question)
-
         results = self.search(resolved_q, target_collections=[DOCUMENTS], top_k=6, metadata_filter={"filepath": canon})
         if not results:
             results = self.search(resolved_q, target_collections=[DOCUMENTS], top_k=6, metadata_filter={"filename": fname})
@@ -3253,14 +2653,16 @@ class AmigoMemoryEngine:
         if not filepath:
             return 0
         target = _canonical_path(filepath)
-        return self.docs_mv.remove_matching(
-            lambda f: (
-                bool((fp := (f.get("metadata") or {}).get("filepath")))
-                and _canonical_path(str(fp)) == target
-            ),
+        removed = self.docs_mv.remove_matching(
+            lambda f: _canonical_path(str((f.get("metadata") or {}).get("filepath") or "")) == target,
             compact=False,
             do_commit=commit_changes,
         )
+        if removed:
+            with self._lock:
+                self._state_version += 1
+            self._invalidate_cache()
+        return removed
 
     def add_document_chunk(
         self,
@@ -3274,54 +2676,42 @@ class AmigoMemoryEngine:
         clean = (text or "").strip()
         if not clean:
             return None
-        canon_fp = os.path.realpath(os.path.abspath(filepath)) if filepath else ""
-        return self.docs_mv.put(
-            title=f"{filename} [{chunk_index + 1}/{total_chunks}]",
+        canon = os.path.realpath(os.path.abspath(filepath))
+        meta = {
+            "record_type": DOCUMENTS,
+            "filepath": canon,
+            "filename": filename or os.path.basename(canon),
+            "file_type": os.path.splitext(canon)[1].lower(),
+            "chunk_index": int(chunk_index),
+            "total_chunks": int(total_chunks),
+            "timestamp": _utc_now_iso(),
+        }
+        fid = self.docs_mv.put(
+            title=f"{meta['filename']} [{chunk_index + 1}/{total_chunks}]",
             text=clean,
-            tags=["document"],
-            metadata={
-                "record_type": DOCUMENTS,
-                "filepath": canon_fp,
-                "filename": filename,
-                "file_type": os.path.splitext(filename)[1].lower(),
-                "chunk_index": chunk_index,
-                "total_chunks": total_chunks,
-                "timestamp": _utc_now_iso(),
-            },
+            tags=["document", meta["file_type"].lstrip(".") or "file"],
+            metadata=meta,
             do_commit=commit_now,
         )
+        with self._lock:
+            self._state_version += 1
+        self._invalidate_cache()
+        return fid
 
     def index_document(self, filepath: str) -> bool:
-        if not filepath or not os.path.exists(filepath) or _is_excluded_project_path(filepath):
+        if not filepath or not os.path.isfile(filepath):
             return False
-        ext = os.path.splitext(filepath)[1].lower()
-        if ext not in self.cfg.supported_extensions:
-            return False
-        try:
-            if not (0 < os.path.getsize(filepath) <= self.cfg.max_file_size):
-                return False
-        except OSError:
-            return False
-
-        text = self.docs.extract(filepath)
-        if not text or len(text.strip()) < 12:
-            return False
-
         canon = os.path.realpath(os.path.abspath(filepath))
         fname = os.path.basename(canon)
-        chunks = self.docs.chunk(text, chunk_size=self.cfg.chunk_size, overlap=self.cfg.chunk_overlap, document_title=fname)
+        text = self.docs.extract(canon)
+        if not text:
+            return False
+        chunks = self.docs.chunk(text, document_title=fname)
         if not chunks:
             return False
-
         self.remove_document(canon, commit_changes=False)
-        written = 0
-        total = len(chunks)
-        for idx, chunk in enumerate(chunks):
-            if self.add_document_chunk(canon, fname, idx, chunk, total_chunks=total, commit_now=False) is not None:
-                written += 1
-
-        if written == 0:
-            return False
+        for i, chunk in enumerate(chunks):
+            self.add_document_chunk(canon, fname, i, chunk, total_chunks=len(chunks), commit_now=False)
         self.docs_mv.commit()
         return True
 
@@ -3334,90 +2724,60 @@ class AmigoMemoryEngine:
         is_read: bool = True,
         folder: str = "Inbox",
     ) -> None:
-        body = f"Subject: {subject}\nFrom: {sender}\nDate: {date}\n{body_preview}"
+        text = f"Subject: {subject}\nFrom: {sender}\nDate: {date}\nFolder: {folder}\n\n{body_preview}".strip()
         self.memory_mv.put(
-            title=f"Email: {(subject or '')[:48]}",
-            text=body,
-            tags=["email", folder],
+            title=f"Email: {subject[:80]}",
+            text=text,
+            tags=["email", folder.lower()],
             metadata={
                 "record_type": EMAILS,
-                "subject": (subject or "")[:200],
-                "sender": (sender or "")[:100],
+                "subject": subject,
+                "sender": sender,
                 "date": date,
-                "is_read": is_read,
+                "is_read": bool(is_read),
                 "folder": folder,
-                "timestamp": _utc_now_iso(),
             },
             do_commit=True,
+            persist_raw_text=True,
         )
+        with self._lock:
+            self._state_version += 1
+        self._invalidate_cache()
 
-    def index_calendar_event(
-        self,
-        subject: str,
-        start: str,
-        end: str,
-        location: str = "",
-        body: str = "",
-    ) -> None:
-        text = (
-            f"Event: {subject}\nWhen: {start} to {end}"
-            + (f"\nWhere: {location}" if location else "")
-            + (f"\n{body[:300]}" if body else "")
-        )
+    def index_calendar_event(self, subject: str, start: str, end: str, location: str = "", body: str = "") -> None:
+        text = f"Event: {subject}\nStart: {start}\nEnd: {end}\nLocation: {location}\n\n{body}".strip()
         self.memory_mv.put(
-            title=f"Event: {(subject or '')[:48]}",
+            title=f"Event: {subject[:80]}",
             text=text,
             tags=["calendar"],
             metadata={
                 "record_type": CALENDAR,
-                "subject": (subject or "")[:200],
+                "subject": subject,
                 "start": start,
                 "end": end,
-                "location": (location or "")[:200],
-                "timestamp": _utc_now_iso(),
+                "location": location,
             },
             do_commit=True,
+            persist_raw_text=True,
         )
-
-    # ── Clean Shutdown ─────────────────────────────────────────
+        with self._lock:
+            self._state_version += 1
+        self._invalidate_cache()
 
     def shutdown(self) -> None:
-        with self._exec_lock:
-            self._shutdown = True
-
-        with self._consolidation_lock:
-            c_started = self._consolidation_started
-            c_thread = self._consolidation_thread
-        if c_started:
-            try:
-                self._consolidation_q.put_nowait(None)
-            except queue.Full:
-                pass
-            if c_thread is not None and c_thread.is_alive():
-                c_thread.join(timeout=2.0)
-
-        with self._exec_lock:
-            try:
-                self._executor.shutdown(wait=True, cancel_futures=False)
-            except Exception:
-                pass
-
+        self._shutdown = True
         try:
-            if self._hydrated and self.get_memory_settings().get("clear_on_exit", False):
-                self.clear_memory("conversations")
+            self._executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
-
-        for cap in (self.memory_mv, self.docs_mv):
-            try:
-                cap.commit()
-                cap.close()
-            except Exception:
-                pass
+        self.memory_mv.commit()
+        self.docs_mv.commit()
+        self.memory_mv.close()
+        self.docs_mv.close()
 
 
 # ═══════════════════════════════════════════════════════════════
-#  4. Singleton Instance & Drop-In Public Module API
+#  4. Singleton & Public Module API
 # ═══════════════════════════════════════════════════════════════
 
 _engine = AmigoMemoryEngine(CONFIG)
@@ -3471,8 +2831,6 @@ def get_index_stats() -> dict[str, int]:
     return _engine.get_stats()
 
 
-# ── Native Memory Hooks ────────────────────────────────────────
-
 def register_memory_llm(fn: Callable[..., str] | None) -> None:
     _engine.register_memory_llm(fn)
 
@@ -3501,8 +2859,6 @@ def build_native_memory_context(
         max_chars=max_chars,
     )
 
-
-# ── Retention Settings & Granular Clearing ─────────────────────
 
 def get_memory_settings() -> dict[str, Any]:
     return _engine.get_memory_settings()
@@ -3538,8 +2894,6 @@ def clear_user_facts() -> None:
 def clear_all_memory() -> None:
     _engine.clear_memory("all")
 
-
-# ── Conversations & Timeline Recall ────────────────────────────
 
 def add_conversation(
     user_msg: str,
@@ -3615,7 +2969,7 @@ def summarize_conversation_history(max_turns: int = 50) -> str:
 
 
 def invalidate_conversations_cache() -> None:
-    pass
+    _engine._invalidate_cache()
 
 
 def get_working_memory_snapshot(max_turns: int = 8) -> dict[str, Any]:
@@ -3644,8 +2998,6 @@ def get_working_memory_prompt(max_turns: int = 6, max_chars: int = 2400) -> str:
     lines.extend(blocks)
     return "<working_memory>\n" + "\n".join(lines) + "\n</working_memory>"
 
-
-# ── User Facts & Profile ───────────────────────────────────────
 
 def add_user_fact(
     fact: str,
@@ -3722,7 +3074,6 @@ def get_user_profile_prompt(query: str = "", semantic_search: bool = True, max_f
     profile = _engine.load_profile()
     parts: list[str] = []
     seen: set[str] = set()
-
     if name := (profile.get("identity") or {}).get("name"):
         parts.append(f"User's name: {name}.")
     if role := (profile.get("identity") or {}).get("role"):
@@ -3767,7 +3118,6 @@ def update_active_state(slot: str, data: dict | list | None) -> None:
 def get_active_context_prompt() -> str:
     state = _engine.get_active_state(clean_expired=True)
     parts: list[str] = []
-
     live_fg = ""
     try:
         from amigo.services import os_automation as _os_auto
@@ -3800,10 +3150,8 @@ def get_active_context_prompt() -> str:
     return f"[PC Environment State: {' | '.join(parts)}]" if parts else ""
 
 
-# ── Search & Context Builders ──────────────────────────────────
-
 def clear_search_cache() -> None:
-    pass
+    _engine._invalidate_cache()
 
 
 def resolve_contextual_query(query: str, conversation_history: list[dict] | None = None) -> str:
@@ -3975,8 +3323,6 @@ def get_file_summary_context(filepath: str) -> str:
     _engine.update_active_state("active_file", {"path": canon, "name": fname})
     return f"[Content from '{fname}']:\n{text[:CONFIG.max_text_context_chars]}"
 
-
-# ── Document, Email, Calendar & Bulk Memory Helpers ────────────
 
 def extract_text(filepath: str) -> str:
     return _engine.docs.extract(filepath)

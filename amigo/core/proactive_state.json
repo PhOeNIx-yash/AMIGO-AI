@@ -1,13 +1,13 @@
 {
-  "last_weather_check": 1797685686.279223,
-  "last_calendar_check": 1797685686.279223,
-  "last_system_check": 1797685992.2248387,
+  "last_weather_check": 1797770696.3653655,
+  "last_calendar_check": 1797770696.3653655,
+  "last_system_check": 1797770880.172191,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797683857.2276964,
-  "active_window_start": 1797685992.2249,
-  "current_window_title": "Ascendion: Home | LinkedIn and 6 more pages - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1797768865.9967203,
+  "active_window_start": 1797770819.2583022,
+  "current_window_title": "MV2 file system - Claude and 2 more pages - Personal - Microsoft\u200b Edge",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -174,18 +174,22 @@
     "5_20": {
       "actions": {
         "chat": 1,
-        "type_text": 1
+        "type_text": 1,
+        "stop_speaking": 2
       },
-      "count": 2,
-      "common_action": "chat"
+      "count": 4,
+      "common_action": "stop_speaking"
     },
     "5_22": {
       "actions": {
         "stock_quote": 1,
         "play_youtube": 7,
-        "chat": 3
+        "chat": 3,
+        "stop_speaking": 1,
+        "memory": 1,
+        "web_search": 1
       },
-      "count": 11,
+      "count": 14,
       "common_action": "play_youtube"
     },
     "6_13": {
@@ -458,6 +462,40 @@
     "5_15": {
       "actions": {
         "web_search": 2
+      },
+      "count": 2,
+      "common_action": "web_search"
+    },
+    "5_19": {
+      "actions": {
+        "browser": 3,
+        "media": 1,
+        "web_search": 1
+      },
+      "count": 5,
+      "common_action": "browser"
+    },
+    "6_15": {
+      "actions": {
+        "browser": 1
+      },
+      "count": 1,
+      "common_action": "browser"
+    },
+    "6_17": {
+      "actions": {
+        "web_search": 2,
+        "text_delivery": 3,
+        "system": 2,
+        "info": 1
+      },
+      "count": 8,
+      "common_action": "text_delivery"
+    },
+    "6_18": {
+      "actions": {
+        "web_search": 1,
+        "memory": 1
       },
       "count": 2,
       "common_action": "web_search"
