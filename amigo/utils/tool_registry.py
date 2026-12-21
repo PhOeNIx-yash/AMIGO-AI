@@ -44,6 +44,7 @@ import amigo.services.os_automation as os_automation
 from amigo.core.reminder_timer import (
     get_active_data,
     handle_cancel_reminder,
+    handle_complete_reminder,
     handle_list_reminders,
     handle_set_reminder,
     handle_set_timer,
@@ -82,11 +83,11 @@ _AUDIO_PEAK_THRESHOLD = _env_float("AMIGO_AUDIO_PEAK_THRESHOLD", 0.0005)
 _MEDIA_CACHE_TTL_SECONDS = _env_float("AMIGO_MEDIA_CACHE_TTL", 15.0)
 _MEDIA_COLD_WAIT_SECONDS = _env_float("AMIGO_MEDIA_COLD_WAIT_SECONDS", 0.5)
 _AGENT_MAX_STEPS = _env_int("AMIGO_AGENT_MAX_STEPS", 5)
-_AGENT_STEP_MAX_TOKENS = _env_int("AMIGO_AGENT_MAX_TOKENS", 768)
+_AGENT_STEP_MAX_TOKENS = _env_int("AMIGO_AGENT_MAX_TOKENS", 2048)
 _AGENT_TEMPERATURE = _env_float("AMIGO_AGENT_TEMPERATURE", 0.1)
 _AGENT_REPEAT_PENALTY = _env_float("AMIGO_AGENT_REPEAT_PENALTY", 1.05)
 _AGENT_HISTORY_TURNS = _env_int("AMIGO_ROUTER_HISTORY_TURNS", 6)
-_ANSWER_MAX_TOKENS = _env_int("AMIGO_ANSWER_MAX_TOKENS", 650)
+_ANSWER_MAX_TOKENS = _env_int("AMIGO_ANSWER_MAX_TOKENS", 1536)
 _VISUAL_SUMMARY_MAX_TOKENS = _env_int("AMIGO_VISUAL_SUMMARY_MAX_TOKENS", 140)
 _POWER_GRACE_SECONDS = _env_int("AMIGO_POWER_GRACE_SECONDS", 30)
 _FILE_RESULT_LIMIT = _env_int("AMIGO_FILE_RESULT_LIMIT", 5)
@@ -2060,6 +2061,13 @@ def _tool_update_reminder(params, query, spoken):
     return _reminder_result(handle_update_reminder(params), "reminder_updated")
 
 
+def _tool_complete_reminder(params, query, spoken):
+    params = dict(params) if isinstance(params, dict) else {}
+    if params.get("id") and not params.get("reminder_id"):
+        params["reminder_id"] = params["id"]
+    return _reminder_result(handle_complete_reminder(params), "reminder_completed")
+
+
 def _tool_list_reminders(params, query, spoken):
     return _reminder_result(handle_list_reminders(), "schedule_list")
 
@@ -2487,6 +2495,8 @@ def _domain_schedule(params, query, spoken):
         return _tool_set_reminder(params, query, spoken)
     if action == "update_reminder":
         return _tool_update_reminder(params, query, spoken)
+    if action == "complete":
+        return _tool_complete_reminder(params, query, spoken)
     if action == "list":
         return _tool_list_reminders(params, query, spoken)
     if action == "cancel":
@@ -2730,6 +2740,7 @@ UI_TOOL_HANDLERS: dict[str, Any] = {
     "update_timer":         _tool_update_timer,
     "set_reminder":         _tool_set_reminder,
     "update_reminder":      _tool_update_reminder,
+    "complete_reminder":    _tool_complete_reminder,
     "list_reminders":       _tool_list_reminders,
     "cancel_reminder":      _tool_cancel_reminder,
     "snooze_reminder":      _tool_snooze_reminder,
@@ -2893,15 +2904,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _tool(
         "schedule",
-        "Manage countdown timers, scheduled reminders, focus sessions, and daily morning briefings.",
+        "Manage countdown timers, scheduled reminders, untimed tasks/to-dos (omit time), completion status, focus sessions, and daily morning briefings.",
         {
-            "action": _p("string", "Schedule operation", enum=["set_timer", "update_timer", "set_reminder", "update_reminder", "list", "cancel", "snooze", "focus_mode", "briefing"]),
+            "action": _p("string", "Schedule operation", enum=["set_timer", "update_timer", "set_reminder", "update_reminder", "complete", "list", "cancel", "snooze", "focus_mode", "briefing"]),
             "duration": _p("string", "Duration description (e.g. '5 minutes', '30s')"),
             "seconds": _p("integer", "Duration in seconds", minimum=1),
-            "time": _p("string", "Target time or offset for a reminder"),
-            "message": _p("string", "Reminder text, timer label, or focus goal"),
-            "query": _p("string", "Existing timer/reminder text to match"),
-            "id": _p("string", "Timer or reminder ID"),
+            "time": _p("string", "Optional target time or offset for a reminder (omit for an untimed task/to-do)"),
+            "message": _p("string", "Reminder/task text, timer label, or focus goal"),
+            "priority": _p("string", "Optional task/reminder priority", enum=["low", "medium", "high"]),
+            "done": _p("boolean", "Completion state for complete/update_reminder (default true for complete)"),
+            "clear_time": _p("boolean", "True to convert a timed reminder into an untimed task"),
+            "query": _p("string", "Existing timer/reminder/task text to match"),
+            "id": _p("string", "Timer, reminder, or task ID"),
             "all": _p("boolean", "True to cancel all active timers/reminders"),
         },
         ["action"],
@@ -3037,6 +3051,7 @@ TOOL_CARD_TYPES: dict[str, str] = {
     "update_timer": "timer",
     "set_reminder": "reminder",
     "update_reminder": "reminder",
+    "complete_reminder": "reminder",
     "list_reminders": "reminder",
     "cancel_reminder": "reminder",
     "snooze_reminder": "reminder",
@@ -3085,12 +3100,6 @@ def _rebuild_tool_indexes() -> None:
 
 
 _rebuild_tool_indexes()
-
-
-def invalidate_tool_schema_cache() -> None:
-    global _CORE_OPENAI_TOOLS_CACHE
-    with _state_lock:
-        _CORE_OPENAI_TOOLS_CACHE = None
 
 
 def get_core_openai_tools() -> list[dict[str, Any]]:
@@ -3215,6 +3224,7 @@ def _canonical_ui_tool_name(domain_tool: str, params: dict[str, Any]) -> str:
             "update_timer": "update_timer",
             "set_reminder": "set_reminder",
             "update_reminder": "update_reminder",
+            "complete": "complete_reminder",
             "list": "list_reminders",
             "cancel": "cancel_reminder",
             "snooze": "snooze_reminder",

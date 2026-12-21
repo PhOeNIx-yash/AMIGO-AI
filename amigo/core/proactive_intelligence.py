@@ -62,11 +62,25 @@ class ProactiveState:
     last_hour_reset: float = field(default_factory=time.time)
     active_window_start: float = field(default_factory=time.time)
     current_window_title: str = ""
+    current_app_name: str = ""
     recent_suggestions: List[Dict] = field(default_factory=list)
     learned_patterns: Dict = field(default_factory=dict)
     user_routines: Dict = field(default_factory=dict)
     dismissed_suggestions: List = field(default_factory=list)
     acknowledged_suggestions: List = field(default_factory=list)
+
+
+def _minutes_until(ts_str: str) -> Optional[float]:
+    """Safely compute minutes from now until an ISO timestamp (aware or naive)."""
+    raw = (ts_str or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        now = datetime.datetime.now(dt.tzinfo) if dt.tzinfo else datetime.datetime.now()
+        return (dt - now).total_seconds() / 60.0
+    except Exception:
+        return None
 
 
 def _parse_proactive_json(raw: str) -> Optional[Dict[str, Any]]:
@@ -181,12 +195,11 @@ class ProactiveIntelligence:
         self._running = True
         self._stop_event.clear()
         now = time.time()
-        # Initialize check timestamps so alerts don't burst on startup,
-        # while allowing the first contextual check ~2 minutes after launch
-        if not self.state.last_weather_check:
-            self.state.last_weather_check = now
-        if not self.state.last_calendar_check:
-            self.state.last_calendar_check = now
+        # Allow weather & calendar to populate right away when not cached in memory
+        if self._latest_weather is None:
+            self.state.last_weather_check = 0
+        if not self._upcoming_events:
+            self.state.last_calendar_check = 0
         if not self.state.last_system_check:
             self.state.last_system_check = now
         cooldown_s = self.config.get("notification_cooldown_minutes", 45) * 60
@@ -345,7 +358,6 @@ class ProactiveIntelligence:
             if is_outlook_available():
                 events = get_upcoming_events(days=1) or []
                 self._upcoming_events = events[:5]
-                current_time = datetime.datetime.now()
 
                 for event in events:
                     subject = event.get("subject", "Event")
@@ -356,23 +368,19 @@ class ProactiveIntelligence:
                         continue
 
                     if start_str:
-                        try:
-                            start_time = datetime.datetime.fromisoformat(start_str.replace("Z", "+00:00"))
-                            diff = (start_time - current_time).total_seconds() / 60
-                            if 0 < diff <= 15:
-                                self._alerted_calendar_events.add(event_id)
-                                msg = dialogue.format_event_notification(
-                                    "calendar_event_upcoming",
-                                    {"minutes": int(diff), "subject": subject, "start": start_str},
-                                )
-                                self._send_notification(
-                                    "calendar_soon",
-                                    msg,
-                                    level="info",
-                                    is_priority=True,
-                                )
-                        except Exception:
-                            pass
+                        diff = _minutes_until(start_str)
+                        if diff is not None and 0 < diff <= 15:
+                            self._alerted_calendar_events.add(event_id)
+                            msg = dialogue.format_event_notification(
+                                "calendar_event_upcoming",
+                                {"minutes": int(diff), "subject": subject, "start": start_str},
+                            )
+                            self._send_notification(
+                                "calendar_soon",
+                                msg,
+                                level="info",
+                                is_priority=True,
+                            )
         except Exception as e:
             logger.debug(f"Calendar check error: {e}")
 
@@ -389,23 +397,34 @@ class ProactiveIntelligence:
         except Exception:
             pass
 
-        # Foreground window title
+        # Foreground app & window title (via OS automation helper)
         app_name = ""
         window_title = ""
         browser_url = ""
         try:
-            from amigo.services.screen_vision import get_active_window_title
-            window_title = get_active_window_title()
+            from amigo.services.os_automation import get_foreground_window_info
+            fg = get_foreground_window_info() or {}
+            app_name = str(fg.get("process") or "").strip()
+            window_title = str(fg.get("title") or "").strip()
         except Exception:
             pass
+        if not window_title:
+            try:
+                from amigo.services.screen_vision import get_active_window_title
+                window_title = get_active_window_title()
+            except Exception:
+                pass
 
-        # Continuous focus duration in current window
-        if window_title and window_title == self.state.current_window_title:
+        # Track continuous focus per app so tab/file switches inside the same app don't reset the timer
+        focus_key = app_name.lower() if app_name else window_title
+        prev_key = self.state.current_app_name.lower() if self.state.current_app_name else self.state.current_window_title
+        if focus_key and focus_key == prev_key:
             focus_minutes = max(0, int((now - self.state.active_window_start) / 60))
         else:
-            self.state.current_window_title = window_title
             self.state.active_window_start = now
             focus_minutes = 0
+        self.state.current_app_name = app_name
+        self.state.current_window_title = window_title
 
         dt = datetime.datetime.now()
         hour = dt.hour
@@ -429,13 +448,9 @@ class ProactiveIntelligence:
                     continue
                 t_str = str(r.get("target_time") or "")
                 if t_str:
-                    try:
-                        t_dt = datetime.datetime.fromisoformat(t_str.replace("Z", "+00:00"))
-                        mins = (t_dt - dt).total_seconds() / 60
-                        if 0 <= mins <= 120:
-                            upcoming_reminders.append(f"{r.get('message', 'Reminder')} (in {int(mins)}m)")
-                    except Exception:
-                        pass
+                    mins = _minutes_until(t_str)
+                    if mins is not None and 0 <= mins <= 120:
+                        upcoming_reminders.append(f"{r.get('message', 'Reminder')} (in {int(mins)}m)")
         except Exception:
             pass
 
@@ -507,7 +522,10 @@ class ProactiveIntelligence:
             ]
             routine_key = f"{datetime.datetime.now().weekday()}_{ctx['hour']}"
             routine = self.state.user_routines.get(routine_key, {})
-            common_action = routine.get("common_action") if routine.get("count", 0) >= 3 else None
+            top_habits = ""
+            if isinstance(routine.get("actions"), dict) and routine.get("count", 0) >= 3:
+                sorted_acts = sorted(routine["actions"].items(), key=lambda x: x[1], reverse=True)[:2]
+                top_habits = ", ".join(f"{k} ({v}x)" for k, v in sorted_acts)
 
             ctx_lines = [
                 f"- User: {ctx['user_name']}",
@@ -532,8 +550,8 @@ class ProactiveIntelligence:
                 ctx_lines.append(f"- Battery: {ctx['battery']}")
             if ctx["current_media"]:
                 ctx_lines.append(f"- Media Playing: {ctx['current_media']}")
-            if common_action:
-                ctx_lines.append(f"- Learned Habit at this hour: user often uses '{common_action}'")
+            if top_habits:
+                ctx_lines.append(f"- Learned Habits at this hour: {top_habits}")
             if self.state.dismissed_suggestions:
                 ctx_lines.append(f"- Dismissed topics (DO NOT repeat): {', '.join(self.state.dismissed_suggestions[-8:])}")
             if recent_lines:
@@ -572,10 +590,12 @@ class ProactiveIntelligence:
                 response_format={"type": "json_object"},
             )
             if not res:
+                logger.debug("[Proactive] LLM returned empty response")
                 return None
 
             parsed = _parse_proactive_json(res)
             if not isinstance(parsed, dict) or not parsed.get("notify"):
+                logger.debug("[Proactive] LLM chose not to notify: %s", (res or "")[:160])
                 return None
             msg = str(parsed.get("message") or "").strip().strip('"')
             if not msg or len(msg) < 6 or len(msg.split()) > 28:
@@ -849,13 +869,22 @@ def get_morning_briefing_data() -> dict:
 
     rems = load_reminders()
     today_rems = []
+    open_tasks = []
     today_str = datetime.date.today().isoformat()
     for r in rems:
-        if not r.get("done") and today_str in str(r.get("target_time", "")):
+        if r.get("done"):
+            continue
+        raw_time = r.get("target_time")
+        if raw_time is None or str(raw_time).strip() == "":
+            item = {"id": r.get("id"), "message": r.get("message", "")}
+            if r.get("priority"):
+                item["priority"] = r["priority"]
+            open_tasks.append(item)
+        elif today_str in str(raw_time):
             today_rems.append({
                 "id": r.get("id"),
                 "message": r.get("message", ""),
-                "target_time": r.get("target_time"),
+                "target_time": raw_time,
             })
 
     battery_info = None
@@ -898,6 +927,8 @@ def get_morning_briefing_data() -> dict:
     return {
         "reminders_due_today": today_rems,
         "reminders_count": len(today_rems),
+        "open_tasks": open_tasks,
+        "open_tasks_count": len(open_tasks),
         "battery": battery_info,
         "weather": weather_info,
         "events_today": upcoming_events,

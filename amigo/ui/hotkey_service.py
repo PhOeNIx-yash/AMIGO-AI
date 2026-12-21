@@ -263,7 +263,18 @@ def set_broadcast_callback(callback: Callable[[str, dict[str, Any]], None] | Non
 
 
 def _get_inprocess_server_module() -> Any | None:
-    for mod_name in ("amigo.ui.server", "ui_server", "__main__"):
+    with _state_lock:
+        cb = _broadcast_callback
+    cb_owner = getattr(cb, "__self__", None)
+    candidates = ("__main__", "amigo.ui.server", "ui_server")
+    if cb_owner is not None:
+        for mod_name in candidates:
+            mod = sys.modules.get(mod_name)
+            if mod is None or mod is sys.modules.get(__name__):
+                continue
+            if getattr(mod, "broadcaster", None) is cb_owner:
+                return mod
+    for mod_name in candidates:
         mod = sys.modules.get(mod_name)
         if mod is None or mod is sys.modules.get(__name__):
             continue

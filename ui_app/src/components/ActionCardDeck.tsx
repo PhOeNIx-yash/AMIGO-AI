@@ -135,7 +135,7 @@ function hslToHex(h: number, s: number, l: number): string {
   else if (hue < 180) [r, g, b] = [0, c, x];
   else if (hue < 240) [r, g, b] = [0, x, c];
   else if (hue < 300) [r, g, b] = [x, 0, c];
-  else [r, g, b] = [c, 0, x];
+  else[r, g, b] = [c, 0, x];
   const toHex = (v: number) =>
     Math.round((v + m) * 255)
       .toString(16)
@@ -460,11 +460,10 @@ class CardErrorBoundary extends React.Component<
     if (this.state.hasError) {
       return (
         <div
-          className={`flex items-center gap-2.5 rounded-[22px] border px-4 py-3 text-xs backdrop-blur-xl ${
-            this.props.isDark
-              ? "border-rose-400/20 bg-rose-950/40 text-rose-200"
-              : "border-rose-200 bg-rose-50/90 text-rose-700"
-          }`}
+          className={`flex items-center gap-2.5 rounded-[22px] border px-4 py-3 text-xs backdrop-blur-xl ${this.props.isDark
+            ? "border-rose-400/20 bg-rose-950/40 text-rose-200"
+            : "border-rose-200 bg-rose-50/90 text-rose-700"
+            }`}
         >
           <AlertCircle className="h-4 w-4 shrink-0" />
           <span>Unable to display this live activity card.</span>
@@ -566,11 +565,11 @@ const LiveActivityShell: React.FC<LiveActivityShellProps> = React.memo(
           prefersReducedMotion
             ? { duration: 0.14 }
             : {
-                ...fluidSpring,
-                delay: entranceDelay,
-                opacity: { duration: 0.28, delay: entranceDelay },
-                filter: { duration: 0.3, delay: entranceDelay },
-              }
+              ...fluidSpring,
+              delay: entranceDelay,
+              opacity: { duration: 0.28, delay: entranceDelay },
+              filter: { duration: 0.3, delay: entranceDelay },
+            }
         }
         style={{
           boxShadow: isDark
@@ -581,9 +580,8 @@ const LiveActivityShell: React.FC<LiveActivityShellProps> = React.memo(
             : withAlpha(accent, 0.22),
           transition: `box-shadow ${SMOOTH_COLOR_TRANSITION}, border-color ${SMOOTH_COLOR_TRANSITION}`,
         }}
-        className={`group relative isolate overflow-hidden rounded-[28px] border backdrop-blur-2xl backdrop-saturate-150 ${
-          compact ? "p-4" : "p-4 sm:p-5"
-        } ${isDark ? "text-white" : "text-slate-900"}`}
+        className={`group relative isolate overflow-hidden rounded-[28px] border backdrop-blur-2xl backdrop-saturate-150 ${compact ? "p-4" : "p-4 sm:p-5"
+          } ${isDark ? "text-white" : "text-slate-900"}`}
       >
         {/* Crossfading Base Surface Gradient */}
         <AnimatePresence mode="sync" initial={false}>
@@ -649,9 +647,8 @@ const LiveActivityShell: React.FC<LiveActivityShellProps> = React.memo(
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 opacity-0 transition-opacity duration-300 group-hover:opacity-100"
             style={{
-              background: `radial-gradient(280px circle at var(--px, 50%) var(--py, 50%), ${
-                isDark ? "rgba(255,255,255,0.085)" : "rgba(255,255,255,0.48)"
-              }, transparent 68%)`,
+              background: `radial-gradient(280px circle at var(--px, 50%) var(--py, 50%), ${isDark ? "rgba(255,255,255,0.085)" : "rgba(255,255,255,0.48)"
+                }, transparent 68%)`,
             }}
           />
         )}
@@ -783,15 +780,15 @@ const WEATHER_PALETTES: Record<WeatherKind, WeatherPalette> = {
   },
   fog: {
     kind: "fog",
-    accent: "#cbd5e1",
+    accent: "#d6cbb8",
     secondaryAccent: "#94a3b8",
     skyDark:
-      "linear-gradient(145deg, #333e4f 0%, #232b38 54%, #141923 100%)",
+      "linear-gradient(145deg, #3c3a3a 0%, #2a2e38 52%, #151922 100%)",
     skyLight:
-      "linear-gradient(145deg, #e4ebf2 0%, #f1f5f8 60%, #ffffff 100%)",
-    orbColor: "rgba(203, 213, 225, 0.38)",
-    iconColorDark: "#e2e8f0",
-    iconColorLight: "#475569",
+      "linear-gradient(145deg, #ece8df 0%, #eff2f5 60%, #ffffff 100%)",
+    orbColor: "rgba(214, 203, 184, 0.36)",
+    iconColorDark: "#e5dec9",
+    iconColorLight: "#57534e",
     Icon: CloudFog,
   },
 };
@@ -813,7 +810,14 @@ function resolveWeatherPalette(iconType: string, isDay?: unknown): WeatherPalett
   if (key.includes("snow") || key.includes("ice") || key.includes("sleet") || key.includes("blizzard")) {
     return WEATHER_PALETTES.snow;
   }
-  if (key.includes("fog") || key.includes("mist") || key.includes("haze") || key.includes("smoke") || key.includes("dust")) {
+  if (
+    key.includes("fog") ||
+    key.includes("mist") ||
+    key.includes("haze") ||
+    key.includes("smog") ||
+    key.includes("smoke") ||
+    key.includes("dust")
+  ) {
     return WEATHER_PALETTES.fog;
   }
   if (key.includes("partly") || key.includes("scattered") || key.includes("broken")) {
@@ -834,14 +838,19 @@ function deriveWeatherAdvisory(opts: {
   windKmph: number | null;
   humidity: number | null;
   kind: WeatherKind;
+  condition?: string;
 }): { label: string; tone: "warn" | "info" | "calm" } | null {
-  const { tempC, uv, windKmph, humidity, kind } = opts;
+  const { tempC, uv, windKmph, humidity, kind, condition = "" } = opts;
+  const condLower = condition.toLowerCase();
   if (kind === "thunderstorm") return { label: "Storm", tone: "warn" };
+  if (condLower.includes("smog") || condLower.includes("smoke")) return { label: "Smoggy", tone: "warn" };
   if (uv !== null && uv >= 8) return { label: `UV ${uv}`, tone: "warn" };
   if (tempC !== null && tempC >= 38) return { label: "Heat", tone: "warn" };
   if (tempC !== null && tempC <= 0) return { label: "Freezing", tone: "warn" };
   if (windKmph !== null && windKmph >= 40) return { label: "Windy", tone: "info" };
   if (kind === "rain") return { label: "Umbrella", tone: "info" };
+  if (kind === "fog") return { label: "Hazy", tone: "info" };
+  if (kind === "snow") return { label: "Snow", tone: "info" };
   if (uv !== null && uv >= 6) return { label: `UV ${uv}`, tone: "info" };
   if (humidity !== null && humidity >= 82 && tempC !== null && tempC >= 26) {
     return { label: "Humid", tone: "info" };
@@ -855,6 +864,22 @@ function deriveWeatherAdvisory(opts: {
     return { label: "Pleasant", tone: "calm" };
   }
   return null;
+}
+
+function thermalColorForC(c: number): string {
+  if (c <= -4) return "#818cf8"; // icy indigo
+  if (c <= 3) return "#38bdf8";  // freezing sky
+  if (c <= 11) return "#22d3ee"; // cold cyan
+  if (c <= 18) return "#2dd4bf"; // cool teal
+  if (c <= 24) return "#34d399"; // mild emerald
+  if (c <= 30) return "#fbbf24"; // warm amber
+  if (c <= 35) return "#fb923c"; // hot orange
+  return "#fb7185";              // extreme coral-red
+}
+
+function buildThermalBarGradient(minC: number, maxC: number): string {
+  const midC = (minC + maxC) / 2;
+  return `linear-gradient(90deg, ${thermalColorForC(minC)} 0%, ${thermalColorForC(midC)} 52%, ${thermalColorForC(maxC)} 100%)`;
 }
 
 const RAIN_LAYER_FRONT = [
@@ -930,32 +955,20 @@ const WeatherAtmosphere: React.FC<{
           style={{ background: `radial-gradient(circle, ${orbColor}, transparent 68%)` }}
         />
 
-        {/* Clear / Sunny: Rotating golden sunbeam halo + lens flare */}
+        {/* Clear / Sunny: Soft ambient golden sun bloom (no hard striped rays) */}
         {(kind === "sunny" || kind === "partly-cloudy") && (
-          <>
-            <motion.div
-              className="absolute -right-16 -top-20 h-60 w-60 rounded-full"
-              style={{
-                opacity: kind === "sunny" ? (isDark ? 0.26 : 0.34) : isDark ? 0.14 : 0.2,
-                background:
-                  "repeating-conic-gradient(from 0deg, rgba(254,240,138,0.55) 0deg 10deg, transparent 10deg 30deg)",
-                maskImage: "radial-gradient(circle, black 22%, transparent 68%)",
-                WebkitMaskImage: "radial-gradient(circle, black 22%, transparent 68%)",
-              }}
-              animate={animateEnabled ? { rotate: 360 } : undefined}
-              transition={{ duration: 42, repeat: Infinity, ease: "linear" }}
-            />
-            <motion.div
-              className="absolute -right-4 -top-6 h-28 w-28 rounded-full"
-              style={{
-                background: isDark
-                  ? "radial-gradient(circle, rgba(254,240,138,0.45) 0%, rgba(251,191,36,0.16) 48%, transparent 72%)"
-                  : "radial-gradient(circle, rgba(251,191,36,0.5) 0%, rgba(253,224,71,0.18) 50%, transparent 72%)",
-              }}
-              animate={animateEnabled ? { scale: [0.95, 1.09, 0.95] } : undefined}
-              transition={{ duration: 5.5, repeat: Infinity, ease: "easeInOut" }}
-            />
-          </>
+          <motion.div
+            className="absolute -right-8 -top-10 h-44 w-44 rounded-full blur-2xl"
+            style={{
+              background: isDark
+                ? kind === "sunny"
+                  ? "radial-gradient(circle, rgba(254,240,138,0.42) 0%, rgba(251,191,36,0.16) 45%, transparent 72%)"
+                  : "radial-gradient(circle, rgba(251,191,36,0.24) 0%, transparent 68%)"
+                : "radial-gradient(circle, rgba(251,191,36,0.42) 0%, rgba(253,224,71,0.16) 48%, transparent 72%)",
+            }}
+            animate={animateEnabled ? { scale: [0.94, 1.08, 0.94], opacity: [0.75, 1, 0.75] } : undefined}
+            transition={{ duration: 6, repeat: animateEnabled ? Infinity : 0, ease: "easeInOut" }}
+          />
         )}
 
         {/* Clear Night: Twinkling starfield + silver moon aura */}
@@ -1216,8 +1229,9 @@ const WeatherCard: React.FC<{
         windKmph,
         humidity,
         kind: palette.kind,
+        condition,
       }),
-    [resolvedTempC, uv, windKmph, humidity, palette.kind]
+    [resolvedTempC, uv, windKmph, humidity, palette.kind, condition]
   );
 
   const rangeProgress = useMemo(() => {
@@ -1230,12 +1244,13 @@ const WeatherCard: React.FC<{
     );
   }, [hasRange, resolvedTempC, minCNum, maxCNum]);
 
-  const windDisplay =
+  const windValue =
     windKmph === null
       ? "--"
       : unit === "C"
-        ? `${Math.round(windKmph)} km/h`
-        : `${Math.round(windKmph * 0.621371)} mph`;
+        ? String(Math.round(windKmph))
+        : String(Math.round(windKmph * 0.621371));
+  const windUnit = unit === "C" ? "km/h" : "mph";
 
   return (
     <LiveActivityShell
@@ -1261,19 +1276,18 @@ const WeatherCard: React.FC<{
           </h4>
           {advisory && (
             <span
-              className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold backdrop-blur-md border transition-colors duration-500 ${
-                advisory.tone === "warn"
+              className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold backdrop-blur-md border transition-colors duration-500 ${advisory.tone === "warn"
+                ? isDark
+                  ? "bg-amber-400/20 border-amber-300/35 text-amber-100"
+                  : "bg-amber-500/12 border-amber-500/25 text-amber-800"
+                : advisory.tone === "calm"
                   ? isDark
-                    ? "bg-amber-400/20 border-amber-300/35 text-amber-100"
-                    : "bg-amber-500/12 border-amber-500/25 text-amber-800"
-                  : advisory.tone === "calm"
-                    ? isDark
-                      ? "bg-emerald-400/18 border-emerald-300/30 text-emerald-100"
-                      : "bg-emerald-500/12 border-emerald-500/25 text-emerald-800"
-                    : isDark
-                      ? "bg-white/15 border-white/20 text-white"
-                      : "bg-sky-500/12 border-sky-500/25 text-sky-800"
-              }`}
+                    ? "bg-emerald-400/18 border-emerald-300/30 text-emerald-100"
+                    : "bg-emerald-500/12 border-emerald-500/25 text-emerald-800"
+                  : isDark
+                    ? "bg-white/15 border-white/20 text-white"
+                    : "bg-sky-500/12 border-sky-500/25 text-sky-800"
+                }`}
             >
               {advisory.label}
             </span>
@@ -1283,11 +1297,10 @@ const WeatherCard: React.FC<{
         <div
           role="radiogroup"
           aria-label="Temperature unit"
-          className={`relative inline-flex items-center rounded-full p-0.5 border text-[10px] font-semibold backdrop-blur-md ${
-            isDark
-              ? "bg-black/25 border-white/15"
-              : "bg-white/70 border-slate-900/10"
-          }`}
+          className={`relative inline-flex items-center rounded-full p-0.5 border text-[10px] font-semibold backdrop-blur-md ${isDark
+            ? "bg-black/25 border-white/15"
+            : "bg-white/70 border-slate-900/10"
+            }`}
         >
           {(["C", "F"] as const).map((u) => {
             const active = unit === u;
@@ -1302,15 +1315,14 @@ const WeatherCard: React.FC<{
                   sfx.playClick?.();
                   setUnit(u);
                 }}
-                className={`relative z-10 px-2 py-0.5 rounded-full transition-colors cursor-pointer ${
-                  active
-                    ? isDark
-                      ? "text-slate-950"
-                      : "text-white"
-                    : isDark
-                      ? "text-white/75 hover:text-white"
-                      : "text-slate-600 hover:text-slate-950"
-                }`}
+                className={`relative z-10 px-2 py-0.5 rounded-full transition-colors cursor-pointer ${active
+                  ? isDark
+                    ? "text-slate-950"
+                    : "text-white"
+                  : isDark
+                    ? "text-white/75 hover:text-white"
+                    : "text-slate-600 hover:text-slate-950"
+                  }`}
               >
                 {active && (
                   <motion.span
@@ -1320,12 +1332,11 @@ const WeatherCard: React.FC<{
                         ? { duration: 0.1 }
                         : { type: "spring", stiffness: 520, damping: 32 }
                     }
-                    className={`absolute inset-0 rounded-full -z-10 shadow-sm ${
-                      isDark ? "bg-white" : "bg-slate-900"
-                    }`}
+                    className={`absolute inset-0 rounded-full -z-10 ${isDark ? "bg-white/22 backdrop-blur-md shadow-inner" : "bg-slate-900/85 shadow-sm"
+                      }`}
                   />
                 )}
-                °{u}
+                <span className={active && isDark ? "text-white" : ""}>°{u}</span>
               </button>
             );
           })}
@@ -1344,10 +1355,10 @@ const WeatherCard: React.FC<{
               transition={{ duration: 0.18 }}
               className="flex items-start tabular-nums leading-none"
             >
-              <span className="text-[48px] sm:text-[54px] font-light tracking-[-0.04em]">
+              <span className="text-[50px] sm:text-[56px] font-medium tracking-[-0.045em]">
                 {tempDisplay}
               </span>
-              <span className="text-2xl sm:text-[28px] font-light opacity-85 mt-1">
+              <span className="text-2xl sm:text-[28px] font-light opacity-75 mt-1">
                 °
               </span>
             </motion.div>
@@ -1355,46 +1366,32 @@ const WeatherCard: React.FC<{
 
           <div className="mt-1.5 flex items-center gap-2 flex-wrap">
             <span
-              className={`text-xs sm:text-[13px] font-medium ${
-                isDark ? "text-white/90" : "text-slate-800"
-              }`}
+              className={`text-[13px] font-medium tracking-tight ${isDark ? "text-white/90" : "text-slate-800"
+                }`}
             >
               {condition}
             </span>
-            {hasRange && (
-              <span
-                className={`text-xs tabular-nums ${
-                  isDark ? "text-white/65" : "text-slate-500"
-                }`}
-              >
-                H:{formatTemp(maxCNum)}° · L:{formatTemp(minCNum)}°
-              </span>
-            )}
           </div>
         </div>
 
-        {/* Sculpted Floating Weather Emblem with Smooth Icon Morph */}
+        {/* Borderless Floating Weather Emblem with Soft Halo */}
         <motion.div
           animate={
             !animateAmbient
               ? undefined
               : palette.kind === "sunny"
-                ? { rotate: [0, 8, -8, 0], scale: [1, 1.05, 1] }
-                : { y: [0, -4, 0] }
+                ? { rotate: [0, 6, -6, 0], scale: [1, 1.05, 1] }
+                : { y: [0, -5, 0] }
           }
           transition={{
-            duration: 5,
+            duration: 5.2,
             repeat: animateAmbient ? Infinity : 0,
             ease: "easeInOut",
           }}
-          className={`relative flex h-16 w-16 shrink-0 items-center justify-center rounded-[20px] border backdrop-blur-xl shadow-lg ${
-            isDark
-              ? "border-white/20 bg-white/[0.11]"
-              : "border-white/90 bg-white/80"
-          }`}
+          className="relative flex h-16 w-16 shrink-0 items-center justify-center"
         >
           <div
-            className="pointer-events-none absolute inset-1 rounded-2xl opacity-55 blur-md"
+            className="pointer-events-none absolute inset-0 rounded-full opacity-55 blur-xl"
             style={{
               backgroundColor: palette.orbColor,
               transition: `background-color ${SMOOTH_COLOR_TRANSITION}`,
@@ -1406,41 +1403,37 @@ const WeatherCard: React.FC<{
               initial={prefersReducedMotion ? false : { scale: 0.72, opacity: 0, rotate: -12 }}
               animate={{ scale: 1, opacity: 1, rotate: 0 }}
               exit={prefersReducedMotion ? undefined : { scale: 0.72, opacity: 0, rotate: 12 }}
-              transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-              className="relative drop-shadow-sm"
+              transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+              className="relative drop-shadow-[0_6px_18px_rgba(0,0,0,0.28)]"
               style={{
                 color: isDark ? palette.iconColorDark : palette.iconColorLight,
               }}
             >
-              <WeatherIcon className="h-8 w-8 stroke-[1.75]" />
+              <WeatherIcon className="h-11 w-11 stroke-[1.6]" />
             </motion.span>
           </AnimatePresence>
         </motion.div>
       </div>
 
-      {/* Thermal Day-Range Spectrum Pill */}
-      {rangeProgress !== null && (
+      {/* Temperature-Accurate Range Spectrum Pill */}
+      {rangeProgress !== null && minCNum !== null && maxCNum !== null && (
         <div className="mt-3.5 flex items-center gap-2.5 text-[11px] font-medium tabular-nums">
           <span className={isDark ? "text-white/65" : "text-slate-500"}>
             {formatTemp(minCNum)}°
           </span>
           <div
-            className={`relative h-[6px] flex-1 rounded-full ${
-              isDark ? "bg-black/25" : "bg-slate-900/10"
-            }`}
+            className={`relative h-[6px] flex-1 rounded-full ${isDark ? "bg-black/25" : "bg-slate-900/10"
+              }`}
           >
             <div
               className="h-full w-full rounded-full"
-              style={{
-                background:
-                  "linear-gradient(90deg, #38bdf8 0%, #34d399 42%, #fbbf24 74%, #fb7185 100%)",
-              }}
+              style={{ background: buildThermalBarGradient(minCNum, maxCNum) }}
             />
             <motion.span
-              initial={false}
-              animate={{ left: `${rangeProgress}%` }}
-              transition={{ duration: 0.45, ease: "easeOut" }}
-              className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 h-3.5 w-3.5 rounded-full bg-white shadow-[0_0_10px_rgba(255,255,255,0.9)] ring-2 ring-slate-900/25"
+              initial={prefersReducedMotion ? false : { left: "0%", scale: 0.6, opacity: 0 }}
+              animate={{ left: `${rangeProgress}%`, scale: 1, opacity: 1 }}
+              transition={{ duration: 0.55, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
+              className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 h-3.5 w-3.5 rounded-full bg-white shadow-[0_0_12px_rgba(255,255,255,0.9)] ring-2 ring-slate-900/25"
               aria-hidden="true"
             />
           </div>
@@ -1452,17 +1445,15 @@ const WeatherCard: React.FC<{
 
       {/* Unified Translucent Liquid Glass Metric Strip */}
       <div
-        className={`mt-3.5 grid grid-cols-3 divide-x rounded-[18px] border backdrop-blur-md ${
-          isDark
-            ? "bg-black/22 border-white/[0.10] divide-white/[0.08]"
-            : "bg-white/65 border-slate-900/[0.07] divide-slate-900/[0.07]"
-        }`}
+        className={`mt-3.5 grid grid-cols-3 divide-x rounded-[18px] border backdrop-blur-md ${isDark
+          ? "bg-black/22 border-white/[0.10] divide-white/[0.08]"
+          : "bg-white/65 border-slate-900/[0.07] divide-slate-900/[0.07]"
+          }`}
       >
         <div className="px-3 py-2.5">
           <div
-            className={`flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider ${
-              isDark ? "text-white/55" : "text-slate-500"
-            }`}
+            className={`flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider ${isDark ? "text-white/55" : "text-slate-500"
+              }`}
           >
             <Thermometer
               className="h-3 w-3 shrink-0"
@@ -1474,36 +1465,55 @@ const WeatherCard: React.FC<{
             <span className="truncate">Feels</span>
           </div>
           <div className="mt-0.5 text-sm font-semibold tabular-nums">
-            {feelsDisplay}°{unit}
+            {feelsDisplay}
+            <span className={`ml-0.5 text-xs font-normal ${isDark ? "text-white/55" : "text-slate-500"}`}>
+              °{unit}
+            </span>
           </div>
         </div>
 
         <div className="px-3 py-2.5">
           <div
-            className={`flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider ${
-              isDark ? "text-white/55" : "text-slate-500"
-            }`}
+            className={`flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider ${isDark ? "text-white/55" : "text-slate-500"
+              }`}
           >
             <Droplets className="h-3 w-3 shrink-0 text-sky-400" />
             <span className="truncate">Humidity</span>
           </div>
           <div className="mt-0.5 text-sm font-semibold tabular-nums">
-            {humidity !== null ? `${Math.round(humidity)}%` : "--"}
+            {humidity !== null ? (
+              <>
+                {Math.round(humidity)}
+                <span className={`ml-0.5 text-xs font-normal ${isDark ? "text-white/55" : "text-slate-500"}`}>
+                  %
+                </span>
+              </>
+            ) : (
+              "--"
+            )}
           </div>
         </div>
 
         <div className="px-3 py-2.5">
           <div
-            className={`flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider ${
-              isDark ? "text-white/55" : "text-slate-500"
-            }`}
+            className={`flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider ${isDark ? "text-white/55" : "text-slate-500"
+              }`}
           >
             <Wind className="h-3 w-3 shrink-0 text-teal-300" />
             <span className="truncate">Wind{uv !== null && uv > 0 ? " · UV" : ""}</span>
           </div>
           <div className="mt-0.5 text-sm font-semibold tabular-nums truncate">
-            {windDisplay}
-            {uv !== null && uv > 0 ? ` · ${uv}` : ""}
+            {windValue}
+            {windValue !== "--" && (
+              <span className={`ml-1 text-xs font-normal ${isDark ? "text-white/55" : "text-slate-500"}`}>
+                {windUnit}
+              </span>
+            )}
+            {uv !== null && uv > 0 && (
+              <span className={`ml-1 text-xs font-normal ${isDark ? "text-white/60" : "text-slate-500"}`}>
+                · {uv}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -1517,11 +1527,10 @@ const WeatherCard: React.FC<{
               sfx.playClick?.();
               setShowDetails((v) => !v);
             }}
-            className={`inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer transition-colors ${
-              isDark
-                ? "text-white/70 hover:text-white"
-                : "text-slate-600 hover:text-slate-950"
-            }`}
+            className={`inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer transition-colors ${isDark
+              ? "text-white/70 hover:text-white"
+              : "text-slate-600 hover:text-slate-950"
+              }`}
           >
             <span>{showDetails ? "Less" : "Atmospheric details"}</span>
             {showDetails ? (
@@ -1544,11 +1553,10 @@ const WeatherCard: React.FC<{
                   {extraTelemetry.map(({ label, value, Icon }) => (
                     <div
                       key={label}
-                      className={`rounded-2xl px-2.5 py-2 border text-[11px] backdrop-blur-md ${
-                        isDark
-                          ? "bg-black/20 border-white/[0.08]"
-                          : "bg-white/75 border-slate-900/[0.06]"
-                      }`}
+                      className={`rounded-2xl px-2.5 py-2 border text-[11px] backdrop-blur-md ${isDark
+                        ? "bg-black/20 border-white/[0.08]"
+                        : "bg-white/75 border-slate-900/[0.06]"
+                        }`}
                     >
                       <div className="flex items-center gap-1 opacity-65 text-[10px]">
                         <Icon className="h-3 w-3" />
@@ -1661,8 +1669,8 @@ const StockCard: React.FC<{
     () =>
       Array.isArray(quote.history)
         ? quote.history
-            .map((v: unknown) => toFiniteNumber(v))
-            .filter((n: number | null): n is number => n !== null)
+          .map((v: unknown) => toFiniteNumber(v))
+          .filter((n: number | null): n is number => n !== null)
         : [],
     [quote.history]
   );
@@ -1859,9 +1867,8 @@ const StockCard: React.FC<{
             </span>
             {quote.exchange && (
               <span
-                className={`text-[10.5px] font-medium truncate ${
-                  isDark ? "text-slate-400" : "text-slate-500"
-                }`}
+                className={`text-[10.5px] font-medium truncate ${isDark ? "text-slate-400" : "text-slate-500"
+                  }`}
               >
                 {quote.exchange}
               </span>
@@ -1881,15 +1888,14 @@ const StockCard: React.FC<{
             initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.92 }}
             animate={{ opacity: 1, scale: 1 }}
             transition={popSpring}
-            className={`mt-1.5 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tabular-nums border ${
-              isUp
-                ? isDark
-                  ? "bg-emerald-500/15 border-emerald-400/25 text-emerald-300"
-                  : "bg-emerald-50 border-emerald-200 text-emerald-700"
-                : isDark
-                  ? "bg-rose-500/15 border-rose-400/25 text-rose-300"
-                  : "bg-rose-50 border-rose-200 text-rose-700"
-            }`}
+            className={`mt-1.5 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tabular-nums border ${isUp
+              ? isDark
+                ? "bg-emerald-500/15 border-emerald-400/25 text-emerald-300"
+                : "bg-emerald-50 border-emerald-200 text-emerald-700"
+              : isDark
+                ? "bg-rose-500/15 border-rose-400/25 text-rose-300"
+                : "bg-rose-50 border-rose-200 text-rose-700"
+              }`}
           >
             {isUp ? (
               <TrendingUp className="h-3 w-3" />
@@ -1926,9 +1932,8 @@ const StockCard: React.FC<{
             setHoverIdx(null);
           }}
           style={{ touchAction: "pan-y" }}
-          className={`relative mt-3 pt-3 w-full cursor-crosshair select-none transition-opacity duration-200 ${
-            loadingRange ? "opacity-45" : "opacity-100"
-          }`}
+          className={`relative mt-3 pt-3 w-full cursor-crosshair select-none transition-opacity duration-200 ${loadingRange ? "opacity-45" : "opacity-100"
+            }`}
         >
           <AnimatePresence>
             {isScrubbing && scrubPctX !== null && (
@@ -2054,11 +2059,10 @@ const StockCard: React.FC<{
         <div
           role="tablist"
           aria-label="Chart timeframe"
-          className={`relative inline-flex items-center rounded-full p-0.5 border ${
-            isDark
-              ? "bg-black/25 border-white/[0.08]"
-              : "bg-slate-900/[0.05] border-slate-900/[0.06]"
-          }`}
+          className={`relative inline-flex items-center rounded-full p-0.5 border ${isDark
+            ? "bg-black/25 border-white/[0.08]"
+            : "bg-slate-900/[0.05] border-slate-900/[0.06]"
+            }`}
         >
           {STOCK_RANGES.map((r) => {
             const active = activeRange === r.key;
@@ -2069,15 +2073,14 @@ const StockCard: React.FC<{
                 role="tab"
                 aria-selected={active}
                 onClick={() => handleRangeChange(r.key)}
-                className={`relative z-10 rounded-full px-2.5 py-1 text-[10.5px] font-semibold transition-colors cursor-pointer ${
-                  active
-                    ? isDark
-                      ? "text-white"
-                      : "text-slate-950"
-                    : isDark
-                      ? "text-slate-400 hover:text-slate-200"
-                      : "text-slate-500 hover:text-slate-800"
-                }`}
+                className={`relative z-10 rounded-full px-2.5 py-1 text-[10.5px] font-semibold transition-colors cursor-pointer ${active
+                  ? isDark
+                    ? "text-white"
+                    : "text-slate-950"
+                  : isDark
+                    ? "text-slate-400 hover:text-slate-200"
+                    : "text-slate-500 hover:text-slate-800"
+                  }`}
               >
                 {active && (
                   <motion.span
@@ -2087,9 +2090,8 @@ const StockCard: React.FC<{
                         ? { duration: 0.1 }
                         : { type: "spring", stiffness: 520, damping: 34 }
                     }
-                    className={`absolute inset-0 rounded-full -z-10 shadow-sm ${
-                      isDark ? "bg-white/[0.16]" : "bg-white"
-                    }`}
+                    className={`absolute inset-0 rounded-full -z-10 shadow-sm ${isDark ? "bg-white/[0.16]" : "bg-white"
+                      }`}
                   />
                 )}
                 {r.label}
@@ -2103,20 +2105,18 @@ const StockCard: React.FC<{
             <button
               type="button"
               onClick={() => handleRangeChange(activeRange, true)}
-              className={`inline-flex items-center gap-1 text-[10.5px] font-medium cursor-pointer ${
-                isDark
-                  ? "text-rose-300 hover:text-rose-200"
-                  : "text-rose-600 hover:text-rose-700"
-              }`}
+              className={`inline-flex items-center gap-1 text-[10.5px] font-medium cursor-pointer ${isDark
+                ? "text-rose-300 hover:text-rose-200"
+                : "text-rose-600 hover:text-rose-700"
+                }`}
             >
               <RefreshCw className="h-2.5 w-2.5" />
               <span className="truncate">{rangeError}</span>
             </button>
           ) : (
             <span
-              className={`inline-flex items-center gap-1.5 text-[10.5px] tabular-nums truncate ${
-                isDark ? "text-slate-400" : "text-slate-500"
-              }`}
+              className={`inline-flex items-center gap-1.5 text-[10.5px] tabular-nums truncate ${isDark ? "text-slate-400" : "text-slate-500"
+                }`}
             >
               {loadingRange && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
               <span>{loadingRange ? "Updating…" : hoverLabel}</span>
@@ -2128,9 +2128,8 @@ const StockCard: React.FC<{
       {/* Compact Day Range + Market Footer */}
       {(dayPos !== null || (low52 !== null && high52 !== null) || (volume !== null && volume > 0) || quoteUrl) && (
         <div
-          className={`mt-3 pt-3 border-t space-y-2.5 text-[11px] ${
-            isDark ? "border-white/[0.08]" : "border-slate-900/[0.07]"
-          }`}
+          className={`mt-3 pt-3 border-t space-y-2.5 text-[11px] ${isDark ? "border-white/[0.08]" : "border-slate-900/[0.07]"
+            }`}
         >
           {dayPos !== null && dayLow !== null && dayHigh !== null && (
             <div className="flex items-center gap-2.5 tabular-nums">
@@ -2138,9 +2137,8 @@ const StockCard: React.FC<{
                 L {dayLow.toFixed(2)}
               </span>
               <div
-                className={`relative h-1.5 flex-1 rounded-full ${
-                  isDark ? "bg-white/10" : "bg-slate-200"
-                }`}
+                className={`relative h-1.5 flex-1 rounded-full ${isDark ? "bg-white/10" : "bg-slate-200"
+                  }`}
               >
                 <div
                   className="h-full rounded-full"
@@ -2184,11 +2182,10 @@ const StockCard: React.FC<{
                 href={quoteUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold shrink-0 border transition-colors ${
-                  isDark
-                    ? "bg-white/[0.07] border-white/[0.11] text-sky-300 hover:bg-white/[0.14]"
-                    : "bg-slate-900/[0.04] border-slate-900/[0.08] text-sky-700 hover:bg-slate-900/[0.08]"
-                }`}
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold shrink-0 border transition-colors ${isDark
+                  ? "bg-white/[0.07] border-white/[0.11] text-sky-300 hover:bg-white/[0.14]"
+                  : "bg-slate-900/[0.04] border-slate-900/[0.08] text-sky-700 hover:bg-slate-900/[0.08]"
+                  }`}
               >
                 <span>Chart</span>
                 <ArrowUpRight className="h-3 w-3" />
@@ -2369,9 +2366,8 @@ const MediaCard: React.FC<{
           <img
             src={thumbUrl}
             alt=""
-            className={`h-full w-full object-cover scale-150 blur-3xl saturate-200 ${
-              isDark ? "opacity-42" : "opacity-26"
-            }`}
+            className={`h-full w-full object-cover scale-150 blur-3xl saturate-200 ${isDark ? "opacity-42" : "opacity-26"
+              }`}
           />
           <div
             className="absolute inset-0"
@@ -2447,11 +2443,10 @@ const MediaCard: React.FC<{
                   repeat: animatePlayback ? Infinity : 0,
                   ease: "linear",
                 }}
-                className={`relative flex h-full w-full items-center justify-center rounded-full border shadow-lg ${
-                  isDark
-                    ? "bg-gradient-to-br from-slate-800 via-slate-900 to-black border-white/20"
-                    : "bg-gradient-to-br from-white via-slate-100 to-slate-200 border-slate-300"
-                }`}
+                className={`relative flex h-full w-full items-center justify-center rounded-full border shadow-lg ${isDark
+                  ? "bg-gradient-to-br from-slate-800 via-slate-900 to-black border-white/20"
+                  : "bg-gradient-to-br from-white via-slate-100 to-slate-200 border-slate-300"
+                  }`}
               >
                 <Disc3
                   className="h-7 w-7"
@@ -2469,17 +2464,15 @@ const MediaCard: React.FC<{
               {p.title || card.title}
             </h4>
             <p
-              className={`mt-0.5 text-xs font-medium truncate ${
-                isDark ? "text-white/75" : "text-slate-600"
-              }`}
+              className={`mt-0.5 text-xs font-medium truncate ${isDark ? "text-white/75" : "text-slate-600"
+                }`}
             >
               {p.artist || card.subtitle || "Media Player"}
             </p>
             <div className="mt-1.5 flex items-center gap-2">
               <span
-                className={`inline-flex items-center gap-1.5 text-[10.5px] font-medium ${
-                  isDark ? "text-white/65" : "text-slate-500"
-                }`}
+                className={`inline-flex items-center gap-1.5 text-[10.5px] font-medium ${isDark ? "text-white/65" : "text-slate-500"
+                  }`}
               >
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${animatePlayback ? "animate-pulse" : ""}`}
@@ -2495,9 +2488,8 @@ const MediaCard: React.FC<{
                   href={mediaUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className={`inline-flex items-center gap-0.5 text-[10.5px] font-semibold transition-opacity hover:opacity-100 ${
-                    isDark ? "text-white/80" : "text-slate-700"
-                  }`}
+                  className={`inline-flex items-center gap-0.5 text-[10.5px] font-semibold transition-opacity hover:opacity-100 ${isDark ? "text-white/80" : "text-slate-700"
+                    }`}
                 >
                   <span>Open</span>
                   <ExternalLink className="h-2.5 w-2.5" />
@@ -2548,11 +2540,10 @@ const MediaCard: React.FC<{
 
       {/* Bottom Unified Control Dock: Adaptive Transport + Dual-Tone Volume Pill */}
       <div
-        className={`mt-4 flex flex-wrap sm:flex-nowrap items-center gap-3 rounded-[20px] px-3 py-2 border backdrop-blur-xl ${
-          isDark
-            ? "bg-black/30 border-white/[0.11]"
-            : "bg-white/75 border-slate-900/[0.07]"
-        }`}
+        className={`mt-4 flex flex-wrap sm:flex-nowrap items-center gap-3 rounded-[20px] px-3 py-2 border backdrop-blur-xl ${isDark
+          ? "bg-black/30 border-white/[0.11]"
+          : "bg-white/75 border-slate-900/[0.07]"
+          }`}
       >
         {/* Transport Buttons */}
         <div className="flex items-center gap-1 shrink-0">
@@ -2561,11 +2552,10 @@ const MediaCard: React.FC<{
             whileHover={prefersReducedMotion ? undefined : { scale: 1.08 }}
             whileTap={prefersReducedMotion ? undefined : { scale: 0.88 }}
             onClick={() => sendMediaAction("prev")}
-            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer ${
-              isDark
-                ? "hover:bg-white/12 text-white/80 hover:text-white"
-                : "hover:bg-slate-900/10 text-slate-700"
-            }`}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer ${isDark
+              ? "hover:bg-white/12 text-white/80 hover:text-white"
+              : "hover:bg-slate-900/10 text-slate-700"
+              }`}
             aria-label="Previous track"
             title="Previous track"
           >
@@ -2580,19 +2570,18 @@ const MediaCard: React.FC<{
             style={
               isPlaying
                 ? {
-                    background: `linear-gradient(135deg, ${liveAccent}, ${liveSecondary})`,
-                    boxShadow: `0 6px 20px -3px ${withAlpha(liveAccent, 0.75)}, inset 0 1px 0 rgba(255,255,255,0.28)`,
-                    transition: `background ${SMOOTH_COLOR_TRANSITION}, box-shadow ${SMOOTH_COLOR_TRANSITION}`,
-                  }
+                  background: `linear-gradient(135deg, ${liveAccent}, ${liveSecondary})`,
+                  boxShadow: `0 6px 20px -3px ${withAlpha(liveAccent, 0.75)}, inset 0 1px 0 rgba(255,255,255,0.28)`,
+                  transition: `background ${SMOOTH_COLOR_TRANSITION}, box-shadow ${SMOOTH_COLOR_TRANSITION}`,
+                }
                 : undefined
             }
-            className={`flex h-9 w-9 items-center justify-center rounded-full shadow-md cursor-pointer transition-colors ${
-              isPlaying
-                ? "text-white"
-                : isDark
-                  ? "bg-white text-slate-950 hover:bg-white/90"
-                  : "bg-slate-900 text-white hover:bg-slate-800"
-            }`}
+            className={`flex h-9 w-9 items-center justify-center rounded-full shadow-md cursor-pointer transition-colors ${isPlaying
+              ? "text-white"
+              : isDark
+                ? "bg-white text-slate-950 hover:bg-white/90"
+                : "bg-slate-900 text-white hover:bg-slate-800"
+              }`}
             aria-label={isPlaying ? "Pause" : "Play"}
             title={isPlaying ? "Pause" : "Play"}
           >
@@ -2619,11 +2608,10 @@ const MediaCard: React.FC<{
             whileHover={prefersReducedMotion ? undefined : { scale: 1.08 }}
             whileTap={prefersReducedMotion ? undefined : { scale: 0.88 }}
             onClick={() => sendMediaAction("next")}
-            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer ${
-              isDark
-                ? "hover:bg-white/12 text-white/80 hover:text-white"
-                : "hover:bg-slate-900/10 text-slate-700"
-            }`}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer ${isDark
+              ? "hover:bg-white/12 text-white/80 hover:text-white"
+              : "hover:bg-slate-900/10 text-slate-700"
+              }`}
             aria-label="Next track"
             title="Next track"
           >
@@ -2634,9 +2622,8 @@ const MediaCard: React.FC<{
         {/* Hairline Divider */}
         <div
           aria-hidden="true"
-          className={`hidden sm:block h-5 w-[1px] shrink-0 ${
-            isDark ? "bg-white/12" : "bg-slate-900/10"
-          }`}
+          className={`hidden sm:block h-5 w-[1px] shrink-0 ${isDark ? "bg-white/12" : "bg-slate-900/10"
+            }`}
         />
 
         {/* Control-Center Thick Glass Volume Slider */}
@@ -2644,11 +2631,10 @@ const MediaCard: React.FC<{
           <button
             type="button"
             onClick={toggleMute}
-            className={`p-1 rounded-full transition-colors cursor-pointer ${
-              isDark
-                ? "text-white/75 hover:text-white hover:bg-white/10"
-                : "text-slate-600 hover:text-slate-950 hover:bg-slate-900/5"
-            }`}
+            className={`p-1 rounded-full transition-colors cursor-pointer ${isDark
+              ? "text-white/75 hover:text-white hover:bg-white/10"
+              : "text-slate-600 hover:text-slate-950 hover:bg-slate-900/5"
+              }`}
             aria-label={volume === 0 ? "Unmute" : "Mute"}
             title={volume === 0 ? "Unmute" : "Mute"}
           >
@@ -2696,9 +2682,8 @@ const MediaCard: React.FC<{
               setIsDraggingVol(false);
             }}
             style={{ touchAction: "none" }}
-            className={`relative flex-1 cursor-pointer rounded-full overflow-hidden transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
-              isDraggingVol ? "h-3.5" : "h-2"
-            } ${isDark ? "bg-white/15" : "bg-slate-900/12"}`}
+            className={`relative flex-1 cursor-pointer rounded-full overflow-hidden transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${isDraggingVol ? "h-3.5" : "h-2"
+              } ${isDark ? "bg-white/15" : "bg-slate-900/12"}`}
           >
             <div
               className="h-full w-full origin-left rounded-full"
@@ -2713,9 +2698,8 @@ const MediaCard: React.FC<{
           </div>
 
           <span
-            className={`text-[11px] font-semibold tabular-nums w-8 text-right ${
-              isDark ? "text-white/75" : "text-slate-600"
-            }`}
+            className={`text-[11px] font-semibold tabular-nums w-8 text-right ${isDark ? "text-white/75" : "text-slate-600"
+              }`}
           >
             {volume}%
           </span>
@@ -2997,11 +2981,10 @@ const TimerCard: React.FC<{
               whileTap={prefersReducedMotion ? undefined : { scale: 0.9 }}
               onClick={handleLap}
               disabled={!running && displaySeconds === 0}
-              className={`flex h-10 w-10 items-center justify-center rounded-full border cursor-pointer disabled:opacity-40 transition-colors ${
-                isDark
-                  ? "bg-white/[0.08] border-white/[0.14] hover:bg-white/[0.15] text-white"
-                  : "bg-slate-900/[0.05] border-slate-900/[0.1] hover:bg-slate-900/[0.1] text-slate-800"
-              }`}
+              className={`flex h-10 w-10 items-center justify-center rounded-full border cursor-pointer disabled:opacity-40 transition-colors ${isDark
+                ? "bg-white/[0.08] border-white/[0.14] hover:bg-white/[0.15] text-white"
+                : "bg-slate-900/[0.05] border-slate-900/[0.1] hover:bg-slate-900/[0.1] text-slate-800"
+                }`}
               aria-label="Record lap"
               title="Record lap"
             >
@@ -3014,11 +2997,10 @@ const TimerCard: React.FC<{
             whileHover={prefersReducedMotion ? undefined : { rotate: -35, scale: 1.06 }}
             whileTap={prefersReducedMotion ? undefined : { scale: 0.9 }}
             onClick={handleReset}
-            className={`flex h-10 w-10 items-center justify-center rounded-full border cursor-pointer transition-colors ${
-              isDark
-                ? "bg-white/[0.08] border-white/[0.14] hover:bg-white/[0.15] text-white/85"
-                : "bg-slate-900/[0.05] border-slate-900/[0.1] hover:bg-slate-900/[0.1] text-slate-700"
-            }`}
+            className={`flex h-10 w-10 items-center justify-center rounded-full border cursor-pointer transition-colors ${isDark
+              ? "bg-white/[0.08] border-white/[0.14] hover:bg-white/[0.15] text-white/85"
+              : "bg-slate-900/[0.05] border-slate-900/[0.1] hover:bg-slate-900/[0.1] text-slate-700"
+              }`}
             aria-label="Reset"
             title="Reset"
           >
@@ -3053,9 +3035,8 @@ const TimerCard: React.FC<{
         <div className="mt-4 space-y-2.5">
           {totalDurationSec > 0 && (
             <div
-              className={`h-1.5 w-full overflow-hidden rounded-full ${
-                isDark ? "bg-white/10" : "bg-slate-900/10"
-              }`}
+              className={`h-1.5 w-full overflow-hidden rounded-full ${isDark ? "bg-white/10" : "bg-slate-900/10"
+                }`}
             >
               <div
                 className="h-full w-full origin-left rounded-full"
@@ -3070,9 +3051,8 @@ const TimerCard: React.FC<{
 
           <div className="flex items-center justify-between gap-2">
             <span
-              className={`text-[11px] font-medium ${
-                isDark ? "text-white/55" : "text-slate-500"
-              }`}
+              className={`text-[11px] font-medium ${isDark ? "text-white/55" : "text-slate-500"
+                }`}
             >
               {isFinished
                 ? "Time's up!"
@@ -3091,11 +3071,10 @@ const TimerCard: React.FC<{
                   whileHover={prefersReducedMotion ? undefined : { scale: 1.05 }}
                   whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
                   onClick={() => handleExtend(preset.sec)}
-                  className={`inline-flex items-center gap-0.5 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold border cursor-pointer transition-colors ${
-                    isDark
-                      ? "bg-white/[0.06] border-white/[0.11] text-white/85 hover:bg-white/[0.14]"
-                      : "bg-slate-900/[0.04] border-slate-900/[0.08] text-slate-700 hover:bg-slate-900/[0.09]"
-                  }`}
+                  className={`inline-flex items-center gap-0.5 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold border cursor-pointer transition-colors ${isDark
+                    ? "bg-white/[0.06] border-white/[0.11] text-white/85 hover:bg-white/[0.14]"
+                    : "bg-slate-900/[0.04] border-slate-900/[0.08] text-slate-700 hover:bg-slate-900/[0.09]"
+                    }`}
                 >
                   <Plus className="h-2.5 w-2.5" />
                   <span>{preset.label.slice(1)}</span>
@@ -3109,22 +3088,20 @@ const TimerCard: React.FC<{
       {/* Stopwatch Laps */}
       {isStopwatch && laps.length > 0 && (
         <div
-          className={`mt-3.5 pt-3 border-t flex flex-wrap gap-1.5 ${
-            isDark ? "border-white/[0.08]" : "border-slate-900/[0.07]"
-          }`}
+          className={`mt-3.5 pt-3 border-t flex flex-wrap gap-1.5 ${isDark ? "border-white/[0.08]" : "border-slate-900/[0.07]"
+            }`}
         >
           {laps.map((lap, i) => (
             <span
               key={`${lap.total}-${i}`}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10.5px] font-mono tabular-nums border ${
-                i === 0
-                  ? isDark
-                    ? "bg-white/[0.12] border-white/[0.18] text-white"
-                    : "bg-slate-900 text-white border-slate-900"
-                  : isDark
-                    ? "bg-white/[0.05] border-white/[0.08] text-slate-300"
-                    : "bg-slate-900/[0.04] border-slate-900/[0.08] text-slate-700"
-              }`}
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10.5px] font-mono tabular-nums border ${i === 0
+                ? isDark
+                  ? "bg-white/[0.12] border-white/[0.18] text-white"
+                  : "bg-slate-900 text-white border-slate-900"
+                : isDark
+                  ? "bg-white/[0.05] border-white/[0.08] text-slate-300"
+                  : "bg-slate-900/[0.04] border-slate-900/[0.08] text-slate-700"
+                }`}
             >
               <span className="opacity-60">#{laps.length - i}</span>
               <span className="font-semibold">{formatDuration(lap.total)}</span>
@@ -3155,33 +3132,6 @@ const ReminderCard: React.FC<{
     [card.payload?.reminders]
   );
 
-  const [completedKeys, setCompletedKeys] = useState<Set<string>>(() => new Set());
-  const [expanded, setExpanded] = useState<boolean>(false);
-  const [hideDone, setHideDone] = useState<boolean>(false);
-
-  useEffect(() => {
-    setCompletedKeys(new Set());
-    setExpanded(false);
-    setHideDone(false);
-  }, [card.id]);
-
-  const toggleItem = useCallback((key: string) => {
-    sfx.playClick?.();
-    setCompletedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  }, []);
-
-  const doneCount = completedKeys.size;
-  const totalCount = reminders.length;
-  const allDone = totalCount > 0 && doneCount >= totalCount;
-  const progressRatio = totalCount > 0 ? doneCount / totalCount : 0;
-  const ringColor = allDone ? "#34d399" : accent;
-  const ringCircumference = 2 * Math.PI * 14;
-
   const keyedReminders = useMemo(
     () =>
       reminders.map((rem, idx) => ({
@@ -3192,6 +3142,60 @@ const ReminderCard: React.FC<{
       })),
     [reminders]
   );
+
+  const initialCompleted = useMemo(
+    () =>
+      new Set(
+        keyedReminders
+          .filter(({ rem }) => Boolean(rem?.done))
+          .map(({ itemKey }) => itemKey)
+      ),
+    [keyedReminders]
+  );
+
+  const [completedKeys, setCompletedKeys] = useState<Set<string>>(
+    () => initialCompleted
+  );
+  const [expanded, setExpanded] = useState<boolean>(false);
+  const [hideDone, setHideDone] = useState<boolean>(false);
+
+  useEffect(() => {
+    setCompletedKeys(initialCompleted);
+    setExpanded(false);
+    setHideDone(false);
+  }, [card.id, initialCompleted]);
+
+  const toggleItem = useCallback((itemKey: string, reminderId?: string) => {
+    sfx.playClick?.();
+    setCompletedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemKey)) next.delete(itemKey);
+      else next.add(itemKey);
+      return next;
+    });
+    if (!reminderId) return;
+    fetch(`/api/reminders/${encodeURIComponent(reminderId)}/toggle`, {
+      method: "POST",
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      })
+      .catch(() => {
+        setCompletedKeys((prev) => {
+          const reverted = new Set(prev);
+          if (reverted.has(itemKey)) reverted.delete(itemKey);
+          else reverted.add(itemKey);
+          return reverted;
+        });
+      });
+  }, []);
+
+  const doneCount = completedKeys.size;
+  const totalCount = reminders.length;
+  const allDone = totalCount > 0 && doneCount >= totalCount;
+  const progressRatio = totalCount > 0 ? doneCount / totalCount : 0;
+  const ringColor = allDone ? "#34d399" : accent;
+  const ringCircumference = 2 * Math.PI * 14;
 
   const filteredReminders = useMemo(
     () =>
@@ -3214,7 +3218,11 @@ const ReminderCard: React.FC<{
       index={index}
     >
       {/* Header with Mini Completion Ring */}
-      <div className="flex items-center justify-between gap-2 mb-3">
+      <div
+        className={`flex items-center justify-between gap-3 ${
+          totalCount > 0 ? "mb-3" : ""
+        }`}
+      >
         <div className="flex items-center gap-3 min-w-0">
           <div className="relative flex h-9 w-9 shrink-0 items-center justify-center">
             <svg className="h-9 w-9 -rotate-90" viewBox="0 0 36 36">
@@ -3226,25 +3234,32 @@ const ReminderCard: React.FC<{
                 stroke={isDark ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.10)"}
                 strokeWidth="2.5"
               />
-              <circle
-                cx="18"
-                cy="18"
-                r="14"
-                fill="none"
-                stroke={ringColor}
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                strokeDasharray={ringCircumference}
-                strokeDashoffset={ringCircumference * (1 - progressRatio)}
-                style={{
-                  transition: `stroke-dashoffset 0.35s ease-out, stroke ${SMOOTH_COLOR_TRANSITION}`,
-                }}
-              />
+              {totalCount > 0 && (
+                <circle
+                  cx="18"
+                  cy="18"
+                  r="14"
+                  fill="none"
+                  stroke={ringColor}
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeDasharray={ringCircumference}
+                  strokeDashoffset={ringCircumference * (1 - progressRatio)}
+                  style={{
+                    transition: `stroke-dashoffset 0.35s ease-out, stroke ${SMOOTH_COLOR_TRANSITION}`,
+                  }}
+                />
+              )}
             </svg>
             {allDone ? (
               <CheckCheck className="absolute h-3.5 w-3.5 text-emerald-400" />
             ) : (
-              <Bell className="absolute h-3.5 w-3.5" style={{ color: ringColor }} />
+              <Bell
+                className={`absolute h-3.5 w-3.5 ${
+                  totalCount === 0 ? (isDark ? "opacity-55" : "opacity-45") : ""
+                }`}
+                style={{ color: totalCount === 0 ? (isDark ? "#e2e8f0" : "#475569") : ringColor }}
+              />
             )}
           </div>
 
@@ -3252,85 +3267,102 @@ const ReminderCard: React.FC<{
             <h4 className="text-sm font-semibold tracking-tight truncate">
               {card.title}
             </h4>
-            {totalCount > 0 && (
+            {totalCount > 0 ? (
               <p
-                className={`text-[11px] tabular-nums ${
-                  isDark ? "text-white/55" : "text-slate-500"
-                }`}
+                className={`text-[11px] tabular-nums ${isDark ? "text-white/55" : "text-slate-500"
+                  }`}
               >
                 {allDone
                   ? "All caught up"
                   : `${doneCount} of ${totalCount} done`}
               </p>
-            )}
+            ) : card.subtitle && !/^\d+$/.test(card.subtitle.trim()) ? (
+              <p
+                className={`text-[11.5px] leading-snug line-clamp-2 ${isDark ? "text-white/60" : "text-slate-500"
+                  }`}
+              >
+                {card.subtitle}
+              </p>
+            ) : null}
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {doneCount > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                sfx.playClick?.();
-                setHideDone((h) => !h);
-              }}
-              className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold border cursor-pointer transition-colors ${
-                hideDone
+        {totalCount > 0 && (
+          <div className="flex items-center gap-1.5 shrink-0">
+            {doneCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.playClick?.();
+                  setHideDone((h) => !h);
+                }}
+                className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold border cursor-pointer transition-colors ${hideDone
                   ? isDark
                     ? "bg-white text-slate-950 border-white"
                     : "bg-slate-900 text-white border-slate-900"
                   : isDark
                     ? "bg-white/[0.06] border-white/[0.11] text-white/80 hover:bg-white/[0.12]"
                     : "bg-slate-900/[0.04] border-slate-900/[0.08] text-slate-600 hover:bg-slate-900/[0.08]"
-              }`}
-            >
-              {hideDone ? "Show all" : "Hide done"}
-            </button>
-          )}
-          <span
-            className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold tabular-nums transition-colors duration-500 ${
-              allDone
+                  }`}
+              >
+                {hideDone ? "Show all" : "Hide done"}
+              </button>
+            )}
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold tabular-nums transition-colors duration-500 ${allDone
                 ? "bg-emerald-500/20 text-emerald-300"
                 : isDark
                   ? "bg-white/[0.08] text-white/85"
                   : "bg-slate-900/[0.06] text-slate-700"
-            }`}
-          >
-            {Math.max(0, totalCount - doneCount)} left
-          </span>
-        </div>
+                }`}
+            >
+              {Math.max(0, totalCount - doneCount)} left
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Clean Grouped List Sheet */}
-      {reminders.length === 0 ? (
-        <p className={`text-xs ${isDark ? "text-white/60" : "text-slate-500"}`}>
-          {card.subtitle || "No active reminders."}
-        </p>
-      ) : visibleReminders.length === 0 ? (
+      {reminders.length === 0 ? null : visibleReminders.length === 0 ? (
         <p className={`text-xs py-3 text-center ${isDark ? "text-white/55" : "text-slate-500"}`}>
           All reminders completed.
         </p>
       ) : (
         <>
           <div
-            className={`rounded-[18px] border divide-y overflow-hidden max-h-60 overflow-y-auto ${
-              isDark
-                ? "bg-black/22 border-white/[0.08] divide-white/[0.06]"
-                : "bg-white/75 border-slate-900/[0.07] divide-slate-900/[0.06]"
-            }`}
+            className={`rounded-[18px] border divide-y overflow-hidden max-h-60 overflow-y-auto ${isDark
+              ? "bg-black/22 border-white/[0.08] divide-white/[0.06]"
+              : "bg-white/75 border-slate-900/[0.07] divide-slate-900/[0.06]"
+              }`}
           >
             {visibleReminders.map(({ rem, itemKey }) => {
               const isDone = completedKeys.has(itemKey);
-              const timeText = rem.time_str || rem.time || rem.trigger_at;
+              let timeText = rem.time_str || rem.time || rem.trigger_at || "";
+              if (!timeText && rem.target_time) {
+                const parsed = new Date(rem.target_time);
+                if (!Number.isNaN(parsed.getTime())) {
+                  timeText = parsed.toLocaleString(undefined, {
+                    month: "short",
+                    day: "numeric",
+                    hour: "numeric",
+                    minute: "2-digit",
+                  });
+                }
+              }
+              const priority =
+                rem.priority === "high" ||
+                  rem.priority === "medium" ||
+                  rem.priority === "low"
+                  ? rem.priority
+                  : null;
 
               return (
                 <button
                   key={itemKey}
                   type="button"
-                  onClick={() => toggleItem(itemKey)}
-                  className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left text-xs transition-colors cursor-pointer ${
-                    isDark ? "hover:bg-white/[0.05]" : "hover:bg-slate-900/[0.03]"
-                  }`}
+                  onClick={() => toggleItem(itemKey, rem.id ? String(rem.id) : undefined)}
+                  className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left text-xs transition-colors cursor-pointer ${isDark ? "hover:bg-white/[0.05]" : "hover:bg-slate-900/[0.03]"
+                    }`}
                 >
                   <span className="flex items-center gap-3 min-w-0">
                     <motion.span
@@ -3338,35 +3370,48 @@ const ReminderCard: React.FC<{
                         isDone && !prefersReducedMotion ? { scale: [0.8, 1.12, 1] } : undefined
                       }
                       transition={{ duration: 0.2 }}
-                      className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border transition-colors ${
-                        isDone
-                          ? "border-emerald-400 bg-emerald-500 text-white"
-                          : isDark
-                            ? "border-white/30"
-                            : "border-slate-300"
-                      }`}
+                      className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border transition-colors ${isDone
+                        ? "border-emerald-400 bg-emerald-500 text-white"
+                        : isDark
+                          ? "border-white/30"
+                          : "border-slate-300"
+                        }`}
                     >
                       {isDone && <Check className="h-2.5 w-2.5 stroke-[3]" />}
                     </motion.span>
                     <span
-                      className={`truncate font-medium transition-opacity ${
-                        isDone ? "line-through opacity-45" : ""
-                      }`}
+                      className={`truncate font-medium transition-opacity ${isDone ? "line-through opacity-45" : ""
+                        }`}
                     >
                       {rem.message || rem.text || rem.title || "Reminder"}
                     </span>
                   </span>
-                  {timeText && (
-                    <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
-                        isDark
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    {priority && !isDone && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${priority === "high"
+                          ? "bg-rose-500/20 text-rose-400"
+                          : priority === "medium"
+                            ? "bg-amber-500/20 text-amber-400"
+                            : isDark
+                              ? "bg-white/[0.07] text-white/60"
+                              : "bg-slate-900/[0.06] text-slate-500"
+                          }`}
+                      >
+                        {priority}
+                      </span>
+                    )}
+                    {timeText && (
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tabular-nums ${isDark
                           ? "bg-white/[0.07] text-white/70"
                           : "bg-slate-900/[0.05] text-slate-600"
-                      }`}
-                    >
-                      {timeText}
-                    </span>
-                  )}
+                          }`}
+                      >
+                        {timeText}
+                      </span>
+                    )}
+                  </span>
                 </button>
               );
             })}
@@ -3376,11 +3421,10 @@ const ReminderCard: React.FC<{
             <button
               type="button"
               onClick={() => setExpanded((e) => !e)}
-              className={`mt-2.5 inline-flex items-center gap-1 text-[11px] font-semibold cursor-pointer ${
-                isDark
-                  ? "text-sky-300 hover:text-sky-200"
-                  : "text-sky-600 hover:text-sky-700"
-              }`}
+              className={`mt-2.5 inline-flex items-center gap-1 text-[11px] font-semibold cursor-pointer ${isDark
+                ? "text-sky-300 hover:text-sky-200"
+                : "text-sky-600 hover:text-sky-700"
+                }`}
             >
               {expanded ? (
                 <>
@@ -3535,9 +3579,8 @@ const InteractiveActionCard: React.FC<{
             ) : (
               subtitleText && (
                 <p
-                  className={`text-xs truncate mt-0.5 ${
-                    isDark ? "text-white/60" : "text-slate-500"
-                  }`}
+                  className={`text-xs truncate mt-0.5 ${isDark ? "text-white/60" : "text-slate-500"
+                    }`}
                 >
                   {subtitleText}
                 </p>
@@ -3554,13 +3597,12 @@ const InteractiveActionCard: React.FC<{
                 whileHover={prefersReducedMotion ? undefined : { scale: 1.06 }}
                 whileTap={prefersReducedMotion ? undefined : { scale: 0.92 }}
                 onClick={handleCopy}
-                className={`flex h-9 w-9 items-center justify-center rounded-full border text-xs transition-colors cursor-pointer ${
-                  copied
-                    ? "border-emerald-400/40 bg-emerald-500/18 text-emerald-300"
-                    : isDark
-                      ? "border-white/14 bg-white/[0.06] hover:bg-white/[0.14] text-white/80"
-                      : "border-slate-900/10 bg-slate-900/[0.04] hover:bg-slate-900/[0.08] text-slate-600"
-                }`}
+                className={`flex h-9 w-9 items-center justify-center rounded-full border text-xs transition-colors cursor-pointer ${copied
+                  ? "border-emerald-400/40 bg-emerald-500/18 text-emerald-300"
+                  : isDark
+                    ? "border-white/14 bg-white/[0.06] hover:bg-white/[0.14] text-white/80"
+                    : "border-slate-900/10 bg-slate-900/[0.04] hover:bg-slate-900/[0.08] text-slate-600"
+                  }`}
                 aria-label="Copy URL"
                 title={copied ? "Copied!" : "Copy URL"}
               >
@@ -3729,9 +3771,8 @@ export const ActionCardDeck: React.FC<ActionCardDeckProps> = React.memo(
       <motion.section
         aria-label="Amigo live activities"
         layout
-        className={`relative w-full pointer-events-auto ${
-          compact ? "space-y-3" : "mx-auto mt-4 mb-3 max-w-xl space-y-3.5 z-30"
-        }`}
+        className={`relative w-full pointer-events-auto ${compact ? "space-y-3" : "mx-auto mt-4 mb-3 max-w-xl space-y-3.5 z-30"
+          }`}
       >
         <AnimatePresence mode="popLayout" initial={false}>
           {cards.map((card, index) => (

@@ -212,6 +212,7 @@ class AgentSettings(BaseModel):
     server_ready_timeout: float = Field(default_factory=lambda: _env_float("AMIGO_SERVER_READY_TIMEOUT", 120.0))
     request_connect_timeout: float = Field(default_factory=lambda: _env_float("AMIGO_LLM_CONNECT_TIMEOUT", 10.0))
     request_read_timeout: float = Field(default_factory=lambda: _env_float("AMIGO_LLM_READ_TIMEOUT", 300.0))
+    agent_step_read_timeout: float = Field(default_factory=lambda: _env_float("AMIGO_AGENT_STEP_TIMEOUT", 60.0))
     min_model_bytes: int = Field(default_factory=lambda: _env_int("AMIGO_MIN_MODEL_BYTES", 500_000_000))
     min_mmproj_bytes: int = Field(default_factory=lambda: _env_int("AMIGO_MIN_MMPROJ_BYTES", 50_000_000))
     model_retry_seconds: float = Field(default_factory=lambda: _env_float("AMIGO_MODEL_RETRY_SECONDS", 60.0))
@@ -226,9 +227,9 @@ class AgentSettings(BaseModel):
     clipboard_max_chars: int = Field(default_factory=lambda: _env_int("AMIGO_CLIPBOARD_MAX_CHARS", 1000))
     history_turns: int = Field(default_factory=lambda: _env_int("AMIGO_HISTORY_TURNS", 10))
     voice_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_VOICE_MAX_TOKENS", 320))
-    text_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_TEXT_MAX_TOKENS", 1024))
-    thinking_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_THINKING_MAX_TOKENS", 1024))
-    stream_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_STREAM_MAX_TOKENS", 512))
+    text_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_TEXT_MAX_TOKENS", 3072))
+    thinking_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_THINKING_MAX_TOKENS", 3072))
+    stream_max_tokens: int = Field(default_factory=lambda: _env_int("AMIGO_STREAM_MAX_TOKENS", 2048))
     creative_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_CREATIVE_TEMPERATURE", 0.3))
     precise_temperature: float = Field(default_factory=lambda: _env_float("AMIGO_PRECISE_TEMPERATURE", 0.15))
     top_p: float = Field(default_factory=lambda: _env_float("AMIGO_TOP_P", 0.95))
@@ -318,20 +319,6 @@ def get_last_thought() -> str:
     return getattr(_thread_local, "last_thought", "")
 
 
-def naturalize_tool_reply(query: str, tool_name: str, tool_result: str, is_voice: bool = True) -> str:
-    """Turn a structured or raw tool output into a natural, concise reply via dialogue layer."""
-    raw = (tool_result or "").strip()
-    if not raw:
-        return ""
-    from amigo.core import dialogue
-
-    return dialogue.generate_reply(
-        query,
-        dialogue.parse_event_result(raw, fallback_action=tool_name or "action"),
-        is_voice=is_voice,
-    )
-
-
 def set_last_screen_text(text: str) -> None:
     global _last_screen_text, _last_screen_time
     if text and isinstance(text, str) and len(text.strip()) > 10:
@@ -402,6 +389,36 @@ def _current_state_version() -> int:
     return _current_profile_version()
 
 
+def _current_integrations_version() -> int:
+    try:
+        from amigo.services.mail_integration import get_integrations_state_version
+        return int(get_integrations_state_version())
+    except Exception:
+        return 0
+
+
+def _get_live_integrations_banner() -> str:
+    try:
+        from amigo.services import calendar_integration, mail_integration
+
+        mail_av = mail_integration.get_mail_availability()
+        cal_av = calendar_integration.get_calendar_availability()
+        mail_line = (
+            f"Email: CONNECTED ({', '.join(mail_av['connected_providers'])})"
+            if mail_av.get("available")
+            else "Email: NOT CONNECTED (do NOT call email tools; politely tell the user to connect Gmail or Outlook in Settings -> Integrations)"
+        )
+        cal_line = (
+            f"Calendar: CONNECTED ({cal_av['active_provider']}, {'read/write' if cal_av.get('can_write') else 'read-only'})"
+            if cal_av.get("available")
+            else "Calendar: NOT CONNECTED (do NOT call calendar tools; politely tell the user to connect Outlook or an iCal feed in Settings -> Integrations)"
+        )
+        return f"[Live Integrations Status]\n- {mail_line}\n- {cal_line}"
+    except Exception as exc:
+        logger.debug("[Runtime Context] Integrations banner unavailable: %s", exc)
+        return ""
+
+
 def _history_signature(conversation_history: list | None) -> tuple[int, str]:
     if not conversation_history:
         return (0, "")
@@ -442,9 +459,12 @@ def _active_schedule_snapshot() -> tuple[tuple[Any, ...], list[str]]:
             continue
         rid = r.get("id", "")
         msg = r.get("message", "")
-        ttime = r.get("target_time", "")
-        sig_parts.append(("r", rid, msg, ttime))
-        sched_lines.append(f"  reminder id={rid} message={msg!r} target_time={ttime}")
+        ttime = r.get("target_time")
+        prio = r.get("priority")
+        sig_parts.append(("r", rid, msg, ttime, prio))
+        time_label = ttime if ttime else "untimed"
+        prio_suffix = f" priority={prio}" if prio else ""
+        sched_lines.append(f"  reminder id={rid} message={msg!r} target_time={time_label}{prio_suffix}")
     return tuple(sig_parts), sched_lines
 
 
@@ -497,6 +517,7 @@ def build_turn_runtime_context(
         bool(for_agent),
         _current_profile_version(),
         _current_state_version() if ambient_enabled else 0,
+        _current_integrations_version() if (ambient_enabled or for_agent) else 0,
         _history_signature(conversation_history),
         screen_ts,
         sched_sig,
@@ -511,6 +532,11 @@ def build_turn_runtime_context(
 
     if pending_confirmation:
         ctx_blocks.append(pending_confirmation)
+
+    if for_agent or ambient_enabled:
+        int_banner = _get_live_integrations_banner()
+        if int_banner:
+            ctx_blocks.append(int_banner)
 
     if use_memory:
         try:
@@ -820,15 +846,6 @@ def is_thinking_enabled() -> bool:
         return _thinking_enabled
 
 
-get_current_thinking_enabled = is_thinking_enabled
-
-
-def set_creativity_enabled(enabled: bool) -> None:
-    global _creativity_enabled
-    with _mode_lock:
-        _creativity_enabled = bool(enabled)
-
-
 def is_creativity_enabled() -> bool:
     with _mode_lock:
         return _creativity_enabled
@@ -968,37 +985,6 @@ def is_vision_ready() -> bool:
     active_spec = models.get(_active_model_key)
     mmproj = active_spec.mmproj_path if active_spec else ""
     return _is_valid_model_file(mmproj, SETTINGS.min_mmproj_bytes)
-
-
-def ensure_model_downloaded() -> str:
-    path = get_model_path()
-    if _is_valid_model_file(path):
-        return path
-    models = _discover_models()
-    spec = models.get(_active_model_key) or next(iter(models.values()))
-    repo = spec.repo or SETTINGS.default_repo
-    filename = spec.filename or SETTINGS.default_filename
-    logger.info("Downloading %s (%s) to %s...", spec.name, filename, path)
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    curl_bin = shutil.which("curl.exe" if sys.platform == "win32" else "curl")
-    if curl_bin:
-        try:
-            url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
-            subprocess.run(
-                [curl_bin, "-4", "-L", "-C", "-", "--retry", "5", "--retry-delay", "2", "-o", path, url],
-                check=True,
-            )
-            return path
-        except Exception as e:
-            logger.warning("curl download failed (%s), trying hf_hub_download...", e)
-
-    from huggingface_hub import hf_hub_download
-
-    return hf_hub_download(
-        repo_id=repo,
-        filename=filename,
-        local_dir=MODEL_DIR,
-    )
 
 
 def _find_llama_server_exe() -> str:
@@ -1274,6 +1260,7 @@ class _PrismLlamaServerClient:
         id_slot: int | None = None,
         cache_prompt: bool = True,
         enable_thinking: bool | None = None,
+        read_timeout: float | None = None,
         **_,
     ) -> dict[str, Any] | _SSEStreamWrapper:
         thinking_flag = self.enable_thinking if enable_thinking is None else bool(enable_thinking)
@@ -1302,7 +1289,8 @@ class _PrismLlamaServerClient:
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
 
-        timeout = (SETTINGS.request_connect_timeout, SETTINGS.request_read_timeout)
+        eff_read_timeout = SETTINGS.request_read_timeout if read_timeout is None else max(5.0, float(read_timeout))
+        timeout = (SETTINGS.request_connect_timeout, eff_read_timeout)
         if stream:
             resp = self._session.post(
                 f"{self.base_url}/v1/chat/completions",
@@ -1885,6 +1873,17 @@ def _execute_completion_locked(
                 fallback_kwargs.pop("tools", None)
                 fallback_kwargs.pop("tool_choice", None)
                 res = active_llm.create_chat_completion(**fallback_kwargs, stream=False)
+            elif isinstance(e, requests.RequestException) and not non_blocking and not active_llm.is_alive():
+                logger.warning("[LLM] llama-server crashed during completion (%s); restarting once...", e)
+                _inference_lock.release()
+                lock_held = False
+                restarted = init_local_llm(force_reload=True)
+                _inference_lock.acquire()
+                lock_held = True
+                active_llm = _local_llm_instance
+                if restarted is None or active_llm is None or not active_llm.is_alive():
+                    raise
+                res = active_llm.create_chat_completion(**kwargs, stream=False)
             else:
                 raise
 
@@ -1905,7 +1904,7 @@ def query_local_llm_agent_step(
     *,
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = "auto",
-    max_tokens: int = 768,
+    max_tokens: int = 2048,
     temperature: float = 0.1,
     repeat_penalty: float = 1.05,
     thinking: bool = False,
@@ -1928,6 +1927,7 @@ def query_local_llm_agent_step(
         "id_slot": 0,
         "cache_prompt": True,
         "enable_thinking": bool(thinking),
+        "read_timeout": SETTINGS.agent_step_read_timeout,
     }
     if tools is not None:
         kwargs["tools"] = tools

@@ -141,6 +141,7 @@ from amigo.core.reminder_timer import (
     handle_set_reminder,
     handle_set_timer,
     init_reminders,
+    toggle_reminder_done,
 )
 from amigo.services.os_automation import next_track, play_pause_media, prev_track, set_volume
 from amigo.services.weather import get_weather_data
@@ -943,14 +944,19 @@ def _card_reminder(tool: str, params: dict, response_text: str, url: str, meta: 
     reminders = meta.get("reminders")
     if reminders is None:
         reminders = get_active_data().get("reminders", [])
+    items = reminders if isinstance(reminders, list) else []
     return [{
         "id": f"card-reminder-{uuid.uuid4().hex[:8]}",
         "type": "reminder",
         "title": _format_label(tool),
-        "subtitle": str(len(reminders)) if isinstance(reminders, list) else response_text,
+        "subtitle": (response_text or "").strip(),
         "selected": True,
         "badge": _format_label("reminder"),
-        "payload": {"reminders": reminders or []},
+        "payload": {
+            "reminders": items,
+            "count": len(items),
+            "status": str(meta.get("status") or ""),
+        },
     }]
 
 
@@ -2066,6 +2072,13 @@ def _event_reply(query: str, raw_res: Any, action: str) -> str:
     if isinstance(raw_res, str) and raw_res.strip():
         return raw_res
     return _format_label(action)
+
+
+@app.route("/api/reminders/<reminder_id>/toggle", methods=["POST"])
+def toggle_reminder_endpoint(reminder_id: str):
+    if not toggle_reminder_done(reminder_id):
+        return jsonify({"success": False, "error": "Reminder not found"}), 404
+    return jsonify({"success": True, "active": get_active_data()})
 
 
 @app.route("/api/reminders", methods=["GET", "POST", "DELETE"])

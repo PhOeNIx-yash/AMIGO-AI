@@ -494,7 +494,10 @@ export default function App() {
   }, [isListening]);
   const [liveTranscript, setLiveTranscript] = useState<string>("");
   const [turnId, setTurnId] = useState<string>(() => `turn-${Date.now()}`);
-  const [hasResponseOverflow, setHasResponseOverflow] = useState<boolean>(false);
+  const [responseScrollFade, setResponseScrollFade] = useState<{ top: boolean; bottom: boolean }>({
+    top: false,
+    bottom: false,
+  });
   const responseContainerRef = useRef<HTMLDivElement>(null);
 
   const [assistantData, setAssistantData] = useState<AssistantResponse | null>(null);
@@ -613,24 +616,35 @@ export default function App() {
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, [showBackendModal, showSettings, showHistory, viewMode, errorState, state, handleDismissResponse]);
 
-  // Hard reset scroll position and dynamically detect overflow for smooth bottom fade
+  // Hard reset scroll position and dynamically compute scroll-aware top/bottom fade masks
+  const updateResponseFade = useCallback(() => {
+    const el = responseContainerRef.current;
+    if (!el) {
+      setResponseScrollFade({ top: false, bottom: false });
+      return;
+    }
+    const top = el.scrollTop > 8;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 8;
+    setResponseScrollFade((prev) =>
+      prev.top === top && prev.bottom === bottom ? prev : { top, bottom }
+    );
+  }, []);
+
   useEffect(() => {
     const el = responseContainerRef.current;
     if (el) {
       el.scrollTop = 0;
-      const checkOverflow = () => {
-        setHasResponseOverflow(el.scrollHeight > el.clientHeight + 16);
-      };
-      checkOverflow();
-      const ro = new ResizeObserver(checkOverflow);
+      updateResponseFade();
+      const ro = new ResizeObserver(updateResponseFade);
       ro.observe(el);
       return () => ro.disconnect();
     }
+    setResponseScrollFade({ top: false, bottom: false });
     const centralArea = document.getElementById("central-display-area");
     if (centralArea) {
       centralArea.scrollTop = 0;
     }
-  }, [displayText, turnId, state]);
+  }, [displayText, turnId, state, updateResponseFade]);
 
   // Real-time bidirectional SSE sync with Amigo Python voice loop & server events
   useEffect(() => {
@@ -1432,7 +1446,7 @@ export default function App() {
                           <div
                             id="central-display-area"
                             className={`relative z-20 flex-1 min-h-0 w-full max-w-4xl flex flex-col items-center justify-start px-4 ${
-                              hasActionCards ? "pt-3 sm:pt-5 pb-14" : "pt-8 sm:pt-12 md:pt-14 pb-12"
+                              hasActionCards ? "pt-2 sm:pt-4 pb-20" : "pt-8 sm:pt-12 md:pt-14 pb-16"
                             } overflow-y-auto overflow-x-hidden no-scrollbar smooth-scroll-container bg-transparent`}
                           >
                             <div className="w-full flex flex-col items-center justify-start max-w-2xl overflow-visible">
@@ -1442,7 +1456,7 @@ export default function App() {
                                   isCompact
                                     ? "h-0 opacity-0 overflow-hidden mb-0 scale-75"
                                     : hasActionCards
-                                      ? "h-[11rem] sm:h-[11.5rem] shrink-0 mb-2 sm:mb-3 scale-[0.76]"
+                                      ? "h-[8.5rem] sm:h-[9.5rem] shrink-0 mb-2 scale-[0.68]"
                                       : "h-[15rem] sm:h-[16rem] shrink-0 mb-4 sm:mb-6 scale-100"
                                 }`}
                                 title={state === "idle" ? "Click orb to cycle greeting" : undefined}
@@ -1514,20 +1528,30 @@ export default function App() {
                                       const isCompactHeroText = rawTrimmed.length <= 140;
 
                                       return (
-                                        <div
-                                          className={`w-full ${isShortDirect ? "max-w-xl text-center" : "max-w-xl text-left"} mx-auto`}
+                                        <motion.div
+                                          key={`${turnId}-completed-shell`}
+                                          initial={{ opacity: 0, y: 12, scale: 0.985 }}
+                                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                                          exit={{ opacity: 0, y: -8, scale: 0.985 }}
+                                          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                                          className={`w-full ${isShortDirect ? "max-w-xl text-center" : "max-w-2xl text-left"} mx-auto`}
                                         >
                                           <div
                                             ref={responseContainerRef}
-                                            className={`relative flex flex-col ${isShortDirect ? "items-center justify-start text-center" : "items-start justify-start text-left"} w-full select-text max-h-[44vh] overflow-y-auto no-scrollbar`}
+                                            onScroll={updateResponseFade}
+                                            className={`relative flex flex-col ${isShortDirect ? "items-center justify-start text-center" : "items-start justify-start text-left"} w-full select-text ${hasActionCards ? "max-h-[36vh]" : "max-h-[44vh]"} overflow-y-auto no-scrollbar`}
                                             style={
-                                              !isShortDirect && hasResponseOverflow
-                                                ? {
-                                                    maskImage:
-                                                      "linear-gradient(to bottom, black calc(100% - 24px), transparent 100%)",
-                                                    WebkitMaskImage:
-                                                      "linear-gradient(to bottom, black calc(100% - 24px), transparent 100%)",
-                                                  }
+                                              !isShortDirect && (responseScrollFade.top || responseScrollFade.bottom)
+                                                ? (() => {
+                                                    const topStop = responseScrollFade.top
+                                                      ? "transparent 0%, black 24px"
+                                                      : "black 0%";
+                                                    const botStop = responseScrollFade.bottom
+                                                      ? "black calc(100% - 28px), transparent 100%"
+                                                      : "black 100%";
+                                                    const grad = `linear-gradient(to bottom, ${topStop}, ${botStop})`;
+                                                    return { maskImage: grad, WebkitMaskImage: grad };
+                                                  })()
                                                 : undefined
                                             }
                                           >
@@ -1548,7 +1572,12 @@ export default function App() {
                                           </div>
 
                                           {/* Clean Frosted Action Dock: always centered along stage axis */}
-                                          <div className="flex flex-col items-center mt-4 select-none">
+                                          <motion.div
+                                            initial={{ opacity: 0, y: 8 }}
+                                            animate={{ opacity: 1, y: 0 }}
+                                            transition={{ duration: 0.24, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
+                                            className="flex flex-col items-center mt-4 select-none"
+                                          >
                                             <div
                                               className={`inline-flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-md transition-all duration-200 ${
                                                 isDark
@@ -1623,53 +1652,69 @@ export default function App() {
                                               </button>
                                             </div>
 
-                                            {/* Inline Correction Bar */}
-                                            {feedbackState === "wrong_input" && (
-                                              <div className={`w-full max-w-[460px] mt-2.5 px-3 py-1.5 rounded-full border shadow-2xl backdrop-blur-md flex items-center gap-2 animate-in fade-in zoom-in-95 duration-200 ${isDark ? "bg-black/60 border-white/[0.12]" : "bg-white/95 border-black/[0.12]"}`}>
-                                                <input
-                                                  type="text"
-                                                  value={correctionInput}
-                                                  onChange={(e) => setCorrectionInput(e.target.value)}
-                                                  onKeyDown={(e) => {
-                                                    if (e.key === "Enter" && correctionInput.trim()) {
-                                                      handleFeedback("wrong", correctionInput.trim());
-                                                    } else if (e.key === "Escape") {
-                                                      setFeedbackState("idle");
-                                                    }
-                                                  }}
-                                                  autoFocus
-                                                  placeholder="What should Amigo have done? (press Enter)"
-                                                  className={`flex-1 bg-transparent text-[13px] placeholder:text-slate-500 outline-none px-1 ${isDark ? "text-[#f1f5f9]" : "text-slate-900"}`}
-                                                />
-                                                <button
-                                                  type="button"
-                                                  onClick={() => {
-                                                    if (correctionInput.trim()) {
-                                                      handleFeedback("wrong", correctionInput.trim());
-                                                    }
-                                                  }}
-                                                  disabled={!correctionInput.trim()}
-                                                  className={`px-2.5 py-0.5 rounded-full text-[11.5px] font-medium disabled:opacity-40 transition-colors ${isDark ? "bg-[#2dd4bf]/20 text-[#2dd4bf] hover:bg-[#2dd4bf]/30" : "bg-teal-600 text-white hover:bg-teal-700"}`}
+                                            {/* Inline Correction Bar & Saved Confirmation */}
+                                            <AnimatePresence mode="wait">
+                                              {feedbackState === "wrong_input" && (
+                                                <motion.div
+                                                  key="wrong-input-bar"
+                                                  initial={{ opacity: 0, y: -6, scale: 0.97 }}
+                                                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                                                  exit={{ opacity: 0, y: -4, scale: 0.97 }}
+                                                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                                                  className={`w-full max-w-[460px] mt-2.5 px-3 py-1.5 rounded-full border shadow-2xl backdrop-blur-md flex items-center gap-2 ${isDark ? "bg-black/60 border-white/[0.12]" : "bg-white/95 border-black/[0.12]"}`}
                                                 >
-                                                  Teach
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => setFeedbackState("idle")}
-                                                  className={`p-1 rounded-full ${isDark ? "text-slate-400 hover:text-slate-200 hover:bg-white/[0.08]" : "text-slate-500 hover:text-slate-800 hover:bg-black/[0.06]"}`}
-                                                >
-                                                  <X className="w-3.5 h-3.5" />
-                                                </button>
-                                              </div>
-                                            )}
+                                                  <input
+                                                    type="text"
+                                                    value={correctionInput}
+                                                    onChange={(e) => setCorrectionInput(e.target.value)}
+                                                    onKeyDown={(e) => {
+                                                      if (e.key === "Enter" && correctionInput.trim()) {
+                                                        handleFeedback("wrong", correctionInput.trim());
+                                                      } else if (e.key === "Escape") {
+                                                        setFeedbackState("idle");
+                                                      }
+                                                    }}
+                                                    autoFocus
+                                                    placeholder="What should Amigo have done? (press Enter)"
+                                                    className={`flex-1 bg-transparent text-[13px] placeholder:text-slate-500 outline-none px-1 ${isDark ? "text-[#f1f5f9]" : "text-slate-900"}`}
+                                                  />
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      if (correctionInput.trim()) {
+                                                        handleFeedback("wrong", correctionInput.trim());
+                                                      }
+                                                    }}
+                                                    disabled={!correctionInput.trim()}
+                                                    className={`px-2.5 py-0.5 rounded-full text-[11.5px] font-medium disabled:opacity-40 transition-colors ${isDark ? "bg-[#2dd4bf]/20 text-[#2dd4bf] hover:bg-[#2dd4bf]/30" : "bg-teal-600 text-white hover:bg-teal-700"}`}
+                                                  >
+                                                    Teach
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => setFeedbackState("idle")}
+                                                    className={`p-1 rounded-full ${isDark ? "text-slate-400 hover:text-slate-200 hover:bg-white/[0.08]" : "text-slate-500 hover:text-slate-800 hover:bg-black/[0.06]"}`}
+                                                  >
+                                                    <X className="w-3.5 h-3.5" />
+                                                  </button>
+                                                </motion.div>
+                                              )}
 
-                                            {feedbackState === "wrong_submitted" && (
-                                              <div className="text-[12px] text-emerald-400 mt-2 font-mono flex items-center gap-1.5 animate-in fade-in duration-200">
-                                                <Check className="w-3.5 h-3.5" /> Correction saved to memory
-                                              </div>
-                                            )}
-                                          </div>
-                                        </div>
+                                              {feedbackState === "wrong_submitted" && (
+                                                <motion.div
+                                                  key="wrong-submitted-toast"
+                                                  initial={{ opacity: 0, y: 4 }}
+                                                  animate={{ opacity: 1, y: 0 }}
+                                                  exit={{ opacity: 0, y: -4 }}
+                                                  transition={{ duration: 0.2 }}
+                                                  className="text-[12px] text-emerald-400 mt-2 font-mono flex items-center gap-1.5"
+                                                >
+                                                  <Check className="w-3.5 h-3.5" /> Correction saved to memory
+                                                </motion.div>
+                                              )}
+                                            </AnimatePresence>
+                                          </motion.div>
+                                        </motion.div>
                                       );
                                     }
 

@@ -475,6 +475,96 @@ class TestDialogueAndStructuredArchitecture(SafeOSTestCase):
 
         self.assertIsNone(data["weather"])
         self.assertEqual(data["reminders_count"], 0)
+        self.assertEqual(data["open_tasks_count"], 0)
+
+    def test_untimed_tasks_lifecycle_and_briefing(self):
+        import json
+        import os
+        import tempfile
+        from amigo.core import proactive_intelligence, reminder_timer
+        from amigo.ui import server
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rem_file = os.path.join(tmpdir, "reminders.json")
+            orig_file = reminder_timer.REMINDERS_FILE
+            orig_list = list(reminder_timer._scheduled_reminders)
+            try:
+                reminder_timer.configure(reminders_file=rem_file)
+                with reminder_timer._reminders_lock:
+                    reminder_timer._scheduled_reminders = []
+
+                with patch.object(reminder_timer, "show_desktop_notification"):
+                    # Missing message must still ask/fail cleanly.
+                    missing = json.loads(reminder_timer.handle_set_reminder({}))
+                    self.assertEqual(missing["event"], "reminder_message_required")
+
+                    # Create an untimed task with priority via unified schedule tool.
+                    _, _, meta = tool_registry.execute_tool(
+                        "schedule",
+                        {"action": "set_reminder", "message": "fix sidebar CSS", "priority": "high"},
+                        query="add fix sidebar CSS to my tasks",
+                    )
+                    self.assertTrue(meta["tool_result"]["success"])
+                    self.assertEqual(len(meta["reminders"]), 1)
+                    task = meta["reminders"][0]
+                    self.assertIsNone(task["target_time"])
+                    self.assertEqual(task["priority"], "high")
+                    self.assertFalse(task["done"])
+
+                    # Duplicate untimed task is rejected cleanly.
+                    dup = json.loads(reminder_timer.handle_set_reminder({"message": "Fix sidebar CSS"}))
+                    self.assertEqual(dup["event"], "reminder_duplicate")
+
+                    # Re-loading from disk keeps valid untimed tasks.
+                    reminder_timer.init_reminders()
+                    reminder_timer.shutdown_reminders(wait=True)
+                    loaded = reminder_timer.get_active_data()["reminders"]
+                    self.assertEqual(len(loaded), 1)
+                    self.assertEqual(loaded[0]["id"], task["id"])
+
+                    # Morning briefing surfaces open untimed tasks.
+                    with patch("amigo.services.weather.get_weather_data", return_value={"success": False}):
+                        briefing = proactive_intelligence.get_morning_briefing_data()
+                    self.assertEqual(briefing["open_tasks_count"], 1)
+                    self.assertEqual(briefing["reminders_count"], 0)
+                    self.assertEqual(briefing["open_tasks"][0]["message"], "fix sidebar CSS")
+
+                    # Add a future time to the untimed task, then clear it back to untimed.
+                    upd_timed = json.loads(
+                        reminder_timer.handle_update_reminder({"id": task["id"], "time": "in 2 hours"})
+                    )
+                    self.assertEqual(upd_timed["event"], "reminder_updated")
+                    self.assertIsNotNone(upd_timed["data"]["reminder"]["target_time"])
+
+                    upd_clear = json.loads(
+                        reminder_timer.handle_update_reminder({"id": task["id"], "clear_time": True})
+                    )
+                    self.assertEqual(upd_clear["event"], "reminder_updated")
+                    self.assertIsNone(upd_clear["data"]["reminder"]["target_time"])
+
+                    # Complete task via schedule tool.
+                    _, _, comp_meta = tool_registry.execute_tool(
+                        "schedule",
+                        {"action": "complete", "query": "fix sidebar CSS"},
+                        query="mark fix sidebar CSS as done",
+                    )
+                    self.assertTrue(comp_meta["tool_result"]["success"])
+                    self.assertEqual(comp_meta["tool_result"]["action"], "reminder_completed")
+                    self.assertTrue(comp_meta["reminders"][0]["done"])
+
+                    # Toggle endpoint persists flip back to not done, and 404s on unknown ID.
+                    client = server.app.test_client()
+                    resp = client.post(f"/api/reminders/{task['id']}/toggle")
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertFalse(json.loads(resp.data)["active"]["reminders"][0]["done"])
+
+                    miss = client.post("/api/reminders/nonexistent/toggle")
+                    self.assertEqual(miss.status_code, 404)
+            finally:
+                reminder_timer.shutdown_reminders(wait=True)
+                reminder_timer.configure(reminders_file=orig_file)
+                with reminder_timer._reminders_lock:
+                    reminder_timer._scheduled_reminders = orig_list
 
 
 if __name__ == "__main__":

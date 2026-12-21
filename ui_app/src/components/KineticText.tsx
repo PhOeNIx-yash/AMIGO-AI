@@ -633,18 +633,22 @@ const MarkdownLineView: React.FC<{
 
     const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
     if (bulletMatch) {
+      const content = bulletMatch[1];
+      const startsWithEmoji = /^\p{Extended_Pictographic}/u.test(content);
       return (
         <motion.div
           variants={staggerItem}
           className="flex items-start gap-2.5 text-[15.5px] leading-relaxed"
         >
-          <span
-            className="w-1.5 h-1.5 rounded-full shrink-0 mt-2.5 select-none"
-            style={{ backgroundColor: primaryColor }}
-            aria-hidden="true"
-          />
+          {!startsWithEmoji && (
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0 mt-2.5 select-none"
+              style={{ backgroundColor: primaryColor }}
+              aria-hidden="true"
+            />
+          )}
           <span className={`flex-1 break-words ${textPrimary}`}>
-            {renderInlineFormatting(bulletMatch[1], false, isDark)}
+            {renderInlineFormatting(content, false, isDark)}
           </span>
         </motion.div>
       );
