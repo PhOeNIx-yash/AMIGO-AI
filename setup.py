@@ -90,16 +90,15 @@ def main() -> int:
 
     model_name_display = "Ternary Bonsai 2 9B"
     try:
-        from amigo.core.llm_agent import ensure_model_downloaded, get_active_model_info, get_model_path
+        from amigo.core.llm_agent import get_active_model_info, get_model_path
 
         model_info = get_active_model_info()
         model_name_display = model_info.get("name", model_name_display)
         model_path = get_model_path()
-        if model_info.get("downloaded") or (os.path.isfile(model_path) and os.path.getsize(model_path) > 500_000_000):
+        if os.path.isfile(model_path) and os.path.getsize(model_path) > 500_000_000:
             print(f" -> LLM ({model_name_display}): Ready at {model_path}")
         else:
-            print(f" -> Downloading LLM ({model_name_display}, ~{model_info.get('size_gb', '?')}GB)...")
-            ensure_model_downloaded()
+            print(f" -> LLM ({model_name_display}) not downloaded yet (~{model_info.get('size_gb', '?')}GB); it will be fetched automatically on first launch.")
     except Exception as e:
         print(f"    LLM model check note: {e}")
 
