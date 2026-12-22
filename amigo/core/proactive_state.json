@@ -1,14 +1,14 @@
 {
-  "last_weather_check": 1797925473.755304,
-  "last_calendar_check": 1797926387.9557061,
-  "last_system_check": 1797926753.9720151,
+  "last_weather_check": 1797929797.8998768,
+  "last_calendar_check": 1797929797.8998768,
+  "last_system_check": 1797930040.0752065,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797925473.755304,
-  "active_window_start": 1797926753.9720542,
-  "current_window_title": "Task Manager",
-  "current_app_name": "taskmgr",
+  "last_hour_reset": 1797929085.3396816,
+  "active_window_start": 1797930040.0752468,
+  "current_window_title": "Edit Plan Settings",
+  "current_app_name": "explorer",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -313,10 +313,14 @@
       "actions": {
         "stop_speaking": 1,
         "chat": 3,
-        "document_qa": 2
+        "document_qa": 2,
+        "web_search": 12,
+        "browser": 3,
+        "system": 16,
+        "app_control": 1
       },
-      "count": 6,
-      "common_action": "chat"
+      "count": 38,
+      "common_action": "system"
     },
     "1_15": {
       "actions": {
