@@ -859,7 +859,11 @@ def _close_process_group(procs, windows, *, allow_terminate: bool, force: bool) 
             protected_names = _PROTECTED_PROCESSES | _WINDOW_ONLY_PROCESSES
             protected_pids = _protected_pids()
             for p in to_kill:
-                for child in p.children(recursive=True):
+                try:
+                    children = p.children(recursive=True)
+                except (psutil.Error, OSError):
+                    children = []
+                for child in children:
                     try:
                         child_name = re.sub(r"\.exe$", "", child.name().lower())
                         if child_name not in protected_names and child.pid not in protected_pids:
@@ -868,7 +872,7 @@ def _close_process_group(procs, windows, *, allow_terminate: bool, force: bool) 
                         continue
                 try:
                     p.terminate()
-                except psutil.Error:
+                except (psutil.Error, OSError):
                     pass
             if to_kill:
                 psutil.wait_procs(to_kill, timeout=1.0)
@@ -1395,7 +1399,12 @@ def _with_endpoint_volume(fn):
     import comtypes
     from pycaw.pycaw import AudioUtilities
 
-    comtypes.CoInitialize()
+    com_init = False
+    try:
+        comtypes.CoInitialize()
+        com_init = True
+    except Exception:
+        pass
     try:
         device = AudioUtilities.GetSpeakers()
         if hasattr(device, "EndpointVolume"):
@@ -1411,7 +1420,8 @@ def _with_endpoint_volume(fn):
         finally:
             del endpoint
     finally:
-        comtypes.CoUninitialize()
+        if com_init:
+            comtypes.CoUninitialize()
 
 
 def get_volume() -> int | None:
@@ -1527,8 +1537,9 @@ def set_brightness(level: int | str) -> tuple[bool, str]:
 
     try:
         ps_cmd = (
-            "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods "
-            f"| Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={level_int}}}"
+            "$m = @(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop); "
+            "if ($m.Count -eq 0) { Write-Error 'No WMI brightness-capable monitor found'; exit 1 }; "
+            f"$m | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={level_int}}} | Out-Null"
         )
         r = _run([_powershell(), "-NoProfile", "-Command", ps_cmd])
         if r.returncode == 0 and not r.stderr.strip():
@@ -1820,8 +1831,9 @@ def _winrt_radio_api():
 
 
 def _ps_radio_op(kind: str, new_state: str | None):
-    want = kind.lower().replace("_", "")
+    want = kind.lower().replace("_", "").replace("'", "''")
     enum_member = ("On" if new_state == "on" else "Off") if new_state is not None else ""
+    safe_new_state = (new_state or "").replace("'", "''")
     ps_script = f"""
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? {{
@@ -1852,7 +1864,7 @@ def _ps_radio_op(kind: str, new_state: str | None):
             $res = Await ($r.SetStateAsync($targetEnum)) ([Windows.Devices.Radios.RadioAccessStatus])
             if ($res -ne [Windows.Devices.Radios.RadioAccessStatus]::Allowed) {{ throw "REFUSED" }}
         }}
-        Write-Output '{new_state or ""}'
+        Write-Output '{safe_new_state}'
     }}
     """
     r = _run([_powershell(), "-NoProfile", "-NonInteractive", "-Command", ps_script], timeout=RADIO_TIMEOUT)
@@ -1861,8 +1873,8 @@ def _ps_radio_op(kind: str, new_state: str | None):
         raise OSError(f"no {kind} radio found on this device")
     if "REFUSED" in err or "REFUSED" in out:
         raise PermissionError(f"Windows refused to switch the {kind} radio")
-    if r.returncode != 0 and not out:
-        raise OSError(err[:200] or f"radio command failed ({r.returncode})")
+    if r.returncode != 0:
+        raise OSError(err[:200] or out[:200] or f"radio command failed ({r.returncode})")
     if new_state is None:
         states = {s.strip().lower() for s in out.split(",") if s.strip()}
         if not states:
@@ -2439,8 +2451,8 @@ class Setting:
             return f"{_fmt_num(n)} {self.unit}"
         return _fmt_num(n)
 
-    def describe(self, source: str | None = None) -> str | None:
-        cur = self.read(source=source)
+    def describe(self, source: str | None = None, *, value: Any = _UNAVAILABLE) -> str | None:
+        cur = self.read(source=source) if value is _UNAVAILABLE else value
         if cur is None:
             return None
         if self.kind == "number":
@@ -2515,7 +2527,11 @@ class PowerSetting(Setting):
         with _engine_lock:
             _engine_state["power"] = (0.0, [])
 
-    def describe(self, source: str | None = None) -> str | None:
+    def describe(self, source: str | None = None, *, value: Any = _UNAVAILABLE) -> str | None:
+        if value is not _UNAVAILABLE and source in ("ac", "dc"):
+            if value is None:
+                return None
+            return self.label_of(value) if self.kind == "choice" else self.fmt_number(value)
         fresh = {x["guid"]: x for x in _parse_power(_power_text())}.get(self.d["guid"], self.d)
         if source in ("ac", "dc"):
             v = fresh.get(source)
@@ -3213,7 +3229,7 @@ def get_setting_structured(setting: Any, *, power_source: str | None = None) -> 
             return _err_result("get_setting", "SETTING_NOT_FOUND", f"Unknown setting: {raw_setting}", status="not_found", data={"setting": raw_setting})
         eff_source = power_source or hints.get("power_source")
         val = st.read(eff_source)
-        desc = st.describe(eff_source)
+        desc = st.describe(eff_source, value=val)
         if desc is None and val is None:
             return _err_result("get_setting", "SETTING_UNREADABLE", f"Cannot read {st.name}", data={"setting_id": st.id, "setting": st.name})
         is_on = bool(val == "on" or val is True)

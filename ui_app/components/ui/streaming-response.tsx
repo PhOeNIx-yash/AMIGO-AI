@@ -393,7 +393,7 @@ function IconButton({
             title={label}
             aria-pressed={pressed}
             className={cn(
-                'relative flex size-8 cursor-pointer items-center justify-center rounded-full outline-none transition-colors hover:bg-black/[0.05] hover:text-black focus-visible:ring-2 focus-visible:ring-black/20 dark:hover:bg-white/[0.08] dark:hover:text-white dark:focus-visible:ring-white/30',
+                'relative flex size-8 cursor-pointer items-center justify-center rounded-full outline-none transition-all active:scale-[0.96] hover:bg-black/[0.05] hover:text-black focus-visible:ring-2 focus-visible:ring-black/20 dark:hover:bg-white/[0.08] dark:hover:text-white dark:focus-visible:ring-white/30',
                 className,
             )}
             {...props}
@@ -402,7 +402,7 @@ function IconButton({
 }
 
 function SwapIcon({ on, off, onIcon }: { on: boolean; off: React.ReactNode; onIcon: React.ReactNode }) {
-    const reduced = false
+    const reduced = !!useReducedMotion()
     return (
         <span className="grid">
             <AnimatePresence initial={false}>
@@ -446,7 +446,7 @@ function StreamingResponse({
     className,
     ...props
 }: StreamingResponseProps) {
-    const reduced = false
+    const reduced = !!useReducedMotion()
     const streaming = status === 'streaming'
 
     // text that is already there on mount, like history, shows at once without animating

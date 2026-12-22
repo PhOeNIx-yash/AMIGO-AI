@@ -678,10 +678,44 @@ def _format_label(identifier: str, fallback: str = "") -> str:
 def _extract_primary_detail(params: Any, fallback: str) -> str:
     """Extract a short human-readable detail string from arbitrary tool parameters."""
     if isinstance(params, dict):
-        for val in params.values():
+        for key, val in params.items():
+            if str(key).lower() == "action":
+                continue
             if isinstance(val, str) and val.strip():
                 return val.strip()[:DETAIL_MAX_CHARS]
     return fallback[:DETAIL_MAX_CHARS]
+
+
+_TOOL_UI_PHASE: dict[str, str] = {
+    "web_search": "researching",
+    "image_search": "researching",
+    "search_web": "researching",
+    "get_stock": "researching",
+    "stock_quote": "researching",
+    "document_qa": "analyzing",
+    "summarize_document": "analyzing",
+    "ask_document": "analyzing",
+    "search_files": "researching",
+    "local_files": "researching",
+    "memory": "researching",
+    "browser": "browsing",
+    "open_website": "browsing",
+    "play_youtube": "browsing",
+    "screen": "analyzing",
+    "read_screen": "analyzing",
+    "take_screenshot": "analyzing",
+    "text_delivery": "writing",
+    "generate_content": "writing",
+    "rewrite_clipboard": "writing",
+    "mail_calendar": "analyzing",
+    "info": "researching",
+    "weather": "researching",
+    "chat": "writing",
+}
+
+
+def _phase_for_tool(tool_name: str) -> str:
+    return _TOOL_UI_PHASE.get((tool_name or "").strip().lower(), "analyzing")
 
 
 _PROTECT_RE = re.compile(
@@ -772,14 +806,26 @@ def _process_query(
     history_limit = VOICE_HISTORY_LIMIT if is_voice else TEXT_HISTORY_LIMIT
 
     def _on_intent(step_tool: str, step_params: dict[str, Any], _actions: list[dict[str, Any]]) -> None:
+        tool_key = step_tool.lower()
         broadcaster.broadcast(
             "intent_detected",
             {
-                "intent": step_tool.lower(),
-                "tool": step_tool.lower(),
+                "intent": tool_key,
+                "tool": tool_key,
                 "params": step_params,
+                "phase": _phase_for_tool(tool_key),
                 "label": _format_label(step_tool),
                 "detail": _extract_primary_detail(step_params, clean_user_query),
+            },
+        )
+
+    def _on_phase(phase: str, label: str = "", detail: str = "") -> None:
+        broadcaster.broadcast(
+            "ai_status",
+            {
+                "phase": (phase or "thinking").strip().lower(),
+                "label": (label or "").strip(),
+                "detail": (detail or "").strip()[:DETAIL_MAX_CHARS],
             },
         )
 
@@ -806,6 +852,7 @@ def _process_query(
         attached_context=attached_context,
         history_limit=history_limit,
         on_intent=_on_intent,
+        on_phase=_on_phase,
         on_reply=_on_reply,
         on_speak=_on_speak,
         should_persist_memory=lambda: _get_memory_clear_epoch() == clear_epoch,
@@ -1326,6 +1373,15 @@ def api_assistant_process():
 
     status = str(result_metadata.get("status") or "completed")
     headline = str(result_metadata.get("headline") or _format_label(status))
+    response_meta = {**result_metadata, "params": params}
+    raw_err = response_meta.get("error")
+    if isinstance(raw_err, dict):
+        err_code = str(raw_err.get("code") or "").strip()
+        err_detail = str(raw_err.get("details") or raw_err.get("message") or "").strip()
+        if err_code and err_detail and err_code not in err_detail:
+            response_meta["error"] = f"{err_code}: {err_detail}"
+        else:
+            response_meta["error"] = err_detail or err_code or "An error occurred."
 
     return jsonify({
         "speechReply": speech_reply,
@@ -1341,7 +1397,7 @@ def api_assistant_process():
             "details": response_text,
             "secondaryDetails": url,
         },
-        "metadata": {**result_metadata, "params": params},
+        "metadata": response_meta,
         "generatedContent": result_metadata.get("generated_content"),
         "contentType": result_metadata.get("content_type") or result_metadata.get("draft_type"),
         "contentTopic": result_metadata.get("topic"),

@@ -150,6 +150,7 @@ _char_ok_cache: dict[str, bool] = {}      # capability cache only; never used to
 _warned_chars: set[str] = set()
 
 ACTIVE_VOICE = "f1" if _USE_SUPERTONIC else "none"
+_voice_synced = False
 _on_state_change = None
 _on_broadcast = None
 _is_speaking = False
@@ -363,6 +364,8 @@ def get_available_voices() -> list[str]:
 
 
 def get_active_voice() -> str:
+    if not _voice_synced:
+        sync_voice_from_profile()
     with _profile_lock:
         return ACTIVE_VOICE
 
@@ -373,13 +376,14 @@ def is_speaking() -> bool:
 
 
 def sync_voice_from_profile() -> str:
-    global ACTIVE_VOICE
+    global ACTIVE_VOICE, _voice_synced
     default_voice = "f1" if _USE_SUPERTONIC else "none"
     with _profile_lock:
         try:
             from amigo.core import rag_engine
             data = rag_engine.load_profile()
             if isinstance(data, dict):
+                _voice_synced = True
                 v = (
                     (data.get("preferences") or {}).get("voice")
                     or (data.get("ui_settings") or {}).get("voice")
@@ -396,10 +400,11 @@ def sync_voice_from_profile() -> str:
 
 
 def set_voice(voice_name: str) -> str:
-    global ACTIVE_VOICE
+    global ACTIVE_VOICE, _voice_synced
     key = voice_name.lower().strip() if isinstance(voice_name, str) else ""
     default_voice = "f1" if _USE_SUPERTONIC else "none"
     with _profile_lock:
+        _voice_synced = True
         ACTIVE_VOICE = key if key in CURATED_VOICES else default_voice
         display_name = CURATED_VOICES.get(ACTIVE_VOICE, {}).get("name", ACTIVE_VOICE)
         try:

@@ -6,7 +6,7 @@ import './index.css';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <MotionConfig reducedMotion="never">
+    <MotionConfig reducedMotion="user">
       <App />
     </MotionConfig>
   </StrictMode>,

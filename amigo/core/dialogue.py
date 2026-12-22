@@ -737,6 +737,7 @@ def process_turn(
     attached_context: str = "",
     history_limit: int | None = None,
     on_intent: Callable[[str, dict[str, Any], list[dict[str, Any]]], None] | None = None,
+    on_phase: Callable[[str, str, str], None] | None = None,
     on_reply: Callable[[dict[str, Any]], None] | None = None,
     on_speak: Callable[[str, str, dict[str, Any], str], None] | None = None,
     should_persist_memory: Callable[[], bool] | None = None,
@@ -788,6 +789,11 @@ def process_turn(
 
     if attached_context:
         # Attached documents/images bypass tool routing and native memory completely to prevent memory bleed.
+        if on_phase:
+            try:
+                on_phase("analyzing", "Analyzing document", "")
+            except Exception:
+                logger.exception("on_phase callback failed request_id=%s", request_id)
         if on_intent:
             try:
                 on_intent("chat", {"is_attached_doc": True}, [{"tool": "chat", "params": {"is_attached_doc": True}}])
@@ -825,6 +831,7 @@ def process_turn(
                 conversation_history=history,
                 is_voice=is_voice,
                 on_step=_on_agent_step,
+                on_phase=on_phase,
             )
             primary_tool = str(turn.get("primary_tool") or "chat")
             primary_params = dict(turn.get("primary_params") or {})

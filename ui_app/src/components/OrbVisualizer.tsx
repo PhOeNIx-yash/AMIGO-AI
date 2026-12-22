@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useMemo, useState, useCallback } from "react";
 import { Orb, type OrbState, type OrbVariant } from "@yogesharc/thinking-orbs";
-import { torus, cube } from "@yogesharc/thinking-orbs/shapes";
-import { mesh, dashes } from "@yogesharc/thinking-orbs/renders";
+import { torus, cube, octahedron, tetrahedron } from "@yogesharc/thinking-orbs/shapes";
+import { mesh, dashes, squares, crosses, halftone, lines, verticalLines } from "@yogesharc/thinking-orbs/renders";
 import { AssistantState, ColorTheme, ThinkingOrbStyle } from "../types";
 import { COLOR_THEMES } from "../data/presets";
 import { audioBus } from "../utils/audioBus";
@@ -75,13 +75,80 @@ interface OrbRenderConfig {
   tilt?: number;
 }
 
+function getIntentOrbConfig(intent: string | null | undefined, webSearchOrbStyle: ThinkingOrbStyle): OrbRenderConfig | null {
+  const key = (intent || "").trim().toLowerCase();
+  if (!key) return null;
+
+  if (key === "web_search" || key === "search_web" || key === "show_images" || key === "get_stock" || key === "stock_quote") {
+    switch (webSearchOrbStyle) {
+      case "web":
+        return { state: "searching", variant: "default", render: mesh, shapeId: "sphere", renderId: "mesh", speed: 1.4, tilt: 20 };
+      case "orbits":
+        return { state: "working", variant: "gyro", render: dashes, shapeId: "sphere", renderId: "dashes", speed: 1.45, tilt: 25 };
+      case "rubik":
+        return { state: "reasoning", variant: "twins", shape: cube, shapeId: "cube", renderId: "dots", speed: 1.35, tilt: 20 };
+      case "ring":
+        return { state: "background", variant: "spiral", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.4, tilt: 35 };
+      case "morph":
+        return { state: "compacting", variant: "squeeze", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 1.35, tilt: 20 };
+      case "globe":
+      default:
+        return { state: "searching", variant: "lighthouse", shapeId: "sphere", renderId: "dots", speed: 1.5, tilt: 20 };
+    }
+  }
+
+  switch (key) {
+    case "document_qa":
+    case "summarize_document":
+    case "ask_document":
+    case "local_files":
+    case "search_files":
+      return { state: "using", variant: "scroll", render: lines, shapeId: "sphere", renderId: "lines", speed: 1.25, tilt: 20 };
+    case "screen":
+    case "read_screen":
+    case "take_screenshot":
+      return { state: "using", variant: "zoom", render: crosses, shapeId: "sphere", renderId: "crosses", speed: 1.25, tilt: 20 };
+    case "text_delivery":
+    case "generate_content":
+    case "rewrite_clipboard":
+      return { state: "using", variant: "type", render: verticalLines, shapeId: "sphere", renderId: "verticalLines", speed: 1.3, tilt: 20 };
+    case "app_control":
+    case "open_app":
+    case "close_app":
+      return { state: "using", variant: "snap", render: squares, shapeId: "sphere", renderId: "squares", speed: 1.35, tilt: 20 };
+    case "browser":
+    case "open_website":
+    case "play_youtube":
+      return { state: "background", variant: "spiral", render: mesh, shapeId: "sphere", renderId: "mesh", speed: 1.35, tilt: 20 };
+    case "media":
+      return { state: "background", variant: "default", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.25, tilt: 35 };
+    case "system":
+      return { state: "working", variant: "gyro", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 1.4, tilt: 20 };
+    case "schedule":
+    case "set_timer":
+    case "set_reminder":
+      return { state: "waiting", variant: "default", shape: tetrahedron, shapeId: "tetrahedron", renderId: "dots", speed: 1.25, tilt: 20 };
+    case "mail_calendar":
+      return { state: "using", variant: "scroll", render: halftone, shapeId: "sphere", renderId: "halftone", speed: 1.2, tilt: 20 };
+    case "memory":
+      return { state: "compacting", variant: "fuse", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 1.3, tilt: 20 };
+    case "info":
+    case "weather":
+      return { state: "searching", variant: "default", render: dashes, shapeId: "sphere", renderId: "dashes", speed: 1.25, tilt: 20 };
+    case "pending_confirmation":
+      return { state: "retrying", variant: "surge", shape: tetrahedron, shapeId: "tetrahedron", renderId: "dots", speed: 1.3, tilt: 20 };
+    default:
+      return null;
+  }
+}
+
 /**
  * Computes full 3D visual configuration for the thinking orb based on
- * assistant state, web search status, and selected visual style preset.
+ * assistant state, active backend intent, and selected visual style preset.
  */
 function getOrbRenderConfig(
   state: AssistantState,
-  isWebSearch: boolean,
+  activeIntent: string | null | undefined,
   thinkingOrbStyle: ThinkingOrbStyle,
   webSearchOrbStyle: ThinkingOrbStyle
 ): OrbRenderConfig {
@@ -97,288 +164,85 @@ function getOrbRenderConfig(
     };
   }
 
-  // 2. Web search mode (during processing or working)
-  if (isWebSearch && (state === "processing" || state === "working")) {
-    switch (webSearchOrbStyle) {
-      case "web":
-        return {
-          state: "searching",
-          render: mesh,
-          shapeId: "sphere",
-          renderId: "mesh",
-          speed: 1.4,
-          tilt: 20,
-        };
-      case "orbits":
-        return {
-          state: "working",
-          variant: "default",
-          render: dashes,
-          shapeId: "sphere",
-          renderId: "dashes",
-          speed: 1.45,
-          tilt: 25,
-        };
-      case "rubik":
-        return {
-          state: "reasoning",
-          variant: "twins",
-          shape: cube,
-          shapeId: "cube",
-          renderId: "dots",
-          speed: 1.35,
-          tilt: 20,
-        };
-      case "globe":
-      default:
-        return {
-          state: "searching",
-          variant: "lighthouse",
-          shapeId: "sphere",
-          renderId: "dots",
-          speed: 1.5,
-          tilt: 20,
-        };
-    }
+  // 2. Active tool intent during processing or working
+  if (state === "processing" || state === "working") {
+    const intentConfig = getIntentOrbConfig(activeIntent, webSearchOrbStyle);
+    if (intentConfig) return intentConfig;
   }
 
   // 3. Processing (thinking / reasoning)
   if (state === "processing") {
     switch (thinkingOrbStyle) {
       case "globe":
-        return {
-          state: "searching",
-          variant: "lighthouse",
-          shapeId: "sphere",
-          renderId: "dots",
-          speed: 1.45,
-          tilt: 20,
-        };
+        return { state: "searching", variant: "lighthouse", shapeId: "sphere", renderId: "dots", speed: 1.45, tilt: 20 };
       case "web":
-        return {
-          state: "reasoning",
-          variant: "twins",
-          render: mesh,
-          shapeId: "sphere",
-          renderId: "mesh",
-          speed: 1.35,
-          tilt: 20,
-        };
+        return { state: "reasoning", variant: "twins", render: mesh, shapeId: "sphere", renderId: "mesh", speed: 1.35, tilt: 20 };
       case "rubik":
-        return {
-          state: "reasoning",
-          variant: "twins",
-          shape: cube,
-          shapeId: "cube",
-          renderId: "dots",
-          speed: 1.35,
-          tilt: 20,
-        };
+        return { state: "reasoning", variant: "twins", shape: cube, shapeId: "cube", renderId: "dots", speed: 1.35, tilt: 20 };
       case "ring":
-        return {
-          state: "working",
-          variant: "default",
-          shape: torus,
-          shapeId: "torus",
-          renderId: "dots",
-          speed: 1.4,
-          tilt: 35,
-        };
+        return { state: "working", variant: "gyro", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.4, tilt: 35 };
       case "morph":
-        return {
-          state: "compacting",
-          variant: "squeeze",
-          shapeId: "sphere",
-          renderId: "dots",
-          speed: 1.35,
-          tilt: 20,
-        };
+        return { state: "compacting", variant: "squeeze", shapeId: "sphere", renderId: "dots", speed: 1.35, tilt: 20 };
       case "orbits":
       default:
-        return {
-          state: "reasoning",
-          variant: "twins",
-          shapeId: "sphere",
-          renderId: "dots",
-          speed: 1.35,
-          tilt: 25,
-        };
+        return { state: "working", variant: "gyro", shapeId: "sphere", renderId: "dots", speed: 1.35, tilt: 25 };
     }
   }
 
-  // 4. Working (active task execution in background)
+  // 4. Working (active background execution)
   if (state === "working") {
     switch (thinkingOrbStyle) {
       case "ring":
-        return {
-          state: "working",
-          variant: "default",
-          shape: torus,
-          shapeId: "torus",
-          renderId: "dots",
-          speed: 1.5,
-          tilt: 35,
-        };
+        return { state: "background", variant: "spiral", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.5, tilt: 35 };
       case "rubik":
-        return {
-          state: "reasoning",
-          variant: "twins",
-          shape: cube,
-          shapeId: "cube",
-          renderId: "dots",
-          speed: 1.45,
-          tilt: 20,
-        };
+        return { state: "retrying", variant: "surge", shape: cube, shapeId: "cube", renderId: "dots", speed: 1.45, tilt: 20 };
       case "web":
-        return {
-          state: "reasoning",
-          variant: "twins",
-          render: mesh,
-          shapeId: "sphere",
-          renderId: "mesh",
-          speed: 1.4,
-          tilt: 20,
-        };
+        return { state: "background", variant: "default", render: mesh, shapeId: "sphere", renderId: "mesh", speed: 1.4, tilt: 20 };
       case "morph":
-        return {
-          state: "compacting",
-          variant: "fuse",
-          shapeId: "sphere",
-          renderId: "dots",
-          speed: 1.35,
-          tilt: 20,
-        };
+        return { state: "compacting", variant: "fuse", shapeId: "sphere", renderId: "dots", speed: 1.35, tilt: 20 };
       case "globe":
-        return {
-          state: "searching",
-          variant: "lighthouse",
-          shapeId: "sphere",
-          renderId: "dots",
-          speed: 1.45,
-          tilt: 20,
-        };
+        return { state: "background", variant: "spiral", shapeId: "sphere", renderId: "dots", speed: 1.45, tilt: 20 };
       case "orbits":
       default:
-        return {
-          state: "working",
-          variant: "default",
-          shapeId: "sphere",
-          renderId: "dots",
-          speed: 1.5,
-          tilt: 25,
-        };
+        return { state: "working", variant: "default", shapeId: "sphere", renderId: "dots", speed: 1.5, tilt: 25 };
     }
   }
 
   // 5. Action card: user prompt/interaction needed
   if (state === "action_card") {
-    return {
-      state: "using",
-      variant: "tap",
-      shapeId: "sphere",
-      renderId: "dots",
-      speed: 1.15,
-      tilt: 20,
-    };
+    return { state: "using", variant: "tap", shapeId: "sphere", renderId: "dots", speed: 1.15, tilt: 20 };
   }
 
-  // 6. Contact picker / disambiguation: scanning coordinate spots
+  // 6. Contact picker / disambiguation
   if (state === "contact_picker") {
-    return {
-      state: "searching",
-      variant: "default",
-      shapeId: "sphere",
-      renderId: "dots",
-      speed: 1.2,
-      tilt: 20,
-    };
+    return { state: "searching", variant: "default", render: halftone, shapeId: "sphere", renderId: "halftone", speed: 1.2, tilt: 20 };
   }
 
-  // 7. Generated content: typing characters / review mode
+  // 7. Generated content: review mode
   if (state === "generated_content") {
-    return {
-      state: "using",
-      variant: "type",
-      shapeId: "sphere",
-      renderId: "dots",
-      speed: 1.2,
-      tilt: 20,
-    };
+    return { state: "using", variant: "type", render: lines, shapeId: "sphere", renderId: "lines", speed: 1.2, tilt: 20 };
   }
 
-  // 8. Completed task: comet spiraling smoothly around the orb
+  // 8. Completed task
   if (state === "completed") {
-    return {
-      state: "waiting",
-      variant: "default",
-      shapeId: "sphere",
-      renderId: "dots",
-      speed: 1.25,
-      tilt: 20,
-    };
+    return { state: "waiting", variant: "default", shapeId: "sphere", renderId: "dots", speed: 1.25, tilt: 20 };
   }
 
-  // 9. Idle (default standby): reflects the user's chosen aesthetic preset!
-  // This guarantees each style has an immediate, unique, and visible 3D animation even at rest.
+  // 9. Idle (default standby): distinct calm look per preset
   switch (thinkingOrbStyle) {
     case "rubik":
-      return {
-        state: "reasoning",
-        variant: "twins",
-        shape: cube,
-        shapeId: "cube",
-        renderId: "dots",
-        speed: 1.0,
-        tilt: 20,
-      };
+      return { state: "reasoning", variant: "twins", shape: cube, shapeId: "cube", renderId: "dots", speed: 1.0, tilt: 20 };
     case "ring":
-      return {
-        state: "working",
-        variant: "default",
-        shape: torus,
-        shapeId: "torus",
-        renderId: "dots",
-        speed: 1.05,
-        tilt: 35,
-      };
+      return { state: "working", variant: "default", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.05, tilt: 35 };
     case "web":
-      return {
-        state: "reasoning",
-        variant: "default",
-        render: mesh,
-        shapeId: "sphere",
-        renderId: "mesh",
-        speed: 1.0,
-        tilt: 20,
-      };
+      return { state: "reasoning", variant: "default", render: mesh, shapeId: "sphere", renderId: "mesh", speed: 1.0, tilt: 20 };
     case "morph":
-      return {
-        state: "compacting",
-        variant: "squeeze",
-        shapeId: "sphere",
-        renderId: "dots",
-        speed: 0.95,
-        tilt: 20,
-      };
+      return { state: "compacting", variant: "default", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 0.95, tilt: 20 };
     case "globe":
-      return {
-        state: "searching",
-        variant: "lighthouse",
-        shapeId: "sphere",
-        renderId: "dots",
-        speed: 1.0,
-        tilt: 20,
-      };
+      return { state: "searching", variant: "default", render: halftone, shapeId: "sphere", renderId: "halftone", speed: 1.0, tilt: 20 };
     case "orbits":
     default:
-      return {
-        state: "working",
-        variant: "default",
-        shapeId: "sphere",
-        renderId: "dots",
-        speed: 1.0,
-        tilt: 25,
-      };
+      return { state: "idle", variant: "blink", shapeId: "sphere", renderId: "dots", speed: 1.0, tilt: 25 };
   }
 }
 
@@ -412,8 +276,8 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
   }
 
   const orbConfig = useMemo(
-    () => getOrbRenderConfig(state, isWebSearch, thinkingOrbStyle, webSearchOrbStyle),
-    [state, isWebSearch, thinkingOrbStyle, webSearchOrbStyle]
+    () => getOrbRenderConfig(state, activeIntent, thinkingOrbStyle, webSearchOrbStyle),
+    [state, activeIntent, thinkingOrbStyle, webSearchOrbStyle]
   );
 
   const stageRef = useRef<HTMLDivElement>(null);
@@ -522,8 +386,8 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
       ? "Amigo is searching the web"
       : ORB_LABELS[state] || ORB_LABELS.idle;
 
-  // Only remount the SVG container when geometry or renderer type actually changes
-  const orbKey = `${orbConfig.shapeId}-${orbConfig.renderId}`;
+  // Remount SVG whenever state, variant, geometry, or renderer changes
+  const orbKey = `${orbConfig.state}-${orbConfig.variant ?? "default"}-${orbConfig.shapeId}-${orbConfig.renderId}`;
   const isInteractive = Boolean(onClick);
 
   return (

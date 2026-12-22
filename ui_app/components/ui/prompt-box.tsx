@@ -369,13 +369,13 @@ function PromptBox({
             data-charging={charging || undefined}
             data-disabled={disabled || undefined}
             className={cn(
-                'relative flex w-[560px] max-w-full flex-col rounded-[24px] border border-black/[0.08] bg-white font-[family-name:var(--font-open-runde,ui-rounded),ui-rounded,system-ui,sans-serif] text-black shadow-[0_1px_2px_rgba(0,0,0,0.04)] dark:border-white/10 dark:bg-[#0f0f0f] dark:text-white',
+                'relative flex w-[560px] max-w-full flex-col rounded-[22px] border border-black/[0.08] bg-white font-[family-name:var(--font-open-runde,ui-rounded),ui-rounded,system-ui,sans-serif] text-black shadow-[0_1px_2px_rgba(0,0,0,0.04)] dark:border-white/[0.07] dark:bg-[var(--surface-control)] dark:text-zinc-100',
                 disabled && 'opacity-60',
                 className,
             )}
             {...props}
         >
-            <div className="relative px-4 pt-4">
+            <div className="relative px-4 pt-2.5">
                 <motion.div ref={fieldRef} className="relative overflow-hidden" style={{ height: LINE }}>
                     <AnimatePresence initial={false}>
                         {!value && (
@@ -467,7 +467,7 @@ function PromptBox({
                 )}
             </div>
 
-            <div className="flex items-center gap-2 px-3 pt-3 pb-3">
+            <div className="flex items-center gap-2 px-3 pt-1.5 pb-2">
                 <div data-slot="prompt-box-actions" className="flex min-w-0 flex-1 items-center gap-1">
                     {actions}
                 </div>
@@ -624,10 +624,10 @@ function PromptBox({
                             }
                         }}
                         className={cn(
-                            'relative flex size-9 touch-none items-center justify-center overflow-hidden rounded-full transition-colors outline-none select-none focus-visible:ring-2 focus-visible:ring-black/20 dark:focus-visible:ring-white/30',
+                            'relative flex size-8 touch-none items-center justify-center overflow-hidden rounded-full transition-all active:scale-[0.96] outline-none select-none focus-visible:ring-2 focus-visible:ring-black/20 dark:focus-visible:ring-white/30',
                             ready
                                 ? 'cursor-pointer bg-black text-white dark:bg-white dark:text-black'
-                                : 'cursor-default bg-black/[0.06] text-[#868593] dark:bg-white/[0.08]',
+                                : 'cursor-default bg-black/[0.06] text-zinc-500 dark:bg-white/[0.08]',
                         )}
                     >
                         <motion.span

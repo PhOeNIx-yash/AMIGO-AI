@@ -7,7 +7,6 @@ import React, {
 } from "react";
 import { motion, AnimatePresence, useReducedMotion } from "motion/react";
 import {
-  MessageSquare,
   Mic,
   Square,
   Loader2,
@@ -21,6 +20,14 @@ import {
   Trash2,
   AlertCircle,
   Check,
+  Copy,
+  RotateCcw,
+  ThumbsUp,
+  ThumbsDown,
+  CloudSun,
+  FileSearch,
+  Mail,
+  ListChecks,
 } from "lucide-react";
 import { StreamingResponse } from "@/components/ui/streaming-response";
 import { PromptBox, type PromptEffort } from "@/components/ui/prompt-box";
@@ -33,7 +40,7 @@ import {
 } from "../types";
 import { COLOR_THEMES, ColorThemeDefinition } from "../data/presets";
 import { speakText, sfx } from "../utils/audio";
-import { MOTION_DURATION, MOTION_EASE } from "../utils/motionConfig";
+import { MOTION_DURATION, MOTION_EASE, staggerDelay } from "../utils/motionConfig";
 import {
   uploadFileToBackend,
   transcribeAudio,
@@ -72,11 +79,11 @@ const PROMPT_EFFORTS: PromptEffort[] = [
   { id: "deep", label: "Deep Research", color: "#818cf8" },
 ];
 
-const DEFAULT_SUGGESTIONS = [
-  "Compare two options in a table",
-  "Summarize an attached file",
-  "Check today's weather",
-  "Draft a structured study plan",
+const DEFAULT_SUGGESTIONS: Array<{ label: string; prompt: string; Icon: React.ComponentType<{ className?: string }> }> = [
+  { label: "Check today's weather", prompt: "What's the weather today?", Icon: CloudSun },
+  { label: "Summarize a file", prompt: "Summarize my latest attached file", Icon: FileSearch },
+  { label: "Draft an email", prompt: "Draft a concise follow-up email", Icon: Mail },
+  { label: "Plan my tasks", prompt: "List my open tasks and priorities", Icon: ListChecks },
 ];
 
 function withAlpha(color: string, alpha: number): string {
@@ -273,8 +280,25 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
       onRetry(entry.prompt, entry.id);
     }, [entry.prompt, entry.id, onRetry]);
 
+    const [copied, setCopied] = useState(false);
+    const [feedback, setFeedback] = useState<"up" | "down" | null>(null);
+    const copyTimerRef = useRef<number | null>(null);
+
+    useEffect(() => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    }, []);
+
     const handleCopyClick = useCallback(() => {
       sfx.playClick?.();
+      navigator.clipboard?.writeText(rawReply).catch(() => {});
+      setCopied(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    }, [rawReply]);
+
+    const handleVote = useCallback((val: "up" | "down") => {
+      sfx.playClick?.();
+      setFeedback((prev) => (prev === val ? null : val));
     }, []);
 
     const handleExecuteAction = useCallback(async (card: any) => {
@@ -305,11 +329,13 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
         {entry.prompt && (
           <div className="flex justify-end">
             <div
-              className={`max-w-[84%] sm:max-w-[76%] rounded-2xl rounded-tr-md px-4 py-2.5 text-[14.5px] leading-relaxed break-words border shadow-xs ${
-                isDark
-                  ? "bg-gradient-to-br from-white/[0.09] to-white/[0.05] border-white/[0.1] text-slate-100"
-                  : "bg-slate-100/95 border-slate-200/80 text-slate-900"
+              className={`max-w-[84%] sm:max-w-[76%] rounded-2xl rounded-tr-md px-4 py-2.5 text-[14.5px] leading-relaxed break-words border ${
+                isDark ? "text-zinc-100" : "text-zinc-900"
               }`}
+              style={{
+                backgroundColor: "var(--surface-control)",
+                borderColor: "var(--border-subtle)",
+              }}
             >
               {entry.prompt}
             </div>
@@ -318,106 +344,155 @@ export const ChatTurnItem: React.FC<ChatTurnItemProps> = React.memo(
 
         {/* Assistant Turn */}
         {rawReply ? (
-          <div className="flex items-start gap-3">
-            <div
-              className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 border"
-              style={{
-                backgroundColor: "var(--surface-control)",
-                borderColor: "var(--border-subtle)",
-              }}
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${isRetrying ? "animate-ping" : ""}`}
-                style={{ backgroundColor: "var(--accent)" }}
-              />
-            </div>
-
-            <div className="min-w-0 flex-1 space-y-2.5">
-              {isError ? (
-                <div
-                  className={`rounded-xl px-4 py-3 text-sm border flex items-start gap-2.5 ${
-                    isDark
-                      ? "bg-rose-500/10 border-rose-500/25 text-rose-200"
-                      : "bg-rose-50 border-rose-200 text-rose-800"
-                  }`}
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-                  <span className="min-w-0 break-words">{rawReply}</span>
-                </div>
-              ) : hasTable ? (
-                <div className="space-y-3">
-                  {segments.map((seg, sIdx) =>
-                    seg.type === "table" ? (
-                      <DataVisualizationCard
-                        key={`table-${sIdx}`}
-                        tableData={seg.table}
-                        colorTheme={themeNameForCard}
-                        isDark={isDark}
-                      />
-                    ) : (
-                      <StreamingResponse
-                        key={`text-${sIdx}`}
-                        text={seg.text}
-                        status="done"
-                        ink={themeAccent}
-                        onRetry={handleRetryClick}
-                        onCopy={handleCopyClick}
-                      />
-                    )
-                  )}
-                </div>
-              ) : (
-                <StreamingResponse
-                  text={normalizedText}
-                  status="done"
-                  ink={themeAccent}
-                  onRetry={handleRetryClick}
-                  onCopy={handleCopyClick}
-                />
-              )}
-
-              {entry.response?.actionCards &&
-                entry.response.actionCards.length > 0 && (
-                  <div className="pt-1">
-                    <ActionCardDeck
-                      cards={entry.response.actionCards}
+          <div className="min-w-0 flex-1 space-y-2.5">
+            {isError ? (
+              <div
+                className={`rounded-xl px-4 py-3 text-sm border flex items-start gap-2.5 ${
+                  isDark
+                    ? "bg-rose-500/10 border-rose-500/25 text-rose-200"
+                    : "bg-rose-50 border-rose-200 text-rose-800"
+                }`}
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                <span className="min-w-0 break-words">{rawReply}</span>
+              </div>
+            ) : hasTable ? (
+              <div className="space-y-3">
+                {segments.map((seg, sIdx) =>
+                  seg.type === "table" ? (
+                    <DataVisualizationCard
+                      key={`table-${sIdx}`}
+                      tableData={seg.table}
                       colorTheme={themeNameForCard}
                       isDark={isDark}
-                      compact
-                      onExecuteAction={handleExecuteAction}
                     />
-                  </div>
-                )}
-
-              {/* Read-aloud toggle */}
-              <div className="flex items-center gap-1 opacity-65 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-                <button
-                  type="button"
-                  onClick={handleSpeakClick}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
-                    isSpeaking
-                      ? isDark
-                        ? "bg-rose-500/15 text-rose-300"
-                        : "bg-rose-50 text-rose-600"
-                      : isDark
-                        ? "text-slate-400 hover:text-slate-100 hover:bg-white/[0.06]"
-                        : "text-slate-500 hover:text-slate-900 hover:bg-slate-100"
-                  }`}
-                  title={isSpeaking ? "Stop speaking" : "Read aloud"}
-                >
-                  {isSpeaking ? (
-                    <>
-                      <VolumeX className="w-3.5 h-3.5" />
-                      <span>Stop</span>
-                    </>
                   ) : (
-                    <>
-                      <Volume2 className="w-3.5 h-3.5" />
-                      <span>Listen</span>
-                    </>
-                  )}
-                </button>
+                    <StreamingResponse
+                      key={`text-${sIdx}`}
+                      text={seg.text}
+                      status="done"
+                      ink={themeAccent}
+                      actions={false}
+                    />
+                  )
+                )}
               </div>
+            ) : (
+              <StreamingResponse
+                text={normalizedText}
+                status="done"
+                ink={themeAccent}
+                actions={false}
+              />
+            )}
+
+            {entry.response?.actionCards &&
+              entry.response.actionCards.length > 0 && (
+                <div className="pt-1">
+                  <ActionCardDeck
+                    cards={entry.response.actionCards}
+                    colorTheme={themeNameForCard}
+                    isDark={isDark}
+                    compact
+                    onExecuteAction={handleExecuteAction}
+                  />
+                </div>
+              )}
+
+            {/* Unified Assistant Turn Action Bar (always below prose & widgets) */}
+            <div className="-ml-1.5 pt-0.5 flex items-center gap-0.5 opacity-0 max-sm:opacity-70 group-hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150">
+              <button
+                type="button"
+                onClick={handleCopyClick}
+                aria-label={copied ? "Copied" : "Copy response"}
+                title={copied ? "Copied" : "Copy"}
+                className={`inline-flex items-center justify-center w-7 h-7 rounded-lg transition-all active:scale-[0.96] cursor-pointer ${
+                  isDark
+                    ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                    : "text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05]"
+                }`}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.span
+                    key={copied ? "check" : "copy"}
+                    initial={prefersReducedMotion ? false : { scale: 0.65, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    exit={prefersReducedMotion ? undefined : { scale: 0.65, opacity: 0 }}
+                    transition={{ duration: MOTION_DURATION.micro, ease: MOTION_EASE.snappy }}
+                    className="grid place-items-center"
+                  >
+                    {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  </motion.span>
+                </AnimatePresence>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSpeakClick}
+                aria-label={isSpeaking ? "Stop speaking" : "Listen"}
+                title={isSpeaking ? "Stop speaking" : "Listen"}
+                className={`inline-flex items-center justify-center w-7 h-7 rounded-lg transition-all active:scale-[0.96] cursor-pointer ${
+                  isSpeaking
+                    ? isDark
+                      ? "bg-rose-500/15 text-rose-300"
+                      : "bg-rose-50 text-rose-600"
+                    : isDark
+                      ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                      : "text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05]"
+                }`}
+              >
+                {isSpeaking ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRetryClick}
+                aria-label="Regenerate response"
+                title="Regenerate"
+                className={`inline-flex items-center justify-center w-7 h-7 rounded-lg transition-all active:scale-[0.96] cursor-pointer ${
+                  isDark
+                    ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                    : "text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05]"
+                }`}
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${isRetrying ? "animate-spin" : ""}`} />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleVote("up")}
+                aria-label="Good response"
+                aria-pressed={feedback === "up"}
+                title="Good response"
+                className={`inline-flex items-center justify-center w-7 h-7 rounded-lg transition-all active:scale-[0.96] cursor-pointer ${
+                  feedback === "up"
+                    ? ""
+                    : isDark
+                      ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                      : "text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05]"
+                }`}
+                style={feedback === "up" ? { color: "var(--accent)", backgroundColor: "var(--accent-soft)" } : undefined}
+              >
+                <ThumbsUp className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleVote("down")}
+                aria-label="Bad response"
+                aria-pressed={feedback === "down"}
+                title="Bad response"
+                className={`inline-flex items-center justify-center w-7 h-7 rounded-lg transition-all active:scale-[0.96] cursor-pointer ${
+                  feedback === "down"
+                    ? ""
+                    : isDark
+                      ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                      : "text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05]"
+                }`}
+                style={feedback === "down" ? { color: "var(--accent)", backgroundColor: "var(--accent-soft)" } : undefined}
+              >
+                <ThumbsDown className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
         ) : null}
@@ -899,13 +974,32 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
     );
 
     const greeting = useMemo(() => getTimeGreeting(userName), [userName]);
-    const suggestions =
-      suggestedPrompts && suggestedPrompts.length > 0
-        ? suggestedPrompts
-        : DEFAULT_SUGGESTIONS;
+    const suggestionItems = useMemo(() => {
+      if (suggestedPrompts && suggestedPrompts.length > 0) {
+        return suggestedPrompts.slice(0, 4).map((text, idx) => ({
+          label: text,
+          prompt: text,
+          Icon: DEFAULT_SUGGESTIONS[idx % DEFAULT_SUGGESTIONS.length].Icon,
+        }));
+      }
+      return DEFAULT_SUGGESTIONS;
+    }, [suggestedPrompts]);
 
-    const aiStatusState: AiStatusState =
-      assistantState === "working" ? "analyzing" : "thinking";
+    const validPhases: ReadonlySet<string> = new Set([
+      "thinking",
+      "researching",
+      "browsing",
+      "analyzing",
+      "writing",
+      "done",
+      "error",
+    ]);
+    const rawPhase = typeof liveParams?.phase === "string" ? liveParams.phase.trim().toLowerCase() : "";
+    const aiStatusState: AiStatusState = validPhases.has(rawPhase)
+      ? (rawPhase as AiStatusState)
+      : assistantState === "working"
+        ? "analyzing"
+        : "thinking";
     const aiStatusLabel = liveParams?.label ? String(liveParams.label) : undefined;
     const aiStatusDetail = liveParams?.detail ? String(liveParams.detail) : undefined;
 
@@ -972,9 +1066,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
-          className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-6"
+          className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 pt-4 pb-28"
         >
-          <div className="max-w-3xl mx-auto space-y-6 pb-8">
+          <div className="max-w-3xl mx-auto space-y-6">
             <AnimatePresence initial={false}>
               {messages.length > 0 && (
                 <motion.div
@@ -983,17 +1077,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
                   animate={{ opacity: 1, y: 0 }}
                   exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
                   transition={{ duration: MOTION_DURATION.micro, ease: MOTION_EASE.snappy }}
-                  className="flex justify-end"
+                  className="sticky top-0 z-10 flex justify-end pointer-events-none"
                 >
                   <button
                     type="button"
                     onClick={handleClearClick}
-                    className={`text-[11px] font-medium flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-colors active:scale-[0.96] cursor-pointer ${
+                    className={`pointer-events-auto text-[11px] font-medium flex items-center gap-1.5 px-2.5 py-1 rounded-lg border transition-all active:scale-[0.96] cursor-pointer ${
                       confirmClear
                         ? "bg-rose-500/15 border-rose-500/35 text-rose-400 hover:bg-rose-500/25"
                         : isDark
-                          ? "border-transparent text-slate-500 hover:text-slate-200 hover:bg-white/[0.06]"
-                          : "border-transparent text-slate-400 hover:text-slate-800 hover:bg-slate-100"
+                          ? "border-transparent text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06]"
+                          : "border-transparent text-zinc-500 hover:text-zinc-900 hover:bg-black/[0.05]"
                     }`}
                   >
                     <Trash2 className="w-3 h-3" />
@@ -1003,7 +1097,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
               )}
             </AnimatePresence>
 
-            {/* Empty State */}
+            {/* Empty State — Typographic Focus + Balanced 2x2 Action Grid */}
             <AnimatePresence mode="wait" initial={false}>
               {messages.length === 0 && !isLoading && !pendingPrompt && (
                 <motion.div
@@ -1012,54 +1106,47 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.985 }}
                   transition={{ duration: MOTION_DURATION.control, ease: MOTION_EASE.snappy }}
-                  className="py-14 flex flex-col items-center justify-center text-center space-y-5"
+                  className="py-16 sm:py-20 flex flex-col items-center justify-center text-center space-y-8"
                 >
-                  <div className="relative">
-                    <div
-                      className="absolute -inset-4 rounded-full opacity-55 pointer-events-none blur-md"
-                      style={{
-                        background: `radial-gradient(circle, ${withAlpha(
-                          themeAccent,
-                          0.32
-                        )} 0%, transparent 70%)`,
-                      }}
-                    />
-                    <div
-                      className="relative w-12 h-12 rounded-2xl flex items-center justify-center border"
-                      style={{
-                        backgroundColor: "var(--surface-elevated)",
-                        borderColor: "var(--border-subtle)",
-                      }}
-                    >
-                      <MessageSquare className="w-5 h-5" style={{ color: "var(--accent)" }} strokeWidth={1.75} />
-                    </div>
-                  </div>
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <h2 className="text-2xl sm:text-3xl font-semibold tracking-[-0.02em]">
                       {greeting.headline}
                     </h2>
                     <p
-                      className={`text-sm ${
-                        isDark ? "text-slate-400" : "text-slate-500"
-                      }`}
+                      className="text-sm"
+                      style={{
+                        color: isDark ? "rgba(255, 255, 255, 0.56)" : "rgba(0, 0, 0, 0.52)",
+                      }}
                     >
                       {greeting.subtitle}
                     </p>
                   </div>
-                  <div className="flex flex-wrap items-center justify-center gap-2 max-w-lg pt-1">
-                    {suggestions.map((suggestion) => (
-                      <button
-                        key={suggestion}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full max-w-[520px]">
+                    {suggestionItems.map(({ label, prompt, Icon }, idx) => (
+                      <motion.button
+                        key={label}
                         type="button"
-                        onClick={() => handleSend(suggestion)}
-                        className={`px-3.5 py-1.5 rounded-full text-xs font-medium border transition-all cursor-pointer active:scale-[0.96] ${
-                          isDark
-                            ? "bg-white/[0.04] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.09] hover:border-white/[0.2]"
-                            : "bg-slate-50 border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-white hover:border-slate-300 shadow-xs"
+                        initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{
+                          duration: MOTION_DURATION.control,
+                          delay: prefersReducedMotion ? 0 : staggerDelay(idx),
+                          ease: MOTION_EASE.snappy,
+                        }}
+                        onClick={() => handleSend(prompt)}
+                        className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-left text-[13px] font-medium border transition-all cursor-pointer active:scale-[0.98] hover:border-[var(--accent-border)] ${
+                          isDark ? "text-zinc-200 hover:text-white" : "text-zinc-700 hover:text-zinc-950"
                         }`}
+                        style={{
+                          backgroundColor: "var(--surface-elevated)",
+                          borderColor: "var(--border-subtle)",
+                          boxShadow: "var(--highlight-inner)",
+                        }}
                       >
-                        {suggestion}
-                      </button>
+                        <Icon className="w-4 h-4 shrink-0 opacity-65" />
+                        <span className="truncate">{label}</span>
+                      </motion.button>
                     ))}
                   </div>
                 </motion.div>
@@ -1090,36 +1177,26 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
                   <div className="flex justify-end">
                     <div
                       className={`max-w-[84%] sm:max-w-[76%] rounded-2xl rounded-tr-md px-4 py-2.5 text-[14.5px] leading-relaxed border ${
-                        isDark
-                          ? "bg-white/[0.07] border-white/[0.09] text-slate-100"
-                          : "bg-slate-100 border-slate-200/75 text-slate-900"
+                        isDark ? "text-zinc-100" : "text-zinc-900"
                       }`}
+                      style={{
+                        backgroundColor: "var(--surface-control)",
+                        borderColor: "var(--border-subtle)",
+                      }}
                     >
                       {pendingPrompt}
                     </div>
                   </div>
                 )}
 
-                <div className="flex items-center gap-3">
-                  <div
-                    className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 border"
-                    style={{
-                      backgroundColor: "var(--surface-control)",
-                      borderColor: "var(--border-subtle)",
-                    }}
-                  >
-                    <span
-                      className="w-2 h-2 rounded-full animate-pulse"
-                      style={{ backgroundColor: "var(--accent)" }}
-                    />
-                  </div>
+                <div className="flex items-center">
                   <AiStatus
                     state={aiStatusState}
                     label={aiStatusLabel}
                     detail={aiStatusDetail}
                     timer
                     shimmer
-                    className={isDark ? "text-slate-300" : "text-slate-600"}
+                    className={isDark ? "text-zinc-300" : "text-zinc-600"}
                   />
                 </div>
               </div>
@@ -1146,11 +1223,13 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
                   scrollToBottom("smooth");
                 }}
                 aria-label="Scroll to latest message"
-                className={`w-9 h-9 rounded-full shadow-lg border backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer ${
-                  isDark
-                    ? "bg-[#1c1c22]/90 border-white/15 text-slate-200 hover:bg-[#2a2a33]"
-                    : "bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50"
+                className={`w-9 h-9 rounded-full shadow-lg border backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer active:scale-[0.96] ${
+                  isDark ? "text-zinc-200 hover:bg-white/[0.08]" : "text-zinc-700 hover:bg-black/[0.05]"
                 }`}
+                style={{
+                  backgroundColor: "var(--surface-elevated)",
+                  borderColor: "var(--border-subtle)",
+                }}
                 title="Scroll to bottom"
               >
                 <ArrowDown className="w-4 h-4" />
@@ -1159,15 +1238,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
           )}
         </AnimatePresence>
 
-        {/* Bottom Composer */}
+        {/* Floating Bottom Composer with Soft Fade Mask */}
         <div
-          className="shrink-0 px-4 sm:px-6 pb-4 pt-2 border-t transition-colors duration-200"
+          className="absolute inset-x-0 bottom-0 z-10 px-4 sm:px-6 pb-4 pt-8 pointer-events-none"
           style={{
-            borderColor: "var(--border-subtle)",
-            backgroundColor: "var(--surface-canvas)",
+            background: "linear-gradient(to top, var(--surface-canvas) 62%, transparent 100%)",
           }}
         >
-          <div className="max-w-3xl mx-auto space-y-2">
+          <div className="max-w-3xl mx-auto space-y-2 pointer-events-auto">
             {/* Attachment / Dictation Status Row */}
             <AnimatePresence>
               {(attachment || isListening || isTranscribing) && (
@@ -1186,8 +1264,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
                             ? "bg-rose-950/50 border-rose-500/35 text-rose-200"
                             : "bg-rose-50 border-rose-200 text-rose-700"
                           : isDark
-                            ? "bg-white/[0.06] border-white/12 text-slate-200"
-                            : "bg-slate-100 border-slate-200 text-slate-800"
+                            ? "bg-white/[0.06] border-white/12 text-zinc-200"
+                            : "bg-zinc-100 border-zinc-200 text-zinc-800"
                       }`}
                     >
                       {attachment.fileType === "image" && attachment.previewUrl ? (
@@ -1242,8 +1320,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
                         isListening
                           ? "bg-rose-500/15 border-rose-500/30 text-rose-400"
                           : isDark
-                            ? "bg-white/[0.06] border-white/10 text-slate-300"
-                            : "bg-slate-100 border-slate-200 text-slate-600"
+                            ? "bg-white/[0.06] border-white/10 text-zinc-300"
+                            : "bg-zinc-100 border-zinc-200 text-zinc-600"
                       }`}
                     >
                       {isTranscribing ? (
@@ -1273,17 +1351,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
               efforts={PROMPT_EFFORTS}
               hint="Enter to send"
               disabled={isLoading || isUploading}
-              className="w-full border transition-colors shadow-2xl bg-[var(--surface-control)] border-[var(--border-subtle)] focus-within:border-[var(--accent-border)] text-zinc-900 dark:text-zinc-100"
+              className="w-full border transition-all bg-[var(--surface-control)] border-[var(--border-subtle)] focus-within:border-[var(--accent-border)] focus-within:shadow-[0_0_0_1px_var(--accent-border),0_10px_32px_-8px_var(--accent-glow)] text-zinc-900 dark:text-zinc-100"
+              style={{ boxShadow: "var(--shadow-dock)" }}
               actions={
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1">
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={isLoading || isUploading}
-                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-all active:scale-[0.96] cursor-pointer disabled:opacity-40 ${
                       isDark
-                        ? "text-slate-300 hover:text-white hover:bg-white/10"
-                        : "text-slate-600 hover:text-black hover:bg-black/5"
+                        ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08]"
+                        : "text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.05]"
                     }`}
                     aria-label="Attach file or image"
                     title="Attach file or image"
@@ -1295,12 +1374,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = React.memo(
                     type="button"
                     onClick={handleToggleMic}
                     disabled={isTranscribing || isLoading}
-                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 ${
+                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-all active:scale-[0.96] cursor-pointer disabled:opacity-40 ${
                       isListening
                         ? "bg-rose-500 text-white shadow-md"
                         : isDark
-                          ? "text-slate-300 hover:text-white hover:bg-white/10"
-                          : "text-slate-600 hover:text-black hover:bg-black/5"
+                          ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08]"
+                          : "text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.05]"
                     }`}
                     aria-label={
                       isTranscribing

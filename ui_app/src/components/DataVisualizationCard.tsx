@@ -185,11 +185,20 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
 
   return (
     <div
-      className="my-3.5 rounded-2xl border transition-all duration-300 overflow-hidden shadow-xl bg-zinc-950/95 border-zinc-800 text-slate-100 shadow-black/70"
+      className="my-3.5 rounded-2xl border transition-all duration-300 overflow-hidden shadow-xl text-zinc-100"
+      style={{
+        backgroundColor: "var(--surface-elevated)",
+        borderColor: "var(--border-subtle)",
+        boxShadow: "var(--shadow-elevated), var(--highlight-inner)",
+      }}
     >
       {/* Header Bar with Title, View Mode Tabs, and Actions */}
       <div
-        className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900/60"
+        className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-b"
+        style={{
+          borderColor: "var(--border-subtle)",
+          backgroundColor: "var(--surface-control)",
+        }}
       >
         <div className="flex items-center space-x-2 min-w-0">
           <div
@@ -286,8 +295,8 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
               onClick={handleCopyTable}
               className={`p-1.5 rounded-lg text-xs transition-colors border ${
                 isDark
-                  ? "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-slate-300"
-                  : "bg-black/[0.04] hover:bg-black/[0.08] border-black/[0.06] text-slate-700"
+                  ? "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300"
+                  : "bg-black/[0.04] hover:bg-black/[0.08] border-black/[0.06] text-zinc-700"
               }`}
               title="Copy Table to Clipboard (TSV/Excel)"
             >
@@ -302,8 +311,8 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
               onClick={handleDownloadCSV}
               className={`p-1.5 rounded-lg text-xs transition-colors border ${
                 isDark
-                  ? "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-slate-300"
-                  : "bg-black/[0.04] hover:bg-black/[0.08] border-black/[0.06] text-slate-700"
+                  ? "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300"
+                  : "bg-black/[0.04] hover:bg-black/[0.08] border-black/[0.06] text-zinc-700"
               }`}
               title="Download as CSV"
             >
@@ -372,10 +381,10 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                   return (
                     <div key={rIdx} className="group flex flex-col space-y-1">
                       <div className="flex justify-between items-center text-xs font-medium">
-                        <span className="truncate max-w-[65%] text-slate-300 group-hover:text-white transition-colors">
+                        <span className="truncate max-w-[65%] text-zinc-300 group-hover:text-white transition-colors">
                           {label}
                         </span>
-                        <span className="font-mono font-semibold text-slate-200">
+                        <span className="font-mono font-semibold text-zinc-200 tabular-nums">
                           {rawVal}
                         </span>
                       </div>
@@ -496,7 +505,7 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                             cx={p.x}
                             cy={p.y}
                             r="5"
-                            fill={isDark ? "#0f172a" : "#ffffff"}
+                            fill={isDark ? "#111113" : "#ffffff"}
                             stroke={theme.primary}
                             strokeWidth="2.5"
                             className="transition-transform duration-150 group-hover:scale-125"
@@ -540,7 +549,7 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                 }`}
               >
                 <span className="text-[11px] opacity-60 font-medium">Average</span>
-                <span className="text-base sm:text-lg font-bold font-mono tracking-tight mt-1 text-slate-100">
+                <span className="text-base sm:text-lg font-bold font-mono tabular-nums tracking-tight mt-1 text-zinc-100">
                   {currentNumCol.avg.toFixed(1)} {currentNumCol.unit}
                 </span>
               </div>
@@ -551,7 +560,7 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                 }`}
               >
                 <span className="text-[11px] opacity-60 font-medium">Peak / High</span>
-                <span className="text-base sm:text-lg font-bold font-mono tracking-tight mt-1 text-emerald-400">
+                <span className="text-base sm:text-lg font-bold font-mono tabular-nums tracking-tight mt-1 text-emerald-400">
                   {currentNumCol.max.toFixed(1)} {currentNumCol.unit}
                 </span>
               </div>
@@ -562,7 +571,7 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                 }`}
               >
                 <span className="text-[11px] opacity-60 font-medium">Floor / Low</span>
-                <span className="text-base sm:text-lg font-bold font-mono tracking-tight mt-1 text-amber-400">
+                <span className="text-base sm:text-lg font-bold font-mono tabular-nums tracking-tight mt-1 text-amber-400">
                   {currentNumCol.min.toFixed(1)} {currentNumCol.unit}
                 </span>
               </div>
@@ -573,7 +582,7 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                 }`}
               >
                 <span className="text-[11px] opacity-60 font-medium">Total Sum</span>
-                <span className="text-base sm:text-lg font-bold font-mono tracking-tight mt-1 text-sky-400">
+                <span className="text-base sm:text-lg font-bold font-mono tabular-nums tracking-tight mt-1" style={{ color: "var(--accent)" }}>
                   {currentNumCol.sum.toFixed(1)} {currentNumCol.unit}
                 </span>
               </div>
@@ -601,8 +610,8 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                     placeholder="Filter rows..."
                     className={`w-full pl-8 pr-3 py-1.5 rounded-lg text-xs outline-none border transition-colors ${
                       isDark
-                        ? "bg-black/30 border-white/[0.08] focus:border-white/20 text-white placeholder-slate-500"
-                        : "bg-black/[0.03] border-black/[0.08] focus:border-black/20 text-black placeholder-slate-400"
+                        ? "bg-black/30 border-white/[0.08] focus:border-white/20 text-white placeholder-zinc-500"
+                        : "bg-black/[0.03] border-black/[0.08] focus:border-black/20 text-black placeholder-zinc-400"
                     }`}
                   />
                 </div>
@@ -613,7 +622,7 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                   <thead>
                     <tr
                       className={`${
-                        isDark ? "bg-white/[0.04] text-slate-200" : "bg-black/[0.04] text-slate-700"
+                        isDark ? "bg-white/[0.04] text-zinc-200" : "bg-black/[0.04] text-zinc-700"
                       } border-b border-white/[0.06]`}
                     >
                       {tableData.headers.map((h, i) => (
@@ -662,7 +671,7 @@ export const DataVisualizationCard: React.FC<DataVisualizationCardProps> = ({
                           {row.map((cell, cIdx) => (
                             <td
                               key={cIdx}
-                              className="px-3.5 py-2 text-slate-300 whitespace-nowrap font-normal"
+                              className="px-3.5 py-2 text-zinc-300 whitespace-nowrap font-normal"
                             >
                               {cell}
                             </td>

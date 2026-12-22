@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { MOTION_DURATION, MOTION_EASE } from "./utils/motionConfig";
+import { MOTION_DURATION, MOTION_EASE, MOTION_SPRING } from "./utils/motionConfig";
 import {
   AssistantState,
   ColorTheme,
@@ -33,6 +33,30 @@ import {
 } from "./services/assistantApi";
 import { AudioLines, ChevronUp, Shuffle, Copy, Check, Volume2, X, ThumbsUp, ThumbsDown } from "lucide-react";
 import { ErrorState } from "@/components/ui/error-state";
+
+function formatErrorDetail(value: unknown, fallback: string): string {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed || fallback;
+  }
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const code = typeof obj.code === "string" ? obj.code.trim() : "";
+    const detail = [obj.details, obj.message, obj.error].find(
+      (v): v is string => typeof v === "string" && v.trim().length > 0
+    )?.trim() || "";
+    if (code && detail && !detail.includes(code)) return `${code}: ${detail}`;
+    if (detail) return detail;
+    if (code) return code;
+    try {
+      const serialized = JSON.stringify(value);
+      if (serialized && serialized !== "{}") return serialized;
+    } catch {
+      // fall through to fallback
+    }
+  }
+  return fallback;
+}
 
 // Lazy load heavy panels and modals for optimal bundle splitting
 const HistoryPanel = lazy(() =>
@@ -771,6 +795,13 @@ export default function App() {
                 };
                 setHistory((prev) => [optimisticEntry, ...prev.filter((p) => p.prompt !== cleanUser || Math.abs(p.timestamp - optimisticEntry.timestamp) > 5000)]);
               }
+            } else if (data.type === "ai_status") {
+              setLiveParams((prev) => ({
+                ...(prev || {}),
+                phase: data.phase || prev?.phase,
+                label: data.label || undefined,
+                detail: data.detail || undefined,
+              }));
             } else if (data.type === "intent_detected") {
               const detected = data.intent || data.tool;
               if (detected) {
@@ -784,6 +815,7 @@ export default function App() {
               const p = data.params || {};
               setLiveParams({
                 ...p,
+                phase: data.phase || p.phase,
                 label: data.label || p.label,
                 detail: data.detail || p.detail,
               });
@@ -840,10 +872,13 @@ export default function App() {
             } else if (data.type === "close_history" || data.type === "hide_history") {
               setShowHistory(false);
             } else if (data.type === "error" || (data.type === "chat_message" && data.error)) {
-              const errMsg = data.error || data.message || data.text || "An unexpected error occurred.";
+              const errMsg = formatErrorDetail(
+                data.error || data.message || data.text,
+                "An unexpected error occurred."
+              );
               setErrorState({
                 title: data.headline || "Amigo Error",
-                detail: String(errMsg),
+                detail: errMsg,
                 failedPrompt: activePromptRef.current || undefined,
               });
             }
@@ -1002,14 +1037,13 @@ export default function App() {
         const errorHeadline =
           data.executionSummary?.headline ||
           (data.intent === "error" ? "Execution Error" : "Command Error");
-        const errorDetail =
-          data.metadata?.error ||
-          data.executionSummary?.details ||
-          data.speechReply ||
-          "An error occurred while executing this command.";
+        const errorDetail = formatErrorDetail(
+          data.metadata?.error || data.executionSummary?.details || data.speechReply,
+          "An error occurred while executing this command."
+        );
         setErrorState({
           title: errorHeadline,
-          detail: String(errorDetail),
+          detail: errorDetail,
           failedPrompt: effectivePrompt,
           failedAttachment: attachment,
         });
@@ -1813,31 +1847,8 @@ export default function App() {
                               {/* Interactive State Cards Section */}
                               <div className="w-full flex items-center justify-center">
                                 <AnimatePresence mode="wait">
-                                  {/* Assistant UI ErrorState Component */}
-                                  {errorState && (
-                                    <motion.div
-                                      key="error-state-card"
-                                      initial={{ opacity: 0, scale: 0.95, y: 10 }}
-                                      animate={{ opacity: 1, scale: 1, y: 0 }}
-                                      exit={{ opacity: 0, scale: 0.95, y: -10 }}
-                                      transition={{ duration: 0.2 }}
-                                      className="w-full max-w-md mx-auto my-3 pointer-events-auto z-30 flex justify-center"
-                                    >
-                                      <ErrorState
-                                        title={errorState.title}
-                                        detail={errorState.detail}
-                                        retrying={isRetrying}
-                                        onRetry={handleRetryError}
-                                        className="w-full border border-red-500/20 shadow-xl backdrop-blur-md"
-                                      />
-                                    </motion.div>
-                                  )}
-
-
-
                                   {/* 1. Rich Action / Visual Cards Deck */}
                                   {(state === "completed" || state === "action_card") &&
-                                    !errorState &&
                                     assistantData?.actionCards &&
                                     assistantData.actionCards.length > 0 && (
                                       <ActionCardDeck
@@ -1882,6 +1893,57 @@ export default function App() {
                                 </AnimatePresence>
                               </div>
                             </div>
+                          </div>
+
+                          {/* Dismissible Floating Error Toast (top-right, clear of Orb & ActionCardDeck) */}
+                          <div className="absolute top-3 right-4 z-40 w-[min(24rem,calc(100%-2rem))] pointer-events-none">
+                            <AnimatePresence>
+                              {errorState && (
+                                <motion.div
+                                  key="error-state-banner"
+                                  initial={{ opacity: 0, y: -14, scale: 0.94 }}
+                                  animate={{
+                                    opacity: 1,
+                                    y: 0,
+                                    scale: 1,
+                                    transition: MOTION_SPRING.pop,
+                                  }}
+                                  exit={{
+                                    opacity: 0,
+                                    y: -10,
+                                    scale: 0.94,
+                                    transition: {
+                                      duration: MOTION_DURATION.exit,
+                                      ease: MOTION_EASE.exit,
+                                    },
+                                  }}
+                                  style={{ transformOrigin: "top right" }}
+                                  className="relative w-full pointer-events-auto rounded-2xl shadow-2xl will-change-transform"
+                                >
+                                  <ErrorState
+                                    title={errorState.title}
+                                    detail={errorState.detail}
+                                    retrying={isRetrying}
+                                    onRetry={handleRetryError}
+                                    className={`w-full max-w-none max-h-[34vh] overflow-y-auto pr-10 border border-red-500/25 shadow-xl backdrop-blur-xl ${
+                                      isDark ? "bg-zinc-950/85" : "bg-white/90"
+                                    }`}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setErrorState(null)}
+                                    aria-label="Dismiss error"
+                                    className={`absolute top-3 right-2.5 p-1 rounded-lg transition-colors ${
+                                      isDark
+                                        ? "text-red-200/70 hover:text-white hover:bg-white/10"
+                                        : "text-red-700/70 hover:text-red-900 hover:bg-red-500/10"
+                                    }`}
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </motion.div>
+                              )}
+                            </AnimatePresence>
                           </div>
 
                           {/* Docked Dynamic Action Capsule below 3D Visualizer Orb */}

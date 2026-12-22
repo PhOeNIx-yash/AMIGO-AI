@@ -2864,11 +2864,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _tool(
         "browser",
-        "Open a website URL in the browser, or search and play a requested song or video on YouTube.",
+        "Open a website URL in the browser, or search and play a requested song or video on YouTube (including follow-up requests referencing a song or video just discussed; never use web_search to play media).",
         {
             "action": _p("string", "Browser action", enum=["open_url", "play_youtube"]),
             "url": _p("string", "HTTP/HTTPS URL or domain for open_url (omit to open last link)"),
-            "query": _p("string", "Song or video title/artist to play for play_youtube"),
+            "query": _p("string", "Resolved song or video title/artist to play for play_youtube (resolve references like 'that song'/'it' from recent turns)"),
             "title": _p("string", "Optional label"),
         },
         ["action"],
@@ -2937,7 +2937,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _tool(
         "info",
-        "Report current clock time, calendar date, or live weather forecast.",
+        "Always call for current clock time, calendar date, or live weather/temperature/forecast—never answer these from memory or previous turns.",
         {
             "action": _p("string", "Info type", enum=["time", "date", "time_date", "weather"]),
             "timezone": _p("string", "Optional IANA time zone name"),
@@ -3133,7 +3133,8 @@ Operating rules:
 - Ground factual answers strictly in tool results (`web_results`, `document_evidence`, `screen_context`, `data`). Preserve exact names, dates, numbers, and facts; never invent missing prices, fares, availability, quotes, or details. If a tool result does not confirm a detail—or only one uncorroborated snippet supports a major claim—state that honestly and attribute the claim to its source instead of stating it as confirmed fact.
 - Answer directly without tools only when no external action or live lookup is needed and you are 100% certain from general knowledge, conversation context, or <native_memory>.
 - Use `web_search(action='search')` whenever asked about a person, entity, media, current event, or fact you are not completely certain about. Never guess, fabricate, or blend unrelated earlier turns.
-- To play a requested song or video, use `browser(action='play_youtube', query=...)`. Use `media` only to control already-playing OS playback (`resume`, `pause`, `next`, `previous`, `status`, `stop_speaking`).
+- NEVER report live weather, temperatures, forecasts, current time, or today's date from memory or by imitating an earlier turn's reply—always call `info(action='weather'|'time'|'date'|'time_date')` in THIS turn first, and quote only the returned data.
+- To play a requested song or video—including follow-ups referencing one just mentioned—resolve the title/artist from recent turns and call `browser(action='play_youtube', query=...)` instead of repeating `web_search`. Use `media` only to control already-playing OS playback (`resume`, `pause`, `next`, `previous`, `status`, `stop_speaking`).
 - For writing, pasting, or copying deliverables (emails, code, letters, notes), put the raw deliverable in `text_delivery(action='deliver', ...)` (or `use_last_draft=true` if an Active Draft exists) and give a concise spoken confirmation.
 - For desktop applications, use `app_control` or `text_delivery(target_app=...)`—never `local_files`, which is strictly for files and folders on disk.
 - If a tool returns an error or missing parameter, inspect it and self-correct on the next step or ask one brief clarifying question.
@@ -3689,6 +3690,7 @@ def run_agent_turn(
     is_voice: bool = True,
     max_steps: int | None = None,
     on_step: Any = None,
+    on_phase: Any = None,
 ) -> dict[str, Any]:
     """
     Execute a full bounded ReAct Observe-Act turn with all 13 static tools on KV-cache Slot 0.
@@ -3726,7 +3728,18 @@ def run_agent_turn(
     halted_early = False
     all_steps_silent_ok = True
 
+    def _emit_phase(phase: str, label: str = "", detail: str = "") -> None:
+        if callable(on_phase):
+            try:
+                on_phase(phase, label, detail)
+            except Exception:
+                pass
+
     for step_idx in range(step_limit):
+        if executed_steps:
+            _emit_phase("writing", "Synthesizing", "")
+        else:
+            _emit_phase("thinking", "", "")
         try:
             step_res = query_local_llm_agent_step(
                 messages,
@@ -3873,6 +3886,7 @@ def run_agent_turn(
     # Synthesize final answer if the agent ran tools up to max_steps or ended with empty text
     if not halted_early and not final_reply:
         if executed_steps:
+            _emit_phase("writing", "Writing", "")
             try:
                 synth = query_local_llm_agent_step(
                     messages,

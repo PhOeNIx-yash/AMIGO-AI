@@ -182,7 +182,7 @@ export function GeneratedContentPanel({
       {/* Header */}
       <div
         className={`flex items-center justify-between p-4 border-b ${
-          isDark ? "border-white/10" : "border-slate-200"
+          isDark ? "border-white/[0.07]" : "border-zinc-200"
         }`}
       >
         <div className="flex items-center space-x-3 min-w-0">
@@ -199,7 +199,7 @@ export function GeneratedContentPanel({
             >
               {getContentTypeLabel()}
             </h3>
-            <p className={`text-xs truncate ${isDark ? "text-slate-400" : "text-slate-500"}`}>
+            <p className={`text-xs truncate ${isDark ? "text-zinc-400" : "text-zinc-500"}`}>
               {topic || "Generated Content"}
             </p>
           </div>
@@ -210,8 +210,8 @@ export function GeneratedContentPanel({
           onClick={onClose}
           className={`p-2 rounded-xl transition-colors ${
             isDark
-              ? "text-slate-400 hover:text-white hover:bg-white/10"
-              : "text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+              ? "text-zinc-400 hover:text-white hover:bg-white/10"
+              : "text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100"
           }`}
           aria-label="Close panel"
         >
@@ -242,8 +242,8 @@ export function GeneratedContentPanel({
               isCode ? "font-mono" : "font-sans"
             } ${
               isDark
-                ? "bg-black/30 border-white/15 text-white placeholder-white/40 focus:border-indigo-400"
-                : "bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400 focus:border-indigo-500"
+                ? "bg-black/30 border-white/[0.1] text-zinc-100 placeholder-zinc-500 focus:border-[var(--accent-border)]"
+                : "bg-zinc-50 border-zinc-300 text-zinc-900 placeholder-zinc-400 focus:border-[var(--accent-border)]"
             }`}
             placeholder="Edit your content here..."
             spellCheck={true}
@@ -254,8 +254,8 @@ export function GeneratedContentPanel({
               isCode ? "font-mono" : "font-sans"
             } ${
               isDark
-                ? "bg-black/20 border-white/10 text-slate-100"
-                : "bg-slate-50 border-slate-200 text-slate-800"
+                ? "bg-black/20 border-white/[0.08] text-zinc-100"
+                : "bg-zinc-50 border-zinc-200 text-zinc-800"
             }`}
           >
             {editedContent}
@@ -266,7 +266,7 @@ export function GeneratedContentPanel({
       {/* Action Buttons */}
       <div
         className={`flex flex-wrap items-center justify-between gap-2.5 p-3 sm:p-4 border-t ${
-          isDark ? "border-white/10 bg-black/20" : "border-slate-200 bg-slate-50"
+          isDark ? "border-white/[0.07] bg-black/20" : "border-zinc-200 bg-zinc-50"
         }`}
       >
         {/* Left side - Edit/Regenerate */}

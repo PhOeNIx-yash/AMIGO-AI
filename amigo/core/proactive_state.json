@@ -1,15 +1,21 @@
 {
-  "last_weather_check": 1797929797.8998768,
-  "last_calendar_check": 1797929797.8998768,
-  "last_system_check": 1797930040.0752065,
-  "last_notification_time": 1796828016.3796504,
+  "last_weather_check": 1797956466.8978655,
+  "last_calendar_check": 1797956466.8978655,
+  "last_system_check": 1797956887.966813,
+  "last_notification_time": 1797955375.91821,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797929085.3396816,
-  "active_window_start": 1797930040.0752468,
-  "current_window_title": "Edit Plan Settings",
-  "current_app_name": "explorer",
-  "recent_suggestions": [],
+  "last_hour_reset": 1797954399.8128269,
+  "active_window_start": 1797946603.8778439,
+  "current_window_title": "(10) \ud83d\udd34GTA V | Funny Car Parkour & Face To Face Fun - YouTube and 1 more page - Personal - Microsoft\u200b Edge",
+  "current_app_name": "msedge",
+  "recent_suggestions": [
+    {
+      "id": "severe_smog_headup",
+      "text": "Severe smog in Kalkaji Devi; consider opening windows or wearing a mask.",
+      "time": 1797955374.6730685
+    }
+  ],
   "learned_patterns": {},
   "user_routines": {
     "2_21": {
@@ -337,23 +343,28 @@
         "read_screen": 2,
         "media_control": 1,
         "chat": 3,
-        "find_file": 1
+        "find_file": 1,
+        "document_qa": 1,
+        "stop_speaking": 4
       },
-      "count": 7,
-      "common_action": "chat"
+      "count": 12,
+      "common_action": "stop_speaking"
     },
     "1_18": {
       "actions": {
+        "info": 4,
+        "screen_act": 2,
         "rewrite_clipboard": 1,
         "calculate": 1,
         "set_timer": 1,
         "clarification": 1,
         "media_control": 1,
         "read_screen": 1,
-        "screen_act": 2
+        "schedule": 1,
+        "text_delivery": 1
       },
-      "count": 8,
-      "common_action": "screen_act"
+      "count": 15,
+      "common_action": "info"
     },
     "1_22": {
       "actions": {
@@ -539,6 +550,29 @@
       },
       "count": 3,
       "common_action": "schedule"
+    },
+    "1_16": {
+      "actions": {
+        "text_delivery": 3
+      },
+      "count": 3,
+      "common_action": "text_delivery"
+    },
+    "1_19": {
+      "actions": {
+        "info": 3
+      },
+      "count": 3,
+      "common_action": "info"
+    },
+    "1_21": {
+      "actions": {
+        "browser": 3,
+        "stop_speaking": 9,
+        "web_search": 2
+      },
+      "count": 14,
+      "common_action": "stop_speaking"
     }
   },
   "dismissed_suggestions": [],
