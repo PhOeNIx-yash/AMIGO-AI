@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
+import { MOTION_DURATION, MOTION_EASE, MOTION_SPRING } from "../utils/motionConfig";
 import {
   Palette,
   Server,
   CheckCircle2,
   AlertCircle,
-  Sparkles,
+  Type,
   Sun,
   Moon,
   ArrowLeft,
@@ -87,10 +88,10 @@ const resolveValidVoice = (id?: string | null): string =>
 const COLOR_THEME_KEYS = Object.keys(COLOR_THEMES) as ColorTheme[];
 
 const TEXT_STYLES: { id: TextAnimationStyle; label: string; desc: string }[] = [
-  { id: "silk_blur", label: "Silk Blur", desc: "Optical blur dissipation" },
-  { id: "fluid_glide", label: "Fluid Glide", desc: "Spring upward glide" },
-  { id: "ambient_shimmer", label: "Ambient Shimmer", desc: "Light sweep across text" },
-  { id: "calm_breathe", label: "Calm Breathe", desc: "Soft floating motion" },
+  { id: "silk_blur", label: "Silk Blur", desc: "Smooth blur reveal" },
+  { id: "fluid_glide", label: "Fluid Glide", desc: "Crisp upward glide" },
+  { id: "ambient_shimmer", label: "Shimmer", desc: "Subtle light sweep" },
+  { id: "calm_breathe", label: "Breathe", desc: "Gentle idle float" },
 ];
 
 const LAYOUT_MODES: { id: PluginMode; label: string; desc: string; icon: React.FC<{ className?: string }> }[] = [
@@ -107,7 +108,7 @@ const TABS = [
   { id: "data" as const, label: "Knowledge & Data", icon: Database },
 ];
 
-/** Pure GPU-composited switch (zero layout thrashing) */
+/** Pure GPU-composited switch with subtle elastic settle */
 const SwitchToggle: React.FC<{
   checked: boolean;
   onChange: () => void;
@@ -121,15 +122,15 @@ const SwitchToggle: React.FC<{
     aria-checked={checked}
     aria-label={label}
     onClick={onChange}
-    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 ${
+    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer active:scale-[0.96] focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 ${
       !checked ? (isDark ? "bg-white/20" : "bg-slate-300") : ""
     }`}
     style={checked ? { backgroundColor: primaryColor } : undefined}
   >
-    <span
-      className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transform transition-transform duration-200 ease-out will-change-transform ${
-        checked ? "translate-x-6" : "translate-x-1"
-      }`}
+    <motion.span
+      animate={{ x: checked ? 24 : 4 }}
+      transition={MOTION_SPRING.toggle}
+      className="inline-block h-4 w-4 rounded-full bg-white shadow-sm will-change-transform"
     />
   </button>
 ));
@@ -162,7 +163,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
   }) => {
     const [activeTab, setActiveTab] = useState<TabType>("appearance");
     const [previewKey, setPreviewKey] = useState(0);
-    const theme = useMemo(() => COLOR_THEMES[colorTheme] || COLOR_THEMES.violet, [colorTheme]);
+    const [replaySpin, setReplaySpin] = useState(0);
+    const theme = useMemo(() => COLOR_THEMES[colorTheme] || COLOR_THEMES.beams, [colorTheme]);
 
     // Voice state
     const [selectedVoice, setSelectedVoice] = useState<string>(() => {
@@ -601,18 +603,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
       return memories.filter((m) => m.text.toLowerCase().includes(q));
     }, [memories, memorySearch]);
 
-    const pageBg = isDark ? "bg-[#050507] text-slate-100" : "bg-[#f6f7fb] text-slate-900";
-    const headerBg = isDark ? "bg-[#0b0b12]/95 border-white/10" : "bg-white/95 border-slate-200/90";
-    const cardCls = isDark
-      ? "bg-white/[0.03] border-white/10 text-slate-100"
-      : "bg-white border-slate-200/90 text-slate-900 shadow-sm";
-    const inputCls = isDark
-      ? "bg-white/[0.04] border-white/10 text-slate-100 placeholder:text-slate-500 focus:border-white/25"
-      : "bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400 focus:border-slate-400";
-    const mutedText = isDark ? "text-slate-400" : "text-slate-500";
-    const subtleBtn = isDark
-      ? "bg-white/[0.05] border-white/10 text-slate-200 hover:bg-white/10"
-      : "bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200/70";
+    const pageBg = "bg-[var(--surface-canvas)] text-zinc-900 dark:text-zinc-100";
+    const headerBg = "bg-[var(--surface-canvas)] border-[var(--border-subtle)]";
+    const cardCls =
+      "bg-[var(--surface-elevated)] border-[var(--border-subtle)] text-zinc-900 dark:text-zinc-100";
+    const inputCls =
+      "bg-[var(--surface-control)] border-[var(--border-subtle)] text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-500 focus:border-[var(--accent-border)]";
+    const mutedText = "text-zinc-500 dark:text-zinc-400";
+    const subtleBtn =
+      "bg-[var(--surface-control)] border-[var(--border-subtle)] text-zinc-700 dark:text-zinc-300 hover:bg-[var(--surface-control-hover)] hover:text-zinc-950 dark:hover:text-zinc-100";
 
     return (
       <AnimatePresence>
@@ -658,8 +657,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                   <button
                     type="button"
                     onClick={handleSave}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-white shadow-sm transition-transform active:scale-95"
-                    style={{ background: theme.gradient, boxShadow: `0 4px 14px ${theme.glow}` }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium text-white transition-all active:scale-[0.96]"
+                    style={{ backgroundColor: "var(--accent-primary)" }}
                   >
                     <Save className="w-3.5 h-3.5" />
                     Save Changes
@@ -721,7 +720,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
             </AnimatePresence>
 
             {/* Tab Bar */}
-            <nav className={`flex items-center gap-1.5 px-4 sm:px-6 py-2.5 border-b overflow-x-auto ${headerBg}`}>
+            <nav className={`flex items-center gap-1 px-4 sm:px-6 py-2 border-b overflow-x-auto ${headerBg}`}>
               {TABS.map((tab) => {
                 const Icon = tab.icon;
                 const active = activeTab === tab.id;
@@ -730,26 +729,35 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
-                    className={`relative inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                    className={`relative inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
                       active
-                        ? "text-white"
+                        ? isDark
+                          ? "text-zinc-50"
+                          : "text-zinc-950"
                         : isDark
-                          ? "text-slate-300 hover:text-white"
-                          : "text-slate-600 hover:text-slate-900"
+                          ? "text-zinc-400 hover:text-zinc-200"
+                          : "text-zinc-500 hover:text-zinc-900"
                     }`}
                   >
                     {active && (
                       <motion.span
                         layoutId="settingsTabPill"
-                        transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                        className="absolute inset-0 rounded-xl shadow-sm"
-                        style={{ background: theme.gradient, boxShadow: `0 2px 10px ${theme.glow}` }}
+                        transition={MOTION_SPRING.indicator}
+                        className="absolute inset-0 rounded-lg border"
+                        style={{
+                          backgroundColor: "var(--accent-soft)",
+                          borderColor: "var(--accent-border)",
+                        }}
                       />
                     )}
-                    <Icon className="w-3.5 h-3.5 relative z-10" />
+                    <Icon
+                      className="w-3.5 h-3.5 relative z-10 transition-colors duration-200"
+                      strokeWidth={1.75}
+                      style={{ color: active ? "var(--accent)" : undefined }}
+                    />
                     <span className="relative z-10">{tab.label}</span>
                     {tab.id === "backend" && isDirty && (
-                      <span className="relative z-10 w-1.5 h-1.5 rounded-full bg-amber-300" />
+                      <span className="relative z-10 w-1.5 h-1.5 rounded-full bg-amber-400" />
                     )}
                   </button>
                 );
@@ -764,7 +772,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -4 }}
-                  transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                  transition={{ duration: MOTION_DURATION.control, ease: MOTION_EASE.snappy }}
                   className="max-w-3xl mx-auto space-y-5 pb-14"
                 >
                   {activeTab === "appearance" && (
@@ -822,21 +830,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                                 style={
                                   active
                                     ? {
-                                        borderColor: t.primary,
-                                        backgroundColor: `${t.primary}14`,
-                                        boxShadow: `0 0 0 1px ${t.primary}66, 0 4px 12px ${t.glow}`,
+                                        borderColor: t.accent,
+                                        backgroundColor: `color-mix(in srgb, ${t.accent} 12%, transparent)`,
                                       }
                                     : undefined
                                 }
                               >
                                 <span className="flex items-center gap-2 min-w-0">
                                   <span
-                                    className="w-4 h-4 rounded-full shrink-0 ring-2 ring-white/20"
-                                    style={{ background: t.gradient }}
+                                    className="w-3.5 h-3.5 rounded-full shrink-0 ring-1 ring-white/15"
+                                    style={{ backgroundColor: t.accent }}
                                   />
                                   <span className="truncate">{t.name}</span>
                                 </span>
-                                {active && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: t.primary }} />}
+                                <AnimatePresence initial={false}>
+                                  {active && (
+                                    <motion.span
+                                      key="theme-check"
+                                      initial={{ opacity: 0, scale: 0.55 }}
+                                      animate={{ opacity: 1, scale: 1 }}
+                                      exit={{ opacity: 0, scale: 0.55 }}
+                                      transition={{ duration: MOTION_DURATION.micro, ease: MOTION_EASE.settle }}
+                                      className="inline-flex shrink-0"
+                                    >
+                                      <Check className="w-3.5 h-3.5" style={{ color: t.accent }} />
+                                    </motion.span>
+                                  )}
+                                </AnimatePresence>
                               </button>
                             );
                           })}
@@ -847,15 +867,25 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                       <section className={`p-4 rounded-2xl border space-y-4 ${cardCls}`}>
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-1.5">
-                            <Sparkles className="w-4 h-4" style={{ color: theme.primary }} />
+                            <Type className="w-4 h-4" style={{ color: "var(--accent)" }} strokeWidth={1.75} />
                             <h2 className="text-sm font-semibold">Response Animation & Greeting</h2>
                           </div>
                           <button
                             type="button"
-                            onClick={() => setPreviewKey((k) => k + 1)}
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium active:scale-95 transition-transform ${subtleBtn}`}
+                            onClick={() => {
+                              setPreviewKey((k) => k + 1);
+                              setReplaySpin((s) => s + 360);
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium active:scale-[0.96] transition-transform cursor-pointer ${subtleBtn}`}
                           >
-                            <RefreshCw className="w-3 h-3" /> Replay
+                            <motion.span
+                              animate={{ rotate: replaySpin }}
+                              transition={{ duration: 0.35, ease: MOTION_EASE.snappy }}
+                              className="inline-flex"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                            </motion.span>
+                            <span>Replay</span>
                           </button>
                         </div>
 
@@ -870,13 +900,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                                   onChangeTextAnimationStyle(s.id);
                                   setPreviewKey((k) => k + 1);
                                 }}
-                                className={`p-2.5 rounded-xl border text-left transition-transform duration-150 hover:scale-[1.015] active:scale-[0.97] ${
-                                  active ? "text-white border-transparent shadow-sm" : subtleBtn
+                                className={`p-2.5 rounded-xl border text-left transition-all duration-150 active:scale-[0.97] cursor-pointer ${
+                                  active ? (isDark ? "text-zinc-50" : "text-zinc-950") : subtleBtn
                                 }`}
-                                style={active ? { background: theme.gradient } : undefined}
+                                style={
+                                  active
+                                    ? {
+                                        backgroundColor: "var(--accent-soft)",
+                                        borderColor: "var(--accent-border)",
+                                      }
+                                    : undefined
+                                }
                               >
-                                <div className="text-xs font-semibold">{s.label}</div>
-                                <div className={`text-[10.5px] mt-0.5 ${active ? "text-white/80" : mutedText}`}>
+                                <div className="text-xs font-medium">{s.label}</div>
+                                <div className={`text-[10.5px] mt-0.5 ${mutedText}`}>
                                   {s.desc}
                                 </div>
                               </button>
@@ -972,18 +1009,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                                 key={m.id}
                                 type="button"
                                 onClick={() => onChangePluginMode(m.id)}
-                                className={`flex flex-col items-center justify-center gap-1 px-3 py-3 rounded-xl border text-xs font-medium transition-transform duration-150 hover:scale-[1.015] active:scale-[0.97] ${
-                                  active ? "text-white border-transparent shadow-sm" : subtleBtn
+                                className={`flex flex-col items-center justify-center gap-1 px-3 py-3 rounded-xl border text-xs font-medium transition-all duration-150 active:scale-[0.97] cursor-pointer ${
+                                  active ? (isDark ? "text-zinc-50" : "text-zinc-950") : subtleBtn
                                 }`}
                                 style={
                                   active
-                                    ? { background: theme.gradient, boxShadow: `0 4px 12px ${theme.glow}` }
+                                    ? {
+                                        backgroundColor: "var(--accent-soft)",
+                                        borderColor: "var(--accent-border)",
+                                      }
                                     : undefined
                                 }
                               >
                                 <Icon className="w-4 h-4" />
-                                <span className="font-semibold">{m.label}</span>
-                                <span className={`text-[10px] ${active ? "text-white/80" : mutedText}`}>
+                                <span className="font-medium">{m.label}</span>
+                                <span className={`text-[10px] ${mutedText}`}>
                                   {m.desc}
                                 </span>
                               </button>
@@ -1074,9 +1114,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                             onChange={(e) =>
                               setTranscriptionEngine(e.target.value as "amigo-speech" | "whisper" | "web-speech" | "custom")
                             }
-                            className={`w-full px-3 py-2.5 rounded-xl border text-xs font-medium focus:outline-none transition-colors ${
-                              isDark ? "bg-[#181829] border-white/10 text-white" : "bg-slate-50 border-slate-200 text-slate-900"
-                            }`}
+                            className={`w-full px-3 py-2.5 rounded-xl border text-xs font-medium focus:outline-none transition-colors ${inputCls}`}
                           >
                             <option value="amigo-speech">Amigo Local Audio STT</option>
                             <option value="web-speech">Browser Web Speech API</option>
@@ -1125,28 +1163,35 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                         <button
                           type="button"
                           onClick={handleSave}
-                          className="px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-sm transition-transform active:scale-95"
-                          style={{ background: theme.gradient, boxShadow: `0 4px 12px ${theme.glow}` }}
+                          className="px-4 py-2 rounded-lg text-xs font-medium text-white transition-all active:scale-[0.96] cursor-pointer"
+                          style={{ backgroundColor: "var(--accent-primary)" }}
                         >
                           Save Configuration
                         </button>
-                        {testResult && (
-                          <span
-                            className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-lg border ${
-                              testResult.success
-                                ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-500"
-                                : "bg-rose-500/10 border-rose-500/25 text-rose-500"
-                            }`}
-                          >
-                            {testResult.success ? (
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                            ) : (
-                              <AlertCircle className="w-3.5 h-3.5" />
-                            )}
-                            {testResult.message}
-                            {testResult.latencyMs !== undefined ? ` (${testResult.latencyMs}ms)` : ""}
-                          </span>
-                        )}
+                        <AnimatePresence>
+                          {testResult && (
+                            <motion.span
+                              key="backend-test-result"
+                              initial={{ opacity: 0, y: 4, scale: 0.96 }}
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                              exit={{ opacity: 0, y: -4, scale: 0.96 }}
+                              transition={{ duration: MOTION_DURATION.micro, ease: MOTION_EASE.snappy }}
+                              className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-lg border ${
+                                testResult.success
+                                  ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-500"
+                                  : "bg-rose-500/10 border-rose-500/25 text-rose-500"
+                              }`}
+                            >
+                              {testResult.success ? (
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              ) : (
+                                <AlertCircle className="w-3.5 h-3.5" />
+                              )}
+                              {testResult.message}
+                              {testResult.latencyMs !== undefined ? ` (${testResult.latencyMs}ms)` : ""}
+                            </motion.span>
+                          )}
+                        </AnimatePresence>
                       </div>
                     </section>
                   )}
@@ -1192,31 +1237,49 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                           </div>
                         </div>
 
-                        {indexingProgress && (
-                          <div className="space-y-1.5">
-                            <div className="flex justify-between text-[11px]">
-                              <span className="truncate opacity-80">
-                                {indexingProgress.status_message || indexingProgress.current_file}
-                              </span>
-                              <span className="font-mono font-semibold">{Math.round(indexingProgress.percent)}%</span>
-                            </div>
-                            <div className={`h-1.5 rounded-full overflow-hidden ${isDark ? "bg-white/10" : "bg-slate-200"}`}>
-                              <div
-                                className="h-full w-full origin-left transition-transform duration-300 ease-out will-change-transform"
-                                style={{
-                                  backgroundColor: theme.primary,
-                                  transform: `scaleX(${Math.min(1, Math.max(0, indexingProgress.percent / 100))})`,
-                                }}
-                              />
-                            </div>
-                          </div>
-                        )}
+                        <AnimatePresence>
+                          {indexingProgress && (
+                            <motion.div
+                              key="rag-indexing-progress"
+                              initial={{ opacity: 0, y: 4 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -4 }}
+                              transition={{ duration: MOTION_DURATION.micro, ease: MOTION_EASE.snappy }}
+                              className="space-y-1.5"
+                            >
+                              <div className="flex justify-between text-[11px]">
+                                <span className="truncate opacity-80">
+                                  {indexingProgress.status_message || indexingProgress.current_file}
+                                </span>
+                                <span className="font-mono font-semibold">{Math.round(indexingProgress.percent)}%</span>
+                              </div>
+                              <div className={`h-1.5 rounded-full overflow-hidden ${isDark ? "bg-white/10" : "bg-slate-200"}`}>
+                                <div
+                                  className="h-full w-full origin-left transition-transform duration-300 ease-out will-change-transform"
+                                  style={{
+                                    backgroundColor: theme.primary,
+                                    transform: `scaleX(${Math.min(1, Math.max(0, indexingProgress.percent / 100))})`,
+                                  }}
+                                />
+                              </div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
 
-                        {reindexMsg && (
-                          <p className={`text-xs ${reindexMsg.success ? "text-emerald-500" : "text-rose-500"}`}>
-                            {reindexMsg.text}
-                          </p>
-                        )}
+                        <AnimatePresence>
+                          {reindexMsg && (
+                            <motion.p
+                              key="rag-reindex-msg"
+                              initial={{ opacity: 0, y: 3 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -3 }}
+                              transition={{ duration: MOTION_DURATION.micro }}
+                              className={`text-xs ${reindexMsg.success ? "text-emerald-500" : "text-rose-500"}`}
+                            >
+                              {reindexMsg.text}
+                            </motion.p>
+                          )}
+                        </AnimatePresence>
                       </section>
 
                       {/* User Memories */}
@@ -1361,15 +1424,22 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                             >
                               {isClearingHistory ? "Clearing..." : "Clear History"}
                             </button>
-                            {confirmingReset && (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmingReset(false)}
-                                className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium ${subtleBtn}`}
-                              >
-                                Cancel
-                              </button>
-                            )}
+                            <AnimatePresence initial={false}>
+                              {confirmingReset && (
+                                <motion.button
+                                  key="cancel-reset-btn"
+                                  type="button"
+                                  initial={{ opacity: 0, scale: 0.92 }}
+                                  animate={{ opacity: 1, scale: 1 }}
+                                  exit={{ opacity: 0, scale: 0.92 }}
+                                  transition={{ duration: MOTION_DURATION.micro, ease: MOTION_EASE.snappy }}
+                                  onClick={() => setConfirmingReset(false)}
+                                  className={`px-2.5 py-1.5 rounded-xl border text-xs font-medium cursor-pointer ${subtleBtn}`}
+                                >
+                                  Cancel
+                                </motion.button>
+                              )}
+                            </AnimatePresence>
                             <button
                               type="button"
                               onClick={handleResetToDefaults}
@@ -1384,11 +1454,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                             </button>
                           </div>
                         </div>
-                        {clearHistoryMsg && (
-                          <p className={`text-xs ${clearHistoryMsg.success ? "text-emerald-500" : "text-rose-500"}`}>
-                            {clearHistoryMsg.text}
-                          </p>
-                        )}
+                        <AnimatePresence>
+                          {clearHistoryMsg && (
+                            <motion.p
+                              key="clear-history-msg"
+                              initial={{ opacity: 0, y: 3 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -3 }}
+                              transition={{ duration: MOTION_DURATION.micro }}
+                              className={`text-xs ${clearHistoryMsg.success ? "text-emerald-500" : "text-rose-500"}`}
+                            >
+                              {clearHistoryMsg.text}
+                            </motion.p>
+                          )}
+                        </AnimatePresence>
                       </section>
                     </>
                   )}
@@ -1407,11 +1486,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                   className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30"
                 >
                   <div
-                    className={`flex items-center gap-3 px-4 py-2 rounded-2xl border shadow-xl ${
-                      isDark
-                        ? "bg-[#141422]/95 border-white/15 text-slate-100"
-                        : "bg-white/95 border-slate-200 text-slate-900"
+                    className={`flex items-center gap-3 px-4 py-2 rounded-xl border shadow-xl ${
+                      isDark ? "text-zinc-100" : "text-zinc-900"
                     }`}
+                    style={{
+                      backgroundColor: "var(--surface-elevated)",
+                      borderColor: "var(--border-strong)",
+                    }}
                   >
                     <span className="text-xs font-medium">Unsaved changes</span>
                     <button
@@ -1424,8 +1505,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
                     <button
                       type="button"
                       onClick={handleSave}
-                      className="px-3 py-1 rounded-lg text-xs font-semibold text-white"
-                      style={{ background: theme.gradient }}
+                      className="px-3 py-1 rounded-lg text-xs font-medium text-white"
+                      style={{ backgroundColor: "var(--accent-primary)" }}
                     >
                       Save
                     </button>

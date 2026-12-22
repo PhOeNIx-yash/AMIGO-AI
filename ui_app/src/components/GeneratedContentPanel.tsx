@@ -39,7 +39,7 @@ export function GeneratedContentPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const theme = COLOR_THEMES[colorTheme as keyof typeof COLOR_THEMES] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+  const theme = COLOR_THEMES[colorTheme as keyof typeof COLOR_THEMES] || COLOR_THEMES.beams;
 
   // Synchronize editedContent whenever new content is passed from parent (e.g. after regeneration)
   useEffect(() => {
@@ -170,8 +170,8 @@ export function GeneratedContentPanel({
       aria-labelledby="generated-content-title"
       className={`relative w-full max-w-3xl mx-auto rounded-2xl overflow-hidden shadow-2xl z-50 gpu-accelerated border flex flex-col max-h-[90vh] sm:max-h-[85vh] ${
         isDark
-          ? "bg-slate-900/95 text-white border-white/15"
-          : "bg-white/98 text-slate-900 border-slate-200"
+          ? "bg-[var(--surface-elevated)] text-zinc-100 border-white/[0.08]"
+          : "bg-white/98 text-zinc-900 border-zinc-200"
       }`}
       style={{
         boxShadow: isDark

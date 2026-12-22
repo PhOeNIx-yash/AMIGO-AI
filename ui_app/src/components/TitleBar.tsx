@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
-import { motion, useReducedMotion } from "motion/react";
-import { Sparkles, History, Settings, MessageSquare } from "lucide-react";
+import { motion, AnimatePresence, useReducedMotion } from "motion/react";
+import { AudioLines, History, Settings, MessageSquare } from "lucide-react";
+import { MOTION_SPRING, MOTION_DURATION, MOTION_EASE } from "../utils/motionConfig";
 import { ColorTheme, PluginMode, ViewMode } from "../types";
 import { COLOR_THEMES } from "../data/presets";
 import { runtimeConfig } from "../config/runtimeConfig";
@@ -50,7 +51,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     onChangeViewMode,
   }) => {
     const prefersReducedMotion = useReducedMotion();
-    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
 
     const [isOnline, setIsOnline] = useState<boolean>(true);
     const [latencyMs, setLatencyMs] = useState<number | null>(null);
@@ -203,35 +204,35 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     return (
       <header
         id="windows-11-titlebar"
-        className={`relative z-50 w-full shrink-0 min-w-0 flex items-center justify-between gap-2 px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-300 border-b select-none ${
-          viewMode === "chat"
-            ? isDark
-              ? "bg-[#050507]/90 border-white/[0.08] text-slate-100 backdrop-blur-xl"
-              : "bg-white/92 border-slate-200/85 text-slate-900 backdrop-blur-xl"
-            : isDark
-              ? "bg-black/30 border-white/[0.07] text-slate-200 backdrop-blur-xl"
-              : "bg-white/75 border-black/[0.06] text-slate-800 backdrop-blur-xl"
+        className={`relative z-50 w-full shrink-0 min-w-0 flex items-center justify-between gap-2 px-3.5 pt-[max(0.625rem,env(safe-area-inset-top))] pb-2.5 border-b select-none transition-colors duration-200 ${
+          isDark ? "text-zinc-200" : "text-zinc-800"
         }`}
+        style={{
+          backgroundColor: "color-mix(in srgb, var(--surface-canvas) 88%, transparent)",
+          borderColor: "var(--border-subtle)",
+          backdropFilter: "blur(16px)",
+          WebkitBackdropFilter: "blur(16px)",
+        }}
       >
-        {/* Subtle bottom accent hairline */}
-        <div
-          className="pointer-events-none absolute inset-x-10 bottom-0 h-px opacity-45"
-          style={{
-            background: `linear-gradient(90deg, transparent, ${theme.accent}, transparent)`,
-          }}
-        />
-
         {/* Left: Brand Identity & History */}
         <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
           <div className="flex items-center space-x-2">
             <div
-              className="w-6 h-6 rounded-lg flex items-center justify-center text-white shadow-sm transition-transform hover:scale-105"
+              className="w-6 h-6 rounded-md flex items-center justify-center border transition-colors duration-200"
               style={{
-                background: theme.gradient,
-                boxShadow: `0 2px 10px ${theme.glow}`,
+                backgroundColor: "var(--surface-control)",
+                borderColor: "var(--border-strong)",
+                boxShadow: "var(--highlight-inner)",
               }}
+              aria-hidden="true"
             >
-              <Sparkles className="w-3.5 h-3.5"/>
+              <span
+                className="w-2 h-2 rounded-full transition-colors duration-200"
+                style={{
+                  backgroundColor: "var(--accent)",
+                  boxShadow: "0 0 8px var(--accent-glow)",
+                }}
+              />
             </div>
 
             <div className="flex items-center space-x-1.5">
@@ -242,10 +243,10 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   onClick={onOpenBackendSettings}
                   aria-label={statusTooltip}
                   title={statusTooltip}
-                  className={`text-[10px] px-2 py-0.5 rounded-full font-mono border flex items-center space-x-1 transition-colors duration-200 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                  className={`text-[10px] px-2 py-0.5 rounded-full font-mono border flex items-center space-x-1 transition-colors duration-200 cursor-pointer focus:outline-none focus-visible:ring-2 ${
                     isOnline
-                      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/25"
-                      : "bg-rose-500/15 text-rose-400 border-rose-500/30 hover:bg-rose-500/25"
+                      ? "bg-emerald-500/10 text-emerald-500 dark:text-emerald-400 border-emerald-500/25 hover:bg-emerald-500/15"
+                      : "bg-rose-500/10 text-rose-500 dark:text-rose-400 border-rose-500/25 hover:bg-rose-500/15"
                   }`}
                 >
                   {statusContent}
@@ -255,8 +256,8 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   title={statusTooltip}
                   className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono border flex items-center space-x-1 transition-colors duration-200 ${
                     isOnline
-                      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
-                      : "bg-rose-500/15 text-rose-400 border-rose-500/30"
+                      ? "bg-emerald-500/10 text-emerald-500 dark:text-emerald-400 border-emerald-500/25"
+                      : "bg-rose-500/10 text-rose-500 dark:text-rose-400 border-rose-500/25"
                   }`}
                 >
                   {statusContent}
@@ -265,7 +266,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             </div>
           </div>
 
-          <span className="text-xs opacity-20 hidden sm:inline">|</span>
+          <span className="text-xs opacity-15 hidden sm:inline">|</span>
 
           <button
             id="history-sidebar-toggle-btn"
@@ -273,48 +274,69 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             aria-label="Toggle Command History Panel"
             aria-pressed={showHistory}
             onClick={handleHistoryClick}
-            className={`relative px-2.5 py-1 rounded-lg transition-colors duration-200 flex items-center space-x-1.5 text-xs border cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+            className={`relative px-2.5 py-1 rounded-lg transition-all duration-200 flex items-center space-x-1.5 text-xs border cursor-pointer active:scale-[0.96] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               showHistory
-                ? "text-white shadow-sm font-semibold"
+                ? isDark
+                  ? "text-zinc-50 font-medium"
+                  : "text-zinc-950 font-medium"
                 : isDark
-                  ? "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.08] text-slate-300 hover:text-white"
-                  : "bg-black/[0.04] hover:bg-black/[0.08] border-black/[0.08] text-slate-700 hover:text-black"
+                  ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]"
+                  : "text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04]"
             }`}
             style={
               showHistory
-                ? { backgroundColor: theme.primary, borderColor: theme.primary }
-                : undefined
+                ? {
+                    backgroundColor: "var(--accent-soft)",
+                    borderColor: "var(--accent-border)",
+                  }
+                : {
+                    backgroundColor: "transparent",
+                    borderColor: "var(--border-subtle)",
+                  }
             }
             title="Toggle Command History Panel"
           >
-            <History className="w-3.5 h-3.5" style={{ color: showHistory ? "#fff" : theme.accent }} />
+            <History
+              className="w-3.5 h-3.5 transition-colors duration-200"
+              strokeWidth={1.75}
+              style={{ color: showHistory ? "var(--accent)" : undefined }}
+            />
             <span className="hidden sm:inline">History</span>
-            {historyCount > 0 && (
-              <span
-                className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums ${
-                  showHistory
-                    ? "bg-white/25 text-white"
-                    : isDark
-                      ? "bg-white/10 text-slate-300"
-                      : "bg-black/10 text-slate-700"
-                }`}
-              >
-                {formattedHistoryCount}
-              </span>
-            )}
+            <AnimatePresence initial={false}>
+              {historyCount > 0 && (
+                <motion.span
+                  key="history-count-badge"
+                  initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.72 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.72 }}
+                  transition={{ duration: MOTION_DURATION.micro, ease: MOTION_EASE.settle }}
+                  className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full tabular-nums ${
+                    showHistory
+                      ? isDark
+                        ? "bg-white/10 text-zinc-100"
+                        : "bg-black/10 text-zinc-900"
+                      : isDark
+                        ? "bg-white/[0.07] text-zinc-400"
+                        : "bg-black/[0.06] text-zinc-600"
+                  }`}
+                >
+                  {formattedHistoryCount}
+                </motion.span>
+              )}
+            </AnimatePresence>
           </button>
         </div>
 
-        {/* Right Controls: Mode Switcher & Settings */}
+        {/* Right Controls: Unified Segmented Control & Settings */}
         <div className="flex items-center space-x-2 shrink-0">
           <div
             role="tablist"
             aria-label="Workspace mode"
-            className={`relative flex items-center p-0.5 rounded-lg border text-xs ${
-              isDark
-                ? "bg-white/[0.04] border-white/[0.08]"
-                : "bg-black/[0.04] border-black/[0.08]"
-            }`}
+            className="relative flex items-center p-0.5 rounded-lg border text-xs transition-colors duration-200"
+            style={{
+              backgroundColor: "var(--surface-elevated)",
+              borderColor: "var(--border-subtle)",
+            }}
           >
             <button
               id="titlebar-mode-assistant-btn"
@@ -323,14 +345,16 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               aria-selected={viewMode === "assistant"}
               aria-label="Switch to Assistant Voice Mode"
               onClick={() => handleSelectMode("assistant")}
-              className={`relative z-10 px-2.5 py-1 rounded-md flex items-center space-x-1.5 transition-colors duration-200 text-xs cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+              className={`relative z-10 px-2.5 py-1 rounded-md flex items-center space-x-1.5 transition-colors duration-200 text-xs cursor-pointer focus:outline-none ${
                 viewMode === "assistant"
-                  ? "text-white font-semibold"
-                  : `opacity-70 hover:opacity-100 ${
-                      isDark ? "text-slate-300" : "text-slate-700"
-                    }`
+                  ? isDark
+                    ? "text-zinc-50 font-medium"
+                    : "text-zinc-950 font-medium"
+                  : isDark
+                    ? "text-zinc-400 hover:text-zinc-200"
+                    : "text-zinc-500 hover:text-zinc-800"
               }`}
-              title="Assistant Mode (Voice & 3D Orb)"
+              title="Assistant Mode (Voice & Orb)"
             >
               {viewMode === "assistant" && (
                 <motion.span
@@ -338,13 +362,21 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   transition={
                     prefersReducedMotion
                       ? { duration: 0.1 }
-                      : { type: "spring", stiffness: 460, damping: 34 }
+                      : MOTION_SPRING.indicator
                   }
-                  className="absolute inset-0 rounded-md shadow-sm -z-10"
-                  style={{ backgroundColor: theme.primary }}
+                  className="absolute inset-0 rounded-[6px] border -z-10"
+                  style={{
+                    backgroundColor: "var(--surface-control)",
+                    borderColor: "var(--border-strong)",
+                    boxShadow: "var(--highlight-inner)",
+                  }}
                 />
               )}
-              <Sparkles className="w-3.5 h-3.5"/>
+              <AudioLines
+                className="w-3.5 h-3.5 transition-colors duration-200"
+                strokeWidth={1.75}
+                style={{ color: viewMode === "assistant" ? "var(--accent)" : undefined }}
+              />
               <span className="hidden sm:inline">Assistant</span>
             </button>
 
@@ -355,12 +387,14 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
               aria-selected={viewMode === "chat"}
               aria-label="Switch to Chat Mode"
               onClick={() => handleSelectMode("chat")}
-              className={`relative z-10 px-2.5 py-1 rounded-md flex items-center space-x-1.5 transition-colors duration-200 text-xs cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+              className={`relative z-10 px-2.5 py-1 rounded-md flex items-center space-x-1.5 transition-colors duration-200 text-xs cursor-pointer focus:outline-none ${
                 viewMode === "chat"
-                  ? "text-white font-semibold"
-                  : `opacity-70 hover:opacity-100 ${
-                      isDark ? "text-slate-300" : "text-slate-700"
-                    }`
+                  ? isDark
+                    ? "text-zinc-50 font-medium"
+                    : "text-zinc-950 font-medium"
+                  : isDark
+                    ? "text-zinc-400 hover:text-zinc-200"
+                    : "text-zinc-500 hover:text-zinc-800"
               }`}
               title="Chat Mode (Threads, Graphs & Tables)"
             >
@@ -370,13 +404,21 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
                   transition={
                     prefersReducedMotion
                       ? { duration: 0.1 }
-                      : { type: "spring", stiffness: 460, damping: 34 }
+                      : MOTION_SPRING.indicator
                   }
-                  className="absolute inset-0 rounded-md shadow-sm -z-10"
-                  style={{ backgroundColor: theme.primary }}
+                  className="absolute inset-0 rounded-[6px] border -z-10"
+                  style={{
+                    backgroundColor: "var(--surface-control)",
+                    borderColor: "var(--border-strong)",
+                    boxShadow: "var(--highlight-inner)",
+                  }}
                 />
               )}
-              <MessageSquare className="w-3.5 h-3.5"/>
+              <MessageSquare
+                className="w-3.5 h-3.5 transition-colors duration-200"
+                strokeWidth={1.75}
+                style={{ color: viewMode === "chat" ? "var(--accent)" : undefined }}
+              />
               <span>Chat</span>
             </button>
           </div>
@@ -387,21 +429,33 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             aria-label="Toggle Assistant Settings"
             aria-pressed={showSettings}
             onClick={handleSettingsClick}
-            className={`relative px-2.5 py-1 rounded-lg transition-colors duration-200 flex items-center space-x-1.5 text-xs border cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+            className={`relative px-2.5 py-1 rounded-lg transition-all duration-200 flex items-center space-x-1.5 text-xs border cursor-pointer active:scale-[0.96] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-border)] ${
               showSettings
-                ? "text-white shadow-sm font-semibold"
+                ? isDark
+                  ? "text-zinc-50 font-medium"
+                  : "text-zinc-950 font-medium"
                 : isDark
-                  ? "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.08] text-slate-300 hover:text-white"
-                  : "bg-black/[0.04] hover:bg-black/[0.08] border-black/[0.08] text-slate-700 hover:text-black"
+                  ? "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]"
+                  : "text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.04]"
             }`}
             style={
               showSettings
-                ? { backgroundColor: theme.primary, borderColor: theme.primary }
-                : undefined
+                ? {
+                    backgroundColor: "var(--accent-soft)",
+                    borderColor: "var(--accent-border)",
+                  }
+                : {
+                    backgroundColor: "transparent",
+                    borderColor: "var(--border-subtle)",
+                  }
             }
             title="Toggle Assistant Settings"
           >
-            <Settings className="w-3.5 h-3.5" style={{ color: showSettings ? "#fff" : theme.accent }} />
+            <Settings
+              className="w-3.5 h-3.5 transition-colors duration-200"
+              strokeWidth={1.75}
+              style={{ color: showSettings ? "var(--accent)" : undefined }}
+            />
             <span className="hidden sm:inline">Settings</span>
           </button>
         </div>

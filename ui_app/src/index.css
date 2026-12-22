@@ -11,20 +11,67 @@
     --font-fluent: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", Roboto, Helvetica, Arial, sans-serif;
     --visual-viewport-height: 100dvh;
 
+    /* Neutral elevation hierarchy (Light) */
+    --surface-canvas: #fafafa;
+    --surface-elevated: #ffffff;
+    --surface-control: #f2f2f4;
+    --surface-control-hover: #e9e9ec;
+    --border-subtle: rgba(0, 0, 0, 0.08);
+    --border-strong: rgba(0, 0, 0, 0.14);
+    --highlight-inner: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.07);
+    --shadow-dock: 0 8px 28px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+
+    /* Unified dynamic accent tokens (overridden per theme) */
+    --accent: #0284c7;
+    --accent-primary: #0284c7;
+    --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+    --accent-border: color-mix(in srgb, var(--accent) 42%, transparent);
+    --accent-glow: color-mix(in srgb, var(--accent) 22%, transparent);
+
+    /* Motion & radii tokens */
+    --duration-micro: 140ms;
+    --duration-control: 200ms;
+    --duration-view: 240ms;
+    --ease-fluid: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-settle: cubic-bezier(0.34, 1.56, 0.64, 1);
+    --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+    --transition-theme: 200ms ease;
+
     /* Theme-aware UI chrome tokens */
-    --scrollbar-thumb: rgba(15, 23, 42, 0.16);
-    --scrollbar-thumb-hover: rgba(15, 23, 42, 0.30);
-    --autofill-text: #0f172a;
-    --selection-bg: rgba(56, 189, 248, 0.22);
-    --selection-fg: #0f172a;
+    --scrollbar-thumb: rgba(0, 0, 0, 0.14);
+    --scrollbar-thumb-hover: rgba(0, 0, 0, 0.26);
+    --autofill-text: #111113;
+    --selection-bg: var(--accent-soft);
+    --selection-fg: #111113;
   }
 
   .dark {
-    --scrollbar-thumb: rgba(255, 255, 255, 0.14);
-    --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
-    --autofill-text: #f1f5f9;
-    --selection-bg: rgba(56, 189, 248, 0.28);
-    --selection-fg: #f8fafc;
+    /* Neutral-obsidian elevation hierarchy (Dark) */
+    --surface-canvas: #08080A;
+    --surface-elevated: #111113;
+    --surface-control: #161619;
+    --surface-control-hover: #1e1e22;
+    --border-subtle: rgba(255, 255, 255, 0.07);
+    --border-strong: rgba(255, 255, 255, 0.13);
+    --highlight-inner: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    --shadow-elevated: 0 18px 48px rgba(0, 0, 0, 0.55);
+    --shadow-dock: 0 14px 40px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+
+    --scrollbar-thumb: rgba(255, 255, 255, 0.12);
+    --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+    --autofill-text: #f4f4f5;
+    --selection-bg: color-mix(in srgb, var(--accent) 28%, transparent);
+    --selection-fg: #fafafa;
+  }
+
+  /* Pure OLED Black canvas when Full Black theme is active in dark mode */
+  .dark[data-theme="noir"] {
+    --surface-canvas: #000000;
+    --surface-elevated: #0a0a0b;
+    --surface-control: #121214;
+    --surface-control-hover: #1a1a1d;
+    --border-subtle: rgba(255, 255, 255, 0.09);
   }
 
   html, body {
@@ -43,6 +90,8 @@
     margin: 0;
     position: fixed;
     inset: 0;
+    background-color: var(--surface-canvas);
+    transition: background-color var(--transition-theme), color var(--transition-theme);
   }
 
   #root {
@@ -53,15 +102,17 @@
     overflow: hidden;
     position: fixed;
     inset: 0;
+    background-color: var(--surface-canvas);
+    transition: background-color var(--transition-theme), color var(--transition-theme);
   }
 
   html.dark, html.dark body, html.dark #root {
-    background-color: #050507;
+    background-color: var(--surface-canvas);
     color-scheme: dark;
   }
 
   html:not(.dark), html:not(.dark) body, html:not(.dark) #root {
-    background-color: #ffffff;
+    background-color: var(--surface-canvas);
     color-scheme: light;
   }
 
@@ -128,33 +179,16 @@
 
 /* Fluent / Mica glass effects aligned with ActionCardDeck & TitleBar */
 .acrylic-glass {
-  background: linear-gradient(
-    135deg,
-    rgba(255, 255, 255, 0.068) 0%,
-    rgba(14, 14, 20, 0.82) 48%,
-    rgba(8, 8, 13, 0.88) 100%
-  );
-  backdrop-filter: blur(18px) saturate(1.35);
-  -webkit-backdrop-filter: blur(18px) saturate(1.35);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  box-shadow:
-    0 14px 40px rgba(0, 0, 0, 0.45),
-    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-elevated), var(--highlight-inner);
   isolation: isolate;
 }
 
 .acrylic-glass-light {
-  background: linear-gradient(
-    135deg,
-    rgba(255, 255, 255, 0.94) 0%,
-    rgba(248, 250, 252, 0.86) 100%
-  );
-  backdrop-filter: blur(18px) saturate(1.25);
-  -webkit-backdrop-filter: blur(18px) saturate(1.25);
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  box-shadow:
-    0 12px 32px rgba(15, 23, 42, 0.07),
-    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-elevated), var(--highlight-inner);
   isolation: isolate;
 }
 
@@ -369,8 +403,16 @@ input[type="search"]::-webkit-search-results-decoration {
   animation: aiStatusShimmer 2.4s linear infinite !important;
 }
 
-/* Respect OS reduced-motion preference (synced with Framer Motion useReducedMotion) */
+/* Respect OS reduced-motion preference globally */
 @media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+
   .animate-calm-float,
   .animate-shimmer-sweep,
   .animate-ai-shimmer,
@@ -382,7 +424,10 @@ input[type="search"]::-webkit-search-results-decoration {
 
   .amigo-orb-stage,
   .amigo-orb-core,
-  .text-input-glowing-cursor {
+  .text-input-glowing-cursor,
+  html,
+  body,
+  #root {
     transition-duration: 0.01ms !important;
   }
 }
@@ -466,35 +511,35 @@ input[type="search"]::-webkit-search-results-decoration {
 }
 
 .dark {
-  --background: #050507;
-  --foreground: oklch(0.985 0 0);
-  --card: #0e0e13;
-  --card-foreground: oklch(0.985 0 0);
-  --popover: #0e0e13;
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
+  --background: var(--surface-canvas);
+  --foreground: #f4f4f5;
+  --card: var(--surface-elevated);
+  --card-foreground: #f4f4f5;
+  --popover: var(--surface-elevated);
+  --popover-foreground: #f4f4f5;
+  --primary: #f4f4f5;
+  --primary-foreground: #111113;
+  --secondary: var(--surface-control);
+  --secondary-foreground: #f4f4f5;
+  --muted: var(--surface-control);
+  --muted-foreground: #a1a1aa;
+  --accent: #38bdf8;
+  --accent-foreground: #f4f4f5;
   --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
+  --border: var(--border-subtle);
+  --input: rgba(255, 255, 255, 0.12);
+  --ring: var(--accent-border);
   --chart-1: oklch(0.87 0 0);
   --chart-2: oklch(0.556 0 0);
   --chart-3: oklch(0.439 0 0);
   --chart-4: oklch(0.371 0 0);
   --chart-5: oklch(0.269 0 0);
-  --sidebar: #0a0a0f;
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  --sidebar: var(--surface-elevated);
+  --sidebar-foreground: #f4f4f5;
+  --sidebar-primary: var(--accent-primary);
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: var(--accent-soft);
+  --sidebar-accent-foreground: #f4f4f5;
+  --sidebar-border: var(--border-subtle);
+  --sidebar-ring: var(--accent-border);
 }

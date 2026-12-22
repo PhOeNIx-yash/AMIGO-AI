@@ -18,9 +18,9 @@ export const ContactPicker: React.FC<ContactPickerProps> = ({
   contacts,
   onSelectContact,
   isDark,
-  colorTheme = "violet",
+  colorTheme = "beams",
 }) => {
-  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.violet;
+  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
 
   return (
     <motion.div

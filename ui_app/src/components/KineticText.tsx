@@ -447,7 +447,7 @@ const CodeBlockView: React.FC<{
       className={`w-full overflow-hidden rounded-xl border ${
         isDark
           ? "bg-black/45 border-white/[0.1]"
-          : "bg-slate-900 text-slate-100 border-slate-800"
+          : "bg-[#161619] text-zinc-100 border-white/[0.08]"
       }`}
     >
       <div className="flex items-center justify-between px-3 py-1.5 border-b border-white/[0.08] text-[11px] text-slate-400">
@@ -685,7 +685,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = React.memo(
   ({
     text,
     isDark,
-    colorTheme = "violet",
+    colorTheme = "beams",
     animationStyle = "silk_blur",
     className = "",
     highlightWords = [],
@@ -695,7 +695,7 @@ export const KineticHeading: React.FC<KineticHeadingProps> = React.memo(
     const prefersReducedMotion = useReducedMotion();
     const containerRef = useRef<HTMLDivElement>(null);
     const [checkedMap, setCheckedMap] = useState<Record<number, boolean>>({});
-    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.violet;
+    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
     const activeStyle = normalizeAnimationStyle(animationStyle);
 
     useEffect(() => {
@@ -940,9 +940,9 @@ interface KineticTranscriptProps {
 }
 
 export const KineticTranscript: React.FC<KineticTranscriptProps> = React.memo(
-  ({ text, isDark, colorTheme = "violet", isLive = false }) => {
+  ({ text, isDark, colorTheme = "beams", isLive = false }) => {
     const prefersReducedMotion = useReducedMotion();
-    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.violet;
+    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
     const words = useMemo(
       () => (text ? text.trim().split(/\s+/).filter(Boolean) : []),
       [text]
@@ -1005,9 +1005,9 @@ interface KineticStateBadgeProps {
 }
 
 export const KineticStateBadge: React.FC<KineticStateBadgeProps> = React.memo(
-  ({ stateText, colorTheme = "violet", isDark, pulse = true }) => {
+  ({ stateText, colorTheme = "beams", isDark, pulse = true }) => {
     const prefersReducedMotion = useReducedMotion();
-    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.violet;
+    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
 
     return (
       <motion.div

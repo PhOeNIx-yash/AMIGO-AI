@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from "react";
 import { motion, AnimatePresence } from "motion/react";
+import { MOTION_DURATION, MOTION_EASE } from "./utils/motionConfig";
 import {
   AssistantState,
   ColorTheme,
@@ -30,7 +31,7 @@ import {
   clearAssistantHistory,
   stripReasoningTags,
 } from "./services/assistantApi";
-import { Sparkles, ChevronUp, Shuffle, Copy, Check, Volume2, X, ThumbsUp, ThumbsDown } from "lucide-react";
+import { AudioLines, ChevronUp, Shuffle, Copy, Check, Volume2, X, ThumbsUp, ThumbsDown } from "lucide-react";
 import { ErrorState } from "@/components/ui/error-state";
 
 // Lazy load heavy panels and modals for optimal bundle splitting
@@ -100,7 +101,8 @@ export default function App() {
   const [colorTheme, setColorTheme] = useState<ColorTheme>(() => {
     if (typeof window !== "undefined") {
       const saved = localStorage.getItem("windows11_voice_assistant_color_theme");
-      if (saved && (COLOR_THEMES as any)[saved] && saved !== "violet") return saved as ColorTheme;
+      if (saved === "violet") return "beams";
+      if (saved && (COLOR_THEMES as any)[saved]) return saved as ColorTheme;
     }
     return "beams";
   });
@@ -184,7 +186,7 @@ export default function App() {
       const saved = localStorage.getItem("windows11_voice_assistant_greeting");
       if (saved) return saved;
     }
-    return "What can I help you with ?";
+    return "What can I help you with?";
   });
 
   const [autoCycleGreetings, setAutoCycleGreetings] = useState<boolean>(() => {
@@ -230,7 +232,18 @@ export default function App() {
 
   useEffect(() => {
     try { localStorage.setItem("windows11_voice_assistant_color_theme", colorTheme); } catch (e) { }
-  }, [colorTheme]);
+    if (typeof document !== "undefined") {
+      const root = document.documentElement;
+      const t = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
+      root.dataset.theme = colorTheme;
+      const accentValue = isDark ? t.accent : t.primary;
+      root.style.setProperty("--accent", accentValue);
+      root.style.setProperty("--accent-primary", t.primary);
+      root.style.setProperty("--accent-soft", `color-mix(in srgb, ${accentValue} 12%, transparent)`);
+      root.style.setProperty("--accent-border", `color-mix(in srgb, ${accentValue} 42%, transparent)`);
+      root.style.setProperty("--accent-glow", `color-mix(in srgb, ${accentValue} 24%, transparent)`);
+    }
+  }, [colorTheme, isDark]);
 
 
   useEffect(() => {
@@ -455,7 +468,10 @@ export default function App() {
       if (ui && typeof ui === "object") {
         if (typeof ui.isDark === "boolean") setIsDark(ui.isDark);
         if (typeof ui.soundEnabled === "boolean") setSoundEnabled(ui.soundEnabled);
-        if (ui.colorTheme && (COLOR_THEMES as any)[ui.colorTheme]) setColorTheme(ui.colorTheme);
+        if (ui.colorTheme) {
+          const normalized = ui.colorTheme === "violet" ? "beams" : ui.colorTheme;
+          if ((COLOR_THEMES as any)[normalized]) setColorTheme(normalized);
+        }
         if (ui.textAnimationStyle) setTextAnimationStyle(ui.textAnimationStyle);
         if (ui.pluginMode) setPluginMode(ui.pluginMode);
         if (ui.greetingText) setGreetingText(ui.greetingText);
@@ -488,6 +504,7 @@ export default function App() {
   const activePromptRef = useRef<string>("");
   const [displayText, setDisplayText] = useState<string>(greetingText);
   const [isListening, setIsListening] = useState<boolean>(false);
+  const [isPromptFocused, setIsPromptFocused] = useState<boolean>(false);
   const isListeningRef = useRef<boolean>(false);
   useEffect(() => {
     isListeningRef.current = isListening;
@@ -1238,7 +1255,7 @@ export default function App() {
     }, 1500);
   };
 
-  const activeThemeObj = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+  const activeThemeObj = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
 
   // Plugin container layout styling based on pluginMode
   const getPluginContainerClasses = () => {
@@ -1259,34 +1276,38 @@ export default function App() {
 
   return (
     <div className={cn(
-      "relative w-full h-[var(--visual-viewport-height,100dvh)] min-h-0 flex items-center justify-center overflow-hidden transition-colors duration-500",
-      isDark ? "bg-[#050507] text-white" : "bg-white text-slate-900"
+      "relative w-full h-[var(--visual-viewport-height,100dvh)] min-h-0 flex items-center justify-center overflow-hidden transition-colors duration-200 bg-[var(--surface-canvas)]",
+      isDark ? "text-zinc-100" : "text-zinc-900"
     )}>
       {/* Floating Trigger Button when Plugin is Minimized */}
-      {!isOpen && (
-        <motion.button
-          initial={{ scale: 0, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1 }}
-          exit={{ scale: 0, opacity: 0 }}
-          whileHover={{ scale: 1.08 }}
-          whileTap={{ scale: 0.95 }}
-          onClick={() => {
-            sfx.playWakeChime();
-            setIsOpen(true);
-          }}
-          className="fixed bottom-6 right-6 z-50 flex items-center space-x-2.5 px-4 py-3 rounded-full text-white shadow-2xl border border-white/20"
-          style={{
-            background: activeThemeObj.gradient,
-            boxShadow: `0 12px 30px ${activeThemeObj.glow}`,
-          }}
-        >
-          <div className="relative flex items-center justify-center">
-            <Sparkles className="w-5 h-5 animate-pulse" />
-          </div>
-          <span className="text-xs font-semibold tracking-wide">Open Voice Assistant</span>
-          <ChevronUp className="w-4 h-4" />
-        </motion.button>
-      )}
+      <AnimatePresence>
+        {!isOpen && (
+          <motion.button
+            key="minimized-trigger"
+            initial={{ scale: 0.85, opacity: 0, y: 12 }}
+            animate={{ scale: 1, opacity: 1, y: 0 }}
+            exit={{ scale: 0.85, opacity: 0, y: 12 }}
+            transition={{ duration: MOTION_DURATION.control, ease: MOTION_EASE.snappy }}
+            whileHover={{ scale: 1.04 }}
+            whileTap={{ scale: 0.96 }}
+            onClick={() => {
+              sfx.playWakeChime();
+              setIsOpen(true);
+            }}
+            className="fixed bottom-6 right-6 z-50 flex items-center space-x-2.5 px-4 py-3 rounded-full text-white shadow-2xl border border-white/15 cursor-pointer"
+            style={{
+              backgroundColor: "var(--accent-primary)",
+              boxShadow: "0 12px 30px var(--accent-glow)",
+            }}
+          >
+            <div className="relative flex items-center justify-center">
+              <AudioLines className="w-5 h-5" />
+            </div>
+            <span className="text-xs font-semibold tracking-wide">Open Voice Assistant</span>
+            <ChevronUp className="w-4 h-4" />
+          </motion.button>
+        )}
+      </AnimatePresence>
 
       {/* Main Assistant Plugin Window */}
       <AnimatePresence>
@@ -1397,18 +1418,24 @@ export default function App() {
               )}
 
               {/* View Switcher: Assistant Mode (3D Orb & Voice) vs Chat Mode (ChatGPT Layout with Graphs & Tables) */}
-              <AnimatePresence mode="popLayout" initial={false}>
-                {viewMode === "assistant" ? (
-                  <motion.div
-                    key="assistant-view"
-                    initial={{ opacity: 0, scale: 0.99 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.99 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                    className={`relative flex-1 w-full min-h-0 flex flex-col justify-between items-center overflow-hidden ${
-                      isDark ? "bg-[#050507]" : "bg-white"
-                    }`}
-                  >
+              <motion.div
+                className="relative flex-1 w-full min-h-0 flex flex-col overflow-hidden"
+                animate={{
+                  x: showHistory ? 10 : 0,
+                  opacity: showHistory ? 0.72 : 1,
+                }}
+                transition={{ duration: MOTION_DURATION.view, ease: MOTION_EASE.snappy }}
+              >
+                <AnimatePresence mode="popLayout" initial={false}>
+                  {viewMode === "assistant" ? (
+                    <motion.div
+                      key="assistant-view"
+                      initial={{ opacity: 0, y: 6, scale: 0.992 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -4, scale: 0.992 }}
+                      transition={{ duration: MOTION_DURATION.view, ease: MOTION_EASE.snappy }}
+                      className="relative flex-1 w-full min-h-0 flex flex-col justify-between items-center overflow-hidden bg-[var(--surface-canvas)] transition-colors duration-200"
+                    >
                     {/* Living state-aware ambient aura backdrop (GPU-composited, zero blur filters) */}
                     {(() => {
                       const auraColor =
@@ -1469,21 +1496,31 @@ export default function App() {
                                   isPaused={showBackendModal || showSettings || showHistory}
                                   activeIntent={liveIntent || assistantData?.intent}
                                   activePrompt={activePrompt}
+                                  isPromptFocused={isPromptFocused}
                                   onClick={state === "idle" ? handleShuffleGreeting : undefined}
                                 />
                               </div>
 
                               {/* State Pill Badge (Only for listening or interactive pickers) */}
-                              {(state === "listening" || isListening) && (
-                                <div className="mb-2 sm:mb-3">
-                                  <KineticStateBadge
-                                    stateText={liveTranscript ? "Live Transcribing" : "Listening to voice"}
-                                    colorTheme={colorTheme}
-                                    isDark={isDark}
-                                    pulse={true}
-                                  />
-                                </div>
-                              )}
+                              <AnimatePresence initial={false}>
+                                {(state === "listening" || isListening) && (
+                                  <motion.div
+                                    key="listening-state-badge"
+                                    initial={{ opacity: 0, y: -6, scale: 0.94 }}
+                                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                                    exit={{ opacity: 0, y: -4, scale: 0.94 }}
+                                    transition={{ duration: MOTION_DURATION.control, ease: MOTION_EASE.snappy }}
+                                    className="mb-2 sm:mb-3"
+                                  >
+                                    <KineticStateBadge
+                                      stateText={liveTranscript ? "Live Transcribing" : "Listening to voice"}
+                                      colorTheme={colorTheme}
+                                      isDark={isDark}
+                                      pulse={true}
+                                    />
+                                  </motion.div>
+                                )}
+                              </AnimatePresence>
 
 
 
@@ -1726,31 +1763,40 @@ export default function App() {
                                           onClick={state === "idle" ? handleShuffleGreeting : undefined}
                                           title={state === "idle" ? "Click to cycle greeting phrase" : undefined}
                                         >
-                                          <KineticHeading
-                                            key={`${turnId}-${state}`}
-                                            turnId={turnId}
-                                            text={
-                                              state === "processing" || state === "working"
-                                                ? (activePrompt || "Thinking...")
-                                                : (displayText || greetingText)
-                                            }
-                                            isDark={isDark}
-                                            colorTheme={colorTheme}
-                                            animationStyle={textAnimationStyle}
-                                            className={`${(() => {
-                                                const raw = displayText || "";
-                                                const len = raw.length;
-                                                const words = raw.trim().split(/\s+/).filter(Boolean).length;
-                                                if (words > 22 || len > 90) {
-                                                  return "text-sm sm:text-base md:text-lg leading-relaxed font-normal";
-                                                }
-                                                if (words > 8 || len > 36) {
-                                                  return "text-base sm:text-lg md:text-xl leading-relaxed font-medium";
-                                                }
-                                                return "text-xl sm:text-2xl md:text-3xl font-medium tracking-tight leading-snug";
-                                              })()
-                                              } group-hover:opacity-90 transition-opacity`}
-                                          />
+                                        <AnimatePresence mode="wait" initial={false}>
+                                          <motion.div
+                                            key={`${turnId}-${state}-${state === "idle" ? (displayText || greetingText) : ""}`}
+                                            initial={{ opacity: 0, y: 5, filter: "blur(3px)" }}
+                                            animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+                                            exit={{ opacity: 0, y: -4, filter: "blur(3px)" }}
+                                            transition={{ duration: MOTION_DURATION.control, ease: MOTION_EASE.snappy }}
+                                          >
+                                            <KineticHeading
+                                              turnId={turnId}
+                                              text={
+                                                state === "processing" || state === "working"
+                                                  ? (activePrompt || "Thinking...")
+                                                  : (displayText || greetingText)
+                                              }
+                                              isDark={isDark}
+                                              colorTheme={colorTheme}
+                                              animationStyle={textAnimationStyle}
+                                              className={`${(() => {
+                                                  const raw = displayText || "";
+                                                  const len = raw.length;
+                                                  const words = raw.trim().split(/\s+/).filter(Boolean).length;
+                                                  if (words > 22 || len > 90) {
+                                                    return "text-sm sm:text-base md:text-lg leading-relaxed font-normal";
+                                                  }
+                                                  if (words > 8 || len > 36) {
+                                                    return "text-base sm:text-lg md:text-xl leading-relaxed font-medium";
+                                                  }
+                                                  return "text-xl sm:text-2xl md:text-3xl font-medium tracking-[-0.02em] leading-snug";
+                                                })()
+                                                } group-hover:opacity-90 transition-opacity`}
+                                            />
+                                          </motion.div>
+                                        </AnimatePresence>
                                           {state === "idle" && (
                                             <span className="opacity-0 group-hover:opacity-60 transition-opacity text-[10px] mt-1.5 flex items-center space-x-1 font-medium tracking-wide">
                                               <Shuffle className="w-2.5 h-2.5" />
@@ -1879,6 +1925,7 @@ export default function App() {
                       isListening={isListening}
                       onSetListening={handleSetListening}
                       onTranscriptChange={setLiveTranscript}
+                      onPromptFocusChange={setIsPromptFocused}
                       isDark={isDark}
                       colorTheme={colorTheme}
                       isLoading={loading || state === "working" || state === "processing"}
@@ -1893,9 +1940,10 @@ export default function App() {
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, y: -8 }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                    className={`relative flex-1 w-full min-h-0 flex flex-col overflow-hidden ${isDark ? "bg-[#050507] text-slate-100" : "bg-white text-slate-900"
-                      }`}
+                    transition={{ duration: MOTION_DURATION.view, ease: MOTION_EASE.snappy }}
+                    className={`relative flex-1 w-full min-h-0 flex flex-col overflow-hidden bg-[var(--surface-canvas)] transition-colors duration-200 ${
+                      isDark ? "text-zinc-100" : "text-zinc-900"
+                    }`}
                   >
                     <ChatWorkspace
                       history={history}
@@ -1914,7 +1962,8 @@ export default function App() {
                     />
                   </motion.div>
                 )}
-              </AnimatePresence>
+                </AnimatePresence>
+              </motion.div>
             </main>
           </motion.div>
         )}

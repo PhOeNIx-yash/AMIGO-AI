@@ -97,9 +97,12 @@ export interface HaloSearchInputProps
   loadingCharDurationSec?: number
   leftSlot?: React.ReactNode
   rightSlot?: React.ReactNode
+  shortcutHint?: string
   isListening?: boolean
   listeningText?: string
   showAvatar?: boolean
+  onDockHoverChange?: (hovered: boolean) => void
+  onFocusStateChange?: (focused: boolean) => void
 }
 
 function XIcon({ className }: { className?: string }) {
@@ -338,9 +341,12 @@ export const HaloSearchInput = forwardRef<
     loadingCharDurationSec = DEFAULT_LOADING_CHAR_DURATION_SEC,
     leftSlot,
     rightSlot,
+    shortcutHint,
     isListening = false,
     listeningText = "",
     showAvatar = false,
+    onDockHoverChange,
+    onFocusStateChange,
     disabled,
     readOnly,
     id,
@@ -404,8 +410,9 @@ export const HaloSearchInput = forwardRef<
   useEffect(() => {
     if (isListening || disabled) {
       setIsFocused(false)
+      onFocusStateChange?.(false)
     }
-  }, [isListening, disabled])
+  }, [isListening, disabled, onFocusStateChange])
 
   // Clean up timers on unmount
   useEffect(() => {
@@ -614,56 +621,47 @@ export const HaloSearchInput = forwardRef<
       : "Search or ask anything")
 
   return (
-    <div className={cn("relative w-full max-w-2xl", className)}>
-      {/* Outer luminous rim container */}
-      <div className="group/bar relative rounded-full p-[1.5px] transition-all duration-300">
-        {/* Soft ambient under-glow (GPU-composited radial gradient without blur-xl pass) */}
+    <div
+      className={cn("relative w-full max-w-2xl", className)}
+      onMouseEnter={() => onDockHoverChange?.(true)}
+      onMouseLeave={() => onDockHoverChange?.(false)}
+    >
+      {/* Outer tactile dock container */}
+      <div className="group/bar relative rounded-full p-[1px] transition-all duration-200 ease-out hover:-translate-y-[1px]">
+        {/* Soft ambient accent glow on focus/listening */}
         <motion.div
           aria-hidden="true"
           animate={{
-            opacity: isListening ? 0.9 : isLoading ? 0.78 : isFocused ? 0.65 : 0.25,
-            scale: isFocused || isListening ? 1.015 : 1,
+            opacity: isListening ? 0.85 : isLoading ? 0.7 : isFocused ? 0.7 : 0,
+            scale: isFocused || isListening ? 1.01 : 0.99,
           }}
-          transition={{ duration: 0.3, ease: "easeOut" }}
-          className="pointer-events-none absolute -inset-3 rounded-full will-change-transform"
+          transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+          className="pointer-events-none absolute -inset-2.5 rounded-full will-change-transform"
           style={{
             background: isListening
-              ? "radial-gradient(ellipse at center, rgba(244,63,94,0.34) 0%, rgba(225,29,72,0.12) 45%, transparent 72%)"
-              : "radial-gradient(ellipse at center, rgba(56,189,248,0.24) 0%, rgba(99,102,241,0.14) 45%, transparent 72%)",
+              ? "radial-gradient(ellipse at center, rgba(244,63,94,0.28) 0%, transparent 70%)"
+              : "radial-gradient(ellipse at center, var(--accent-glow) 0%, transparent 70%)",
           }}
         />
 
-        {/* Crisp animated 1px gradient rim */}
+        {/* Neutral-obsidian floating prompt dock */}
         <div
-          aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute inset-0 rounded-full transition-opacity duration-300",
-            isFocused || isLoading || isListening ? "opacity-100" : "opacity-55 group-hover/bar:opacity-85"
+            "relative flex items-center gap-2 sm:gap-2.5 rounded-full px-2.5 sm:px-3 py-2 sm:py-2.5 border",
+            "transition-[background-color,border-color,box-shadow] duration-200"
           )}
           style={{
-            background: isListening
-              ? "linear-gradient(135deg, rgba(244,63,94,0.75), rgba(251,113,133,0.35), rgba(225,29,72,0.75))"
+            backgroundColor: "var(--surface-control)",
+            borderColor: isListening
+              ? "rgba(244, 63, 94, 0.55)"
               : isFocused || isLoading
-              ? "linear-gradient(135deg, rgba(56,189,248,0.65), rgba(129,140,248,0.45), rgba(45,212,191,0.65))"
-              : "linear-gradient(135deg, rgba(255,255,255,0.22), rgba(255,255,255,0.06) 50%, rgba(56,189,248,0.24))",
+                ? "var(--accent-border)"
+                : "var(--border-subtle)",
+            boxShadow: isFocused || isLoading
+              ? "var(--shadow-dock), 0 0 0 1px var(--accent-soft)"
+              : "var(--shadow-dock)",
           }}
-        />
-
-        {/* Universal glassmorphic input container */}
-        <div
-          className={cn(
-            "relative flex items-center gap-2 sm:gap-2.5 rounded-full px-2.5 sm:px-3 py-2 sm:py-2.5",
-            "backdrop-blur-xl",
-            "bg-white/92 dark:bg-[#0b101b]/92",
-            "shadow-[0_12px_36px_rgba(0,0,0,0.08),inset_0_1px_0_rgba(255,255,255,0.85)] dark:shadow-[0_16px_44px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.09)]",
-            "transition-[background,box-shadow] duration-200"
-          )}
         >
-          {/* Top specular hairline */}
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-white/30 to-transparent opacity-60"
-          />
           {leftSlot}
 
           {showAvatar && (
@@ -733,6 +731,7 @@ export const HaloSearchInput = forwardRef<
                   name={name}
                   onBlur={(e) => {
                     setIsFocused(false)
+                    onFocusStateChange?.(false)
                     props.onBlur?.(e)
                   }}
                   onChange={handleChange}
@@ -744,6 +743,7 @@ export const HaloSearchInput = forwardRef<
                   }}
                   onFocus={(e) => {
                     setIsFocused(true)
+                    onFocusStateChange?.(true)
                     props.onFocus?.(e)
                   }}
                   onKeyDown={handleKeyDown}
@@ -769,6 +769,24 @@ export const HaloSearchInput = forwardRef<
                     reduceMotion={reduceMotion}
                     text={placeholder}
                   />
+                )}
+                {shortcutHint && (
+                  <kbd
+                    aria-hidden="true"
+                    className={cn(
+                      "pointer-events-none hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md border font-mono text-[10px] leading-none tracking-tight select-none absolute right-2 top-1/2 -translate-y-1/2 transition-[opacity,transform] duration-150 ease-out",
+                      hasValue || isDeleting || isLoading || isListening
+                        ? "opacity-0 scale-95"
+                        : "opacity-65 scale-100"
+                    )}
+                    style={{
+                      backgroundColor: "var(--surface-elevated)",
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--muted-foreground)",
+                    }}
+                  >
+                    {shortcutHint}
+                  </kbd>
                 )}
                 {/* Deletion animation: matched text-sm sm:text-base size & code points */}
                 <AnimatePresence>

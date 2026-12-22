@@ -3698,7 +3698,7 @@ export const ActionCardDeck: React.FC<ActionCardDeckProps> = React.memo(
   ({ cards, colorTheme = "beams", isDark = true, compact = false, onExecuteAction }) => {
     if (!cards || cards.length === 0) return null;
 
-    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+    const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
     const accent = theme?.accent || "#38bdf8";
 
     const renderCard = (card: ActionCardItem, index: number) => {

@@ -16,6 +16,7 @@ export interface OrbVisualizerProps {
   webSearchOrbStyle?: ThinkingOrbStyle;
   activeIntent?: string | null;
   activePrompt?: string | null;
+  isPromptFocused?: boolean;
   onClick?: () => void;
 }
 
@@ -390,6 +391,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
   thinkingOrbStyle = "orbits",
   webSearchOrbStyle = "globe",
   activeIntent = null,
+  isPromptFocused = false,
   onClick,
 }) => {
   const isWebSearch =
@@ -398,7 +400,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
     activeIntent === "show_images" ||
     state === ("searching" as any);
 
-  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
   const themeAccent = isDark ? (theme.accent || "#38bdf8") : (theme.primary || "#0284c7");
 
   let orbColor = isDark ? (ORB_COLORS_DARK[state] || themeAccent) : (ORB_COLORS_LIGHT[state] || themeAccent);
@@ -495,10 +497,11 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
       tiltSmoothRef.current.x += (tiltTargetRef.current.x - tiltSmoothRef.current.x) * tiltAlpha;
       tiltSmoothRef.current.y += (tiltTargetRef.current.y - tiltSmoothRef.current.y) * tiltAlpha;
 
-      // Organic subtle breathing cycle
+      // Organic subtle breathing cycle + gentle focus response when prompt dock is hovered/focused
+      const focusBoost = isPromptFocused && state === "idle" ? 0.032 : 0;
       const breathing = Math.sin(now / 1200) * 0.018;
-      const scale = 1.0 + audioSmoothRef.current * 0.13 + breathing;
-      const glowScale = 1.0 + audioSmoothRef.current * 0.24 + breathing * 1.6;
+      const scale = 1.0 + audioSmoothRef.current * 0.13 + breathing + focusBoost;
+      const glowScale = 1.0 + audioSmoothRef.current * 0.24 + breathing * 1.6 + focusBoost * 2.2;
       const tx = tiltSmoothRef.current.x;
       const ty = tiltSmoothRef.current.y;
 
@@ -512,7 +515,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
     };
     raf = requestAnimationFrame(updateVisuals);
     return () => cancelAnimationFrame(raf);
-  }, [state, isPaused, compact]);
+  }, [state, isPaused, compact, isPromptFocused]);
 
   const ariaLabel =
     isWebSearch && (state === "processing" || state === "working")
@@ -541,7 +544,14 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
           background: isDark
             ? `radial-gradient(circle, ${orbColor}4d 0%, ${orbColor}26 24%, ${orbColor}0d 48%, transparent 70%)`
             : `radial-gradient(circle, ${orbColor}36 0%, ${orbColor}18 26%, ${orbColor}06 50%, transparent 70%)`,
-          opacity: state === "listening" ? 1.0 : state === "processing" || state === "working" ? 0.92 : 0.85,
+          opacity:
+            state === "listening"
+              ? 1.0
+              : state === "processing" || state === "working"
+                ? 0.92
+                : isPromptFocused
+                  ? 0.95
+                  : 0.78,
         }}
       />
 
@@ -590,6 +600,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
   prev.thinkingOrbStyle === next.thinkingOrbStyle &&
   prev.webSearchOrbStyle === next.webSearchOrbStyle &&
   prev.activeIntent === next.activeIntent &&
+  prev.isPromptFocused === next.isPromptFocused &&
   prev.onClick === next.onClick
 );
 

@@ -299,13 +299,13 @@ export const IntentBridgeHUD: React.FC<IntentBridgeHUDProps> = ({
   params,
   prompt,
   isDark,
-  colorTheme = "violet",
+  colorTheme = "beams",
   statusText,
   isCompleted = false,
   status,
   onDismiss,
 }) => {
-  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.violet;
+  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
   const phase = resolveExecutionPhase(isCompleted, status, statusText);
 
   // Derive label & parameter chip dynamically from backend metadata and params

@@ -29,6 +29,7 @@ interface VoiceControlsProps {
   onSetListening: (listening: boolean) => void;
   onAudioLevelChange?: (level: number) => void;
   onTranscriptChange?: (text: string) => void;
+  onPromptFocusChange?: (engaged: boolean) => void;
   isDark: boolean;
   colorTheme?: ColorTheme;
   disabled?: boolean;
@@ -84,6 +85,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
     onSetListening,
     onAudioLevelChange,
     onTranscriptChange,
+    onPromptFocusChange,
     isDark,
     colorTheme = "beams",
     disabled = false,
@@ -99,9 +101,14 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
     const [attachment, setAttachment] = useState<AttachmentItem | null>(null);
     const [isMenuOpen, setIsMenuOpen] = useState(false);
     const [isDraggingOver, setIsDraggingOver] = useState(false);
+    const dockFocusedRef = useRef(false);
+    const dockHoveredRef = useRef(false);
+    const emitPromptEngaged = useCallback(() => {
+      onPromptFocusChange?.(dockFocusedRef.current || dockHoveredRef.current);
+    }, [onPromptFocusChange]);
 
     const theme =
-      COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+      COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
 
     const liveTranscriptRef = useRef("");
     const micAuraRef = useRef<HTMLSpanElement | null>(null);
@@ -823,8 +830,8 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
                     ? "bg-rose-950/75 border-rose-500/35 text-rose-100"
                     : "bg-rose-50/95 border-rose-200 text-rose-900"
                   : isDark
-                    ? "bg-slate-900/85 border-white/15 text-slate-100"
-                    : "bg-white/95 border-black/10 text-slate-800"
+                    ? "bg-[var(--surface-elevated)] border-white/[0.08] text-zinc-100"
+                    : "bg-white/95 border-black/10 text-zinc-800"
               }`}
             >
               <div className="flex items-center space-x-2.5 min-w-0 flex-1">
@@ -959,8 +966,17 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
             placeholder={
               attachment
                 ? `Ask about ${attachment.filename}...`
-                : "Ask anything or search (Ctrl+K)"
+                : "Ask anything or search..."
             }
+            shortcutHint="Ctrl+K"
+            onDockHoverChange={(hovered) => {
+              dockHoveredRef.current = hovered;
+              emitPromptEngaged();
+            }}
+            onFocusStateChange={(focused) => {
+              dockFocusedRef.current = focused;
+              emitPromptEngaged();
+            }}
             isLoading={isSearching}
             loadingText={
               isTranscribing
@@ -1003,10 +1019,10 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
                               "image/*,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg,.ico"
                             );
                           }}
-                          className={`w-9 h-9 rounded-full flex items-center justify-center transition-transform duration-150 hover:scale-110 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-pointer border shadow-lg ${
+                          className={`w-9 h-9 rounded-full flex items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-[0.96] focus:outline-none focus-visible:ring-2 cursor-pointer border shadow-lg ${
                             isDark
-                              ? "border-sky-500/40 bg-slate-900/95 text-sky-400 hover:bg-sky-500/20 hover:text-sky-300 hover:border-sky-400"
-                              : "border-sky-500/30 bg-white text-sky-600 hover:bg-sky-50"
+                              ? "border-white/[0.1] bg-[var(--surface-control)] text-sky-400 hover:bg-white/[0.08]"
+                              : "border-black/[0.08] bg-white text-sky-600 hover:bg-sky-50"
                           }`}
                           title="Attach Image or Photo"
                           aria-label="Attach Image"
@@ -1042,10 +1058,10 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
                               ".pdf,.docx,.doc,.txt,.csv,.md,.json,.py,.js,.ts,.tsx,.html,.css,.yaml,.yml,.xml,.sql,.xlsx,.xls,.pptx,.rtf,.odt"
                             );
                           }}
-                          className={`w-9 h-9 rounded-full flex items-center justify-center transition-transform duration-150 hover:scale-110 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 cursor-pointer border shadow-lg ${
+                          className={`w-9 h-9 rounded-full flex items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-[0.96] focus:outline-none focus-visible:ring-2 cursor-pointer border shadow-lg ${
                             isDark
-                              ? "border-rose-500/40 bg-slate-900/95 text-rose-400 hover:bg-rose-500/20 hover:text-rose-300 hover:border-rose-400"
-                              : "border-rose-500/30 bg-white text-rose-600 hover:bg-rose-50"
+                              ? "border-white/[0.1] bg-[var(--surface-control)] text-rose-400 hover:bg-white/[0.08]"
+                              : "border-black/[0.08] bg-white text-rose-600 hover:bg-rose-50"
                           }`}
                           title="Attach Document or PDF"
                           aria-label="Attach Document"
@@ -1079,10 +1095,10 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
                             sfx.playClick?.();
                             openFileDialog("*/*");
                           }}
-                          className={`w-9 h-9 rounded-full flex items-center justify-center transition-transform duration-150 hover:scale-110 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 cursor-pointer border shadow-lg ${
+                          className={`w-9 h-9 rounded-full flex items-center justify-center transition-transform duration-150 hover:scale-105 active:scale-[0.96] focus:outline-none focus-visible:ring-2 cursor-pointer border shadow-lg ${
                             isDark
-                              ? "border-violet-500/40 bg-slate-900/95 text-violet-400 hover:bg-violet-500/20 hover:text-violet-300 hover:border-violet-400"
-                              : "border-violet-500/30 bg-white text-violet-600 hover:bg-violet-50"
+                              ? "border-white/[0.1] bg-[var(--surface-control)] text-zinc-300 hover:bg-white/[0.08] hover:text-white"
+                              : "border-black/[0.08] bg-white text-zinc-700 hover:bg-zinc-100"
                           }`}
                           title="Browse All Files"
                           aria-label="Browse All Files"
@@ -1104,18 +1120,19 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
                     setIsMenuOpen((open) => !open);
                   }}
                   disabled={disabled || isListening || isTranscribing}
-                  className={`relative z-10 w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all duration-200 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 cursor-pointer border ${
+                  className={`relative z-10 w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all duration-150 active:scale-[0.96] focus:outline-none cursor-pointer border ${
                     isMenuOpen
-                      ? "border-transparent text-white shadow-lg"
+                      ? "text-white"
                       : isDark
-                        ? "bg-white/[0.06] border-white/[0.1] text-slate-300 hover:text-white hover:bg-white/[0.12]"
-                        : "bg-slate-100/80 border-slate-200/80 text-slate-600 hover:text-slate-900 hover:bg-slate-200/70"
+                        ? "bg-white/[0.04] border-white/[0.07] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.09]"
+                        : "bg-black/[0.04] border-black/[0.06] text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.08]"
                   }`}
                   style={
                     isMenuOpen
                       ? {
-                          background: theme.gradient,
-                          boxShadow: `0 0 16px ${theme.glow}`,
+                          backgroundColor: "var(--accent-soft)",
+                          borderColor: "var(--accent-border)",
+                          color: "var(--accent)",
                         }
                       : undefined
                   }
@@ -1167,12 +1184,12 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
                     aria-label={
                       isListening ? "Stop listening" : "Start voice listening"
                     }
-                    className={`relative w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-colors duration-200 flex items-center justify-center active:scale-95 z-10 overflow-hidden border cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 ${
+                    className={`relative w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-150 flex items-center justify-center active:scale-[0.96] z-10 overflow-hidden border cursor-pointer focus:outline-none ${
                       isListening
                         ? "text-white shadow-lg border-transparent"
                         : isDark
-                          ? "bg-white/[0.06] border-white/[0.1] text-slate-200 hover:text-white hover:bg-white/[0.12]"
-                          : "bg-slate-100/80 border-slate-200/80 text-slate-700 hover:text-slate-900 hover:bg-slate-200/70"
+                          ? "bg-white/[0.04] border-white/[0.07] text-zinc-300 hover:text-white hover:bg-white/[0.09]"
+                          : "bg-black/[0.04] border-black/[0.06] text-zinc-700 hover:text-zinc-950 hover:bg-black/[0.08]"
                     }`}
                     style={
                       isListening
@@ -1201,23 +1218,30 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
                 </div>
 
                 {/* Submit Button */}
-                <button
+                <motion.button
                   id="send-command-button"
                   type="submit"
                   disabled={!canSubmit}
                   aria-label="Send message"
-                  className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-all duration-200 active:scale-95 flex items-center justify-center shrink-0 border focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                  animate={
                     canSubmit
-                      ? "border-transparent text-white shadow-md cursor-pointer hover:brightness-110"
+                      ? { scale: 1, opacity: 1 }
+                      : { scale: 0.94, opacity: 0.65 }
+                  }
+                  whileTap={canSubmit && !prefersReducedMotion ? { scale: 0.92 } : undefined}
+                  transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                  className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full transition-[background-color,border-color,color,box-shadow] duration-150 flex items-center justify-center shrink-0 border focus:outline-none ${
+                    canSubmit
+                      ? "border-transparent text-white cursor-pointer hover:brightness-110"
                       : isDark
-                        ? "bg-white/[0.04] border-white/[0.08] text-slate-500 cursor-not-allowed"
-                        : "bg-slate-100/60 border-slate-200/70 text-slate-400 cursor-not-allowed"
+                        ? "bg-white/[0.03] border-white/[0.06] text-zinc-600 cursor-not-allowed"
+                        : "bg-black/[0.03] border-black/[0.06] text-zinc-400 cursor-not-allowed"
                   }`}
                   style={
                     canSubmit
                       ? {
-                          background: theme.gradient,
-                          boxShadow: `0 4px 14px ${theme.glow}, inset 0 1px 1px rgba(255,255,255,0.35)`,
+                          backgroundColor: "var(--accent-primary)",
+                          boxShadow: "0 2px 12px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.22)",
                         }
                       : undefined
                   }
@@ -1230,7 +1254,7 @@ export const VoiceControls: React.FC<VoiceControlsProps> = React.memo(
                   }
                 >
                   <ArrowUp className="w-4 h-4" strokeWidth={2.25} />
-                </button>
+                </motion.button>
               </div>
             }
           />

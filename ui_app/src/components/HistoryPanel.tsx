@@ -30,7 +30,7 @@ import {
   Utensils,
   MapPin,
   Calendar,
-  Sparkles,
+  ArrowUpRight,
   X,
   Pin,
   Sun,
@@ -41,6 +41,7 @@ import {
 import { HistoryEntry, ColorTheme } from "../types";
 import { COLOR_THEMES } from "../data/presets";
 import { sfx } from "../utils/audio";
+import { MOTION_DURATION, MOTION_EASE, staggerDelay } from "../utils/motionConfig";
 import { renderInlineFormatting, splitMarkdownLines } from "./KineticText";
 
 /* -------------------------------------------------------------------------- */
@@ -158,7 +159,7 @@ function getIntentIcon(intent: string | undefined, accent: string) {
     clean.includes("hardware")
   )
     return <Cpu className="w-3.5 h-3.5 text-amber-400" />;
-  return <Sparkles className="w-3.5 h-3.5" style={{ color: accent }} />;
+  return <MessageSquare className="w-3.5 h-3.5" style={{ color: accent }} />;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -184,8 +185,8 @@ function renderHistoryMarkdown(
               key={`code-${pIdx}`}
               className={`rounded-lg p-2 font-mono text-[10.5px] overflow-x-auto border ${
                 isDark
-                  ? "bg-black/45 border-white/10 text-slate-200"
-                  : "bg-slate-900 border-slate-800 text-slate-100"
+                  ? "bg-black/45 border-white/[0.08] text-zinc-200"
+                  : "bg-zinc-900 border-zinc-800 text-zinc-100"
               }`}
             >
               <code>{inner}</code>
@@ -824,10 +825,14 @@ const HistoryListItem: React.FC<HistoryListItemProps> = React.memo(
                         sfx.playClick?.();
                         onSelect(item);
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-white transition-transform text-[10.5px] font-semibold shadow-sm cursor-pointer active:scale-95 hover:brightness-110"
-                      style={{ background: gradient }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border transition-all text-[10.5px] font-medium cursor-pointer active:scale-[0.96] hover:brightness-110"
+                      style={{
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--accent-border)",
+                        color: "var(--accent)",
+                      }}
                     >
-                      <Sparkles className="w-3 h-3" />
+                      <ArrowUpRight className="w-3 h-3" />
                       <span>Open</span>
                     </button>
 
@@ -926,7 +931,7 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
   onSelectHistoryEntry,
   onClearHistory,
   isDark,
-  colorTheme = "violet",
+  colorTheme = "beams",
 }) => {
   const prefersReducedMotion = useReducedMotion();
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -947,7 +952,7 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
 
   const dropdownRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams || COLOR_THEMES.violet;
+  const theme = COLOR_THEMES[colorTheme] || COLOR_THEMES.beams;
   const primary = theme.primary || "#8b5cf6";
   const accent = theme.accent || primary;
 
@@ -1096,15 +1101,15 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
     <AnimatePresence>
       {isOpen && (
         <>
-          {/* Mobile tap-away scrim */}
+          {/* Subtle backdrop scrim (click outside to close) */}
           <motion.div
             key="history-scrim"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
+            transition={{ duration: MOTION_DURATION.view, ease: MOTION_EASE.snappy }}
             onClick={onClose}
-            className="sm:hidden absolute inset-0 z-30 bg-black/45 backdrop-blur-xs"
+            className="absolute inset-0 z-30 bg-black/35 sm:bg-black/20 backdrop-blur-[2px]"
             aria-hidden="true"
           />
 
@@ -1112,47 +1117,43 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
             key="history-drawer"
             id="voice-history-sidebar"
             aria-label="Activity History"
-            initial={{ x: "-100%" }}
-            animate={{ x: 0 }}
-            exit={{ x: "-100%" }}
+            initial={{ x: -24, opacity: 0 }}
+            animate={{ x: 0, opacity: 1 }}
+            exit={{ x: -20, opacity: 0 }}
             transition={
               prefersReducedMotion
-                ? { duration: 0.12 }
-                : { type: "spring", stiffness: 390, damping: 36, mass: 0.85 }
+                ? { duration: 0.1 }
+                : { duration: MOTION_DURATION.view, ease: MOTION_EASE.snappy }
             }
-            className={`absolute top-0 left-0 bottom-0 z-40 w-[86vw] max-w-88 sm:w-96 flex flex-col border-r shadow-2xl antialiased backdrop-blur-xl ${
-              isDark ? "text-slate-100" : "text-slate-900"
+            className={`absolute top-0 left-0 bottom-0 z-40 w-[86vw] max-w-88 sm:w-96 flex flex-col border-r shadow-2xl antialiased ${
+              isDark ? "text-zinc-100" : "text-zinc-900"
             }`}
             style={{
-              background: isDark
-                ? `radial-gradient(ellipse 130% 65% at 0% 0%, ${withAlpha(primary, 0.15)} 0%, rgba(10, 10, 18, 0.96) 62%)`
-                : `radial-gradient(ellipse 130% 65% at 0% 0%, ${withAlpha(primary, 0.08)} 0%, rgba(255, 255, 255, 0.97) 62%)`,
-              borderColor: isDark
-                ? withAlpha(primary, 0.2)
-                : withAlpha(primary, 0.14),
+              backgroundColor: "var(--surface-elevated)",
+              borderColor: "var(--border-subtle)",
+              boxShadow: "var(--shadow-elevated)",
             }}
           >
             {/* Header */}
             <div
               className="flex items-center justify-between px-4 py-3.5 border-b"
               style={{
-                borderColor: isDark
-                  ? withAlpha(primary, 0.16)
-                  : withAlpha(primary, 0.12),
+                borderColor: "var(--border-subtle)",
               }}
             >
               <div className="flex items-center space-x-2.5 min-w-0">
                 <div
-                  className="p-1.5 rounded-xl text-white shadow-md shrink-0"
+                  className="p-1.5 rounded-lg border shrink-0"
                   style={{
-                    background: theme.gradient,
-                    boxShadow: `0 4px 14px -3px ${withAlpha(primary, 0.55)}`,
+                    backgroundColor: "var(--surface-control)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--accent)",
                   }}
                 >
-                  <HistoryIcon className="w-4 h-4" />
+                  <HistoryIcon className="w-4 h-4" strokeWidth={1.75} />
                 </div>
                 <div className="min-w-0">
-                  <h2 className="text-xs font-semibold tracking-wide uppercase">
+                  <h2 className="text-xs font-semibold tracking-tight">
                     Activity History
                   </h2>
                   <p className="text-[10.5px] opacity-55 tabular-nums">
@@ -1195,21 +1196,17 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
               <div
                 className="p-3 pb-2.5 border-b space-y-2"
                 style={{
-                  borderColor: isDark
-                    ? withAlpha(primary, 0.16)
-                    : withAlpha(primary, 0.12),
+                  borderColor: "var(--border-subtle)",
                 }}
               >
                 <div
-                  className={`flex items-center space-x-2 px-3 py-1.5 rounded-xl text-xs border transition-colors ${
+                  className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg text-xs border transition-colors ${
                     isDark
-                      ? "bg-white/[0.05] text-white focus-within:bg-white/[0.08]"
-                      : "bg-slate-100/80 text-slate-900 focus-within:bg-white"
+                      ? "bg-[var(--surface-control)] text-zinc-100"
+                      : "bg-[var(--surface-control)] text-zinc-900"
                   }`}
                   style={{
-                    borderColor: isDark
-                      ? withAlpha(primary, 0.22)
-                      : withAlpha(primary, 0.18),
+                    borderColor: "var(--border-subtle)",
                   }}
                 >
                   <Search className="w-3.5 h-3.5 opacity-45 shrink-0" />
@@ -1292,15 +1289,14 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
                               : { opacity: 0, y: -6, scale: 0.97 }
                           }
                           transition={{ duration: 0.14, ease: "easeOut" }}
-                          className={`absolute left-0 right-0 top-full mt-1.5 z-50 rounded-xl p-1.5 shadow-2xl border backdrop-blur-xl max-h-56 overflow-y-auto ${
+                          className={`absolute left-0 right-0 top-full mt-1.5 z-50 rounded-xl p-1.5 shadow-2xl border max-h-56 overflow-y-auto ${
                             isDark
-                              ? "bg-[#11111e]/98 text-slate-200 shadow-black/80 ring-1 ring-white/10"
-                              : "bg-white/98 text-slate-800 shadow-slate-400/35 ring-1 ring-black/5"
+                              ? "text-zinc-200 shadow-black/70"
+                              : "text-zinc-800 shadow-black/15"
                           }`}
                           style={{
-                            borderColor: isDark
-                              ? withAlpha(primary, 0.28)
-                              : withAlpha(primary, 0.2),
+                            backgroundColor: "var(--surface-control)",
+                            borderColor: "var(--border-strong)",
                           }}
                         >
                           {["all", ...intentOptions].map((intent) => {
@@ -1357,91 +1353,117 @@ const HistoryPanelComponent: React.FC<HistoryPanelProps> = ({
 
             {/* Grouped Scrollable History List */}
             <div className="flex-1 overflow-y-auto p-3 space-y-4 no-scrollbar">
-              {groupedHistory.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3 opacity-65">
-                  <div
-                    className={`p-3.5 rounded-2xl border ${
-                      isDark
-                        ? "bg-white/[0.04] border-white/[0.08]"
-                        : "bg-slate-100 border-slate-200"
-                    }`}
+              <AnimatePresence mode="wait" initial={false}>
+                {groupedHistory.length === 0 ? (
+                  <motion.div
+                    key="history-empty-state"
+                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 8, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.98 }}
+                    transition={{ duration: MOTION_DURATION.control, ease: MOTION_EASE.snappy }}
+                    className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3 opacity-65"
                   >
-                    <Clock className="w-6 h-6" style={{ color: accent }} />
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold">No commands found</p>
-                    <p className="text-[11px] opacity-70 mt-1 max-w-[215px]">
-                      {isFiltered
-                        ? "No past entries match your search or filter."
-                        : "Speak or type a command to start building your activity log."}
-                    </p>
-                  </div>
-                  {isFiltered && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSearchQuery("");
-                        setIntentFilter("all");
-                      }}
-                      className="text-[11px] font-semibold underline underline-offset-2 cursor-pointer"
-                      style={{ color: accent }}
+                    <div
+                      className={`p-3.5 rounded-2xl border ${
+                        isDark
+                          ? "bg-white/[0.04] border-white/[0.08]"
+                          : "bg-slate-100 border-slate-200"
+                      }`}
                     >
-                      Reset filters
-                    </button>
-                  )}
-                </div>
-              ) : (
-                groupedHistory.map((group) => (
-                  <div key={group.label} className="space-y-2">
-                    <div className="flex items-center gap-2 px-1">
-                      <span
-                        className={`text-[10px] font-semibold uppercase tracking-wider ${
-                          group.label === "Pinned"
-                            ? "text-amber-400"
-                            : isDark
-                              ? "text-slate-400"
-                              : "text-slate-500"
-                        }`}
+                      <Clock className="w-6 h-6" style={{ color: accent }} />
+                    </div>
+                    <div>
+                      <p className="text-xs font-semibold">No commands found</p>
+                      <p className="text-[11px] opacity-70 mt-1 max-w-[215px]">
+                        {isFiltered
+                          ? "No past entries match your search or filter."
+                          : "Speak or type a command to start building your activity log."}
+                      </p>
+                    </div>
+                    {isFiltered && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery("");
+                          setIntentFilter("all");
+                        }}
+                        className="text-[11px] font-semibold underline underline-offset-2 cursor-pointer"
+                        style={{ color: accent }}
                       >
-                        {group.label}
-                      </span>
-                      <div
-                        className={`h-px flex-1 ${
-                          isDark ? "bg-white/[0.07]" : "bg-slate-200/80"
-                        }`}
-                      />
-                    </div>
+                        Reset filters
+                      </button>
+                    )}
+                  </motion.div>
+                ) : (
+                  <motion.div
+                    key="history-populated-list"
+                    initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+                    transition={{ duration: MOTION_DURATION.control, ease: MOTION_EASE.snappy }}
+                    className="space-y-4"
+                  >
+                    {groupedHistory.map((group) => (
+                      <div key={group.label} className="space-y-2">
+                        <div className="flex items-center gap-2 px-1">
+                          <span
+                            className={`text-[10px] font-semibold uppercase tracking-wider ${
+                              group.label === "Pinned"
+                                ? "text-amber-400"
+                                : isDark
+                                  ? "text-slate-400"
+                                  : "text-slate-500"
+                            }`}
+                          >
+                            {group.label}
+                          </span>
+                          <div
+                            className={`h-px flex-1 ${
+                              isDark ? "bg-white/[0.07]" : "bg-slate-200/80"
+                            }`}
+                          />
+                        </div>
 
-                    <div className="space-y-2">
-                      {group.items.map((item) => (
-                        <HistoryListItem
-                          key={item.id}
-                          item={item}
-                          isExpanded={expandedId === item.id}
-                          isPinned={pinnedIds.has(item.id)}
-                          isDark={isDark}
-                          primary={primary}
-                          accent={accent}
-                          gradient={theme.gradient}
-                          onToggleExpand={toggleExpand}
-                          onTogglePin={togglePin}
-                          onSelect={onSelectHistoryEntry}
-                          onReRun={onReRunCommand}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                ))
-              )}
+                        <div className="space-y-2">
+                          {group.items.map((item, idx) => (
+                            <motion.div
+                              key={item.id}
+                              initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={{
+                                duration: MOTION_DURATION.control,
+                                ease: MOTION_EASE.snappy,
+                                delay: prefersReducedMotion ? 0 : staggerDelay(idx, 0.025, 0.16),
+                              }}
+                            >
+                              <HistoryListItem
+                                item={item}
+                                isExpanded={expandedId === item.id}
+                                isPinned={pinnedIds.has(item.id)}
+                                isDark={isDark}
+                                primary={primary}
+                                accent={accent}
+                                gradient={theme.gradient}
+                                onToggleExpand={toggleExpand}
+                                onTogglePin={togglePin}
+                                onSelect={onSelectHistoryEntry}
+                                onReRun={onReRunCommand}
+                              />
+                            </motion.div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
 
             {/* Footer */}
             <div
               className="px-4 py-2.5 border-t flex items-center justify-between text-[10px] opacity-50"
               style={{
-                borderColor: isDark
-                  ? withAlpha(primary, 0.16)
-                  : withAlpha(primary, 0.12),
+                borderColor: "var(--border-subtle)",
               }}
             >
               <span>Synced with Amigo Memory</span>

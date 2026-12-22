@@ -102,8 +102,8 @@ const InlineSwitch: React.FC<{
 ));
 
 export const BackendSettingsModal: React.FC<BackendSettingsModalProps> = React.memo(
-  ({ isOpen, onClose, config, onSaveConfig, isDark, colorTheme = "violet" }) => {
-    const theme = useMemo(() => COLOR_THEMES[colorTheme] || COLOR_THEMES.violet, [colorTheme]);
+  ({ isOpen, onClose, config, onSaveConfig, isDark, colorTheme = "beams" }) => {
+    const theme = useMemo(() => COLOR_THEMES[colorTheme] || COLOR_THEMES.beams, [colorTheme]);
 
     const [endpointUrl, setEndpointUrl] = useState(config.endpointUrl || "");
     const [actionWebhookUrl, setActionWebhookUrl] = useState(config.actionWebhookUrl || "");
@@ -515,13 +515,13 @@ export const BackendSettingsModal: React.FC<BackendSettingsModalProps> = React.m
                       if (testResult) setTestResult(null);
                     }}
                     className={`w-full px-3 py-2.5 rounded-xl border text-xs font-medium focus:outline-none transition-colors ${
-                      isDark ? "bg-[#181829] border-white/10 text-white" : "bg-slate-50 border-black/10 text-slate-900"
+                      isDark ? "bg-[var(--surface-control)] border-white/[0.08] text-zinc-100" : "bg-zinc-50 border-black/10 text-zinc-900"
                     }`}
                   >
-                    <option value="amigo-speech" className={isDark ? "bg-[#181829] text-white" : "bg-white text-slate-900"}>
+                    <option value="amigo-speech" className={isDark ? "bg-[#161619] text-zinc-100" : "bg-white text-zinc-900"}>
                       Amigo Local Audio STT
                     </option>
-                    <option value="web-speech" className={isDark ? "bg-[#181829] text-white" : "bg-white text-slate-900"}>
+                    <option value="web-speech" className={isDark ? "bg-[#161619] text-zinc-100" : "bg-white text-zinc-900"}>
                       Browser Web Speech API
                     </option>
                   </select>

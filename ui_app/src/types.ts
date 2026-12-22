@@ -17,7 +17,7 @@ export type AssistantState =
   | "completed" // Final result card / dispatch summary
   | "generated_content"; // Showing generated content panel for review
 
-export type ColorTheme = "beams" | "violet" | "cobalt" | "emerald" | "sunset" | "cyan" | "weather" | "noir";
+export type ColorTheme = "beams" | "cobalt" | "emerald" | "sunset" | "cyan" | "weather" | "noir";
 
 export type ViewMode = "assistant" | "chat";
 

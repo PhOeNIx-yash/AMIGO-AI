@@ -1,14 +1,14 @@
 {
-  "last_weather_check": 1797866811.2278914,
-  "last_calendar_check": 1797866811.2278914,
-  "last_system_check": 1797867237.0074959,
+  "last_weather_check": 1797925473.755304,
+  "last_calendar_check": 1797926387.9557061,
+  "last_system_check": 1797926753.9720151,
   "last_notification_time": 1796828016.3796504,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797866379.406119,
-  "active_window_start": 1797867115.1516168,
-  "current_window_title": "Meta-Prompt for LLMs - Google Gemini and 2 more pages - Personal - Microsoft\u200b Edge",
-  "current_app_name": "msedge",
+  "last_hour_reset": 1797925473.755304,
+  "active_window_start": 1797926753.9720542,
+  "current_window_title": "Task Manager",
+  "current_app_name": "taskmgr",
   "recent_suggestions": [],
   "learned_patterns": {},
   "user_routines": {
@@ -302,10 +302,12 @@
         "chat": 1,
         "find_file": 1,
         "document_qa": 2,
-        "stop_speaking": 2
+        "stop_speaking": 6,
+        "browser": 2,
+        "media": 1
       },
-      "count": 7,
-      "common_action": "document_qa"
+      "count": 14,
+      "common_action": "stop_speaking"
     },
     "1_14": {
       "actions": {
