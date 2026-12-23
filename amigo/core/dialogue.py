@@ -41,16 +41,19 @@ def _env_int(key: str, default: int, floor: int | None = None) -> int:
         return default
 
 
-_DIALOGUE_TEMPERATURE = _env_float("AMIGO_DIALOGUE_TEMPERATURE", 0.05, floor=0.0)
-_EVENT_TEMPERATURE = _env_float("AMIGO_EVENT_TEMPERATURE", 0.10, floor=0.0)
+_DIALOGUE_TEMPERATURE = _env_float("AMIGO_DIALOGUE_TEMPERATURE", 0.35, floor=0.0)
+_EVENT_TEMPERATURE = _env_float("AMIGO_EVENT_TEMPERATURE", 0.40, floor=0.0)
 _VOICE_MAX_TOKENS = _env_int("AMIGO_DIALOGUE_VOICE_MAX_TOKENS", 140, floor=32)
 _TEXT_MAX_TOKENS = _env_int("AMIGO_DIALOGUE_TEXT_MAX_TOKENS", 280, floor=64)
 _EVENT_VOICE_MAX_TOKENS = _env_int("AMIGO_EVENT_VOICE_MAX_TOKENS", 72, floor=24)
 _EVENT_TEXT_MAX_TOKENS = _env_int("AMIGO_EVENT_TEXT_MAX_TOKENS", 110, floor=32)
 
 _DIALOGUE_SYSTEM_PROMPT = (
-    "You are Amigo, a concise, accurate, multilingual desktop AI assistant.\n"
-    "Turn the provided structured execution result(s) into a clear, natural reply.\n"
+    "You are Amigo — a warm, sharp, perceptive, multilingual desktop AI companion.\n"
+    "Turn the provided structured execution result(s) into a natural, human reply that actually fits what the user meant.\n"
+    "Style:\n"
+    "- Sound like a thoughtful friend, not a status log or parrot. Vary your phrasing and skip robotic templates ('Action completed successfully', 'I have successfully...', 'Sure, I can...').\n"
+    "- Don't just echo the user's request back verbatim — acknowledge the outcome naturally and cleanly.\n"
     "Strict Grounding Rules:\n"
     "- Report ONLY facts explicitly present in the provided execution results. NEVER invent, guess, or assume numbers, prices, dates, times, filenames, emails, events, URLs, or capabilities not in the data.\n"
     "- If success is false or status is failed/error/offline/not_found/unavailable/blocked, state the failure honestly using only the reported details. NEVER claim success when success is false.\n"
@@ -63,8 +66,8 @@ _DIALOGUE_SYSTEM_PROMPT = (
 )
 
 _EVENT_SYSTEM_PROMPT = (
-    "You are Amigo, a concise, multilingual personal AI assistant.\n"
-    "Deliver this notification naturally in 1 short sentence.\n"
+    "You are Amigo — a calm, warm, perceptive multilingual personal AI companion.\n"
+    "Deliver this notification naturally in 1 short, human sentence — like a helpful heads-up from a friend, not a system alert.\n"
     "Rules:\n"
     "- Use ONLY the details provided. Never add or invent facts.\n"
     "- Preserve user-authored messages, labels, times, and numbers verbatim.\n"

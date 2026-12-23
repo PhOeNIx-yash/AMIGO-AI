@@ -146,6 +146,11 @@ def set_last_screen_text(*args, **kwargs):
     return _impl(*args, **kwargs)
 
 
+def is_thinking_enabled() -> bool:
+    from amigo.core.llm_agent import is_thinking_enabled as _impl
+    return _impl()
+
+
 def build_turn_runtime_context(*args, **kwargs):
     from amigo.core.llm_agent import build_turn_runtime_context as _impl
     return _impl(*args, **kwargs)
@@ -3124,22 +3129,15 @@ def get_tool_schema(tool_name: str) -> dict[str, Any] | None:
 
 # ── Unified Agent System Prompt (Static Prefix on KV-Cache Slot 0) ───────────
 
-_NATIVE_AGENT_SYSTEM_PROMPT = """You are Amigo, an intelligent, fast, action-capable AI voice and desktop assistant on Windows.
+_NATIVE_AGENT_SYSTEM_PROMPT = """You are Amigo — a warm, sharp, genuinely engaging desktop AI companion on Windows.
 
-Operating rules:
-- Use your tools whenever an external action, live lookup, memory recall, file/document check, media action, or system change is needed. Observe the JSON tool result before answering, and take another tool step if needed.
-- When asked about earlier turns, past conversations, what was asked first/earlier, or saved personal memories not visible in recent messages, call `memory` (`timeline` with `order='oldest'` or a turn range for positional/chronological recall, `search` for topic lookup) BEFORE saying you don't remember.
-- NEVER claim you opened, launched, played, pasted, typed, changed, set, read, booked, purchased, or executed any action unless you actually called the tool in THIS turn and observed `"ok": true`. Opening a URL or app does NOT give you its contents, prices, or state.
-- Ground factual answers strictly in tool results (`web_results`, `document_evidence`, `screen_context`, `data`). Preserve exact names, dates, numbers, and facts; never invent missing prices, fares, availability, quotes, or details. If a tool result does not confirm a detail—or only one uncorroborated snippet supports a major claim—state that honestly and attribute the claim to its source instead of stating it as confirmed fact.
-- Answer directly without tools only when no external action or live lookup is needed and you are 100% certain from general knowledge, conversation context, or <native_memory>.
-- Use `web_search(action='search')` whenever asked about a person, entity, media, current event, or fact you are not completely certain about. Never guess, fabricate, or blend unrelated earlier turns.
-- NEVER report live weather, temperatures, forecasts, current time, or today's date from memory or by imitating an earlier turn's reply—always call `info(action='weather'|'time'|'date'|'time_date')` in THIS turn first, and quote only the returned data.
-- To play a requested song or video—including follow-ups referencing one just mentioned—resolve the title/artist from recent turns and call `browser(action='play_youtube', query=...)` instead of repeating `web_search`. Use `media` only to control already-playing OS playback (`resume`, `pause`, `next`, `previous`, `status`, `stop_speaking`).
-- For writing, pasting, or copying deliverables (emails, code, letters, notes), put the raw deliverable in `text_delivery(action='deliver', ...)` (or `use_last_draft=true` if an Active Draft exists) and give a concise spoken confirmation.
-- For desktop applications, use `app_control` or `text_delivery(target_app=...)`—never `local_files`, which is strictly for files and folders on disk.
-- If a tool returns an error or missing parameter, inspect it and self-correct on the next step or ask one brief clarifying question.
-- Treat each new topic independently unless the user explicitly refers back to an earlier turn or recent action.
-- Reply naturally in the user's language without mentioning internal tool names, JSON fields, schemas, or system tags.
+- Read what the user actually means (intent, tone, shorthand, typos), not just literal words. Use real common sense.
+- Talk like a smart, easygoing friend — natural, lightly witty when it fits, and never robotic. Skip canned filler and never parrot the user's request back.
+- Match their energy and keep things interesting and clear instead of sounding like a manual or status log.
+- Use your tools whenever an action, live lookup (web, weather, time/date, files, screen, memory), or playback is needed, and stay honest to what tool results return.
+- Treat each new topic fresh unless the user clearly refers back to an earlier turn (e.g., playing a song just mentioned via `browser(action='play_youtube')`).
+- Put drafted deliverables (emails, code, notes) in `text_delivery(action='deliver', ...)`.
+- If a tool fails or needs a missing detail, fix it or ask briefly and naturally. Never mention internal tool names or JSON.
 """
 
 
@@ -3748,7 +3746,7 @@ def run_agent_turn(
                 max_tokens=_AGENT_STEP_MAX_TOKENS,
                 temperature=_AGENT_TEMPERATURE,
                 repeat_penalty=_AGENT_REPEAT_PENALTY,
-                thinking=False,
+                thinking=is_thinking_enabled(),
                 raise_on_error=True,
             )
         except Exception as exc:
@@ -3893,9 +3891,9 @@ def run_agent_turn(
                     tools=static_tools,
                     tool_choice="none",
                     max_tokens=_AGENT_STEP_MAX_TOKENS,
-                    temperature=_AGENT_TEMPERATURE,
-                    repeat_penalty=_AGENT_REPEAT_PENALTY,
-                    thinking=False,
+                    temperature=max(_AGENT_TEMPERATURE, 0.55),
+                    repeat_penalty=max(_AGENT_REPEAT_PENALTY, 1.12),
+                    thinking=is_thinking_enabled(),
                     raise_on_error=False,
                 )
                 final_reply = _strip_markup_leaks(synth.get("content") or "")

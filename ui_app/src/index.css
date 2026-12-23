@@ -307,13 +307,6 @@
   transform: translate3d(0, 0, 0);
   transform-origin: center;
   transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1), color 0.45s ease;
-  /* Single tight 8px luminous glow to stay fast on integrated GPUs */
-  filter: brightness(1.32) saturate(1.22) drop-shadow(0 0 8px currentColor);
-}
-
-.light .amigo-orb-core,
-:root:not(.dark) .amigo-orb-core {
-  filter: brightness(1.18) saturate(1.18) contrast(1.06) drop-shadow(0 0 6px currentColor);
 }
 
 @keyframes orb-click-ripple {

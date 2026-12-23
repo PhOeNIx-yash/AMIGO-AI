@@ -558,17 +558,23 @@ class ProactiveIntelligence:
                 ctx_lines.append("- Recently said (DO NOT repeat):\n" + "\n".join(recent_lines))
 
             instruction = (
-                "Decide if there is a genuinely helpful, timely reason to speak to the user right now "
-                "(e.g., drifting off an active focus goal, an upcoming reminder/meeting conflict, severe weather, "
+                "Decide if there is ONE genuinely helpful, timely reason to speak to the user right now "
+                "(e.g., drifting off an active focus goal, an upcoming reminder/meeting conflict, "
                 "or an overdue break after 75+ minutes of continuous work)."
                 if not force
-                else "Write a single genuinely helpful, context-aware check-in based on what the user is currently doing."
+                else "Write a single genuinely helpful, context-aware check-in based on ONE relevant signal from the context."
             )
 
             prompt = (
                 "LIVE CONTEXT:\n"
                 + "\n".join(ctx_lines)
                 + f"\n\n{instruction}\n"
+                "Rules:\n"
+                "- Base the message on ONE single signal only. NEVER blend unrelated context fields "
+                "(for example, never combine weather/air quality with what the user is watching, playing, or reading).\n"
+                "- The user is indoors at their computer: stay silent on routine/mild weather or smog unless it is an "
+                "extreme emergency, and never tell them to wear a mask or bring an umbrella while sitting indoors.\n"
+                "- If nothing genuinely useful and coherent applies, return notify=false.\n"
                 'Output JSON ONLY: {"notify": true/false, "topic": "<short_snake_case_id>", '
                 '"level": "info|suggestion|warning", "message": "<1 warm natural sentence under 18 words>"}'
             )
@@ -576,9 +582,10 @@ class ProactiveIntelligence:
             res = query_local_llm(
                 prompt,
                 system_prompt=(
-                    f"You are Amigo, an intelligent, perceptive desktop companion for {ctx['user_name']}. "
-                    "Notify (notify=true) when there is a genuinely helpful, timely insight "
-                    "(focus drift, upcoming reminder/event, 75+ min without a break, weather/battery heads-up, or a relevant learned habit). "
+                    f"You are Amigo, a calm, perceptive desktop companion for {ctx['user_name']}. "
+                    "Only notify (notify=true) when ONE single, coherent, genuinely helpful insight applies "
+                    "(focus drift, upcoming reminder/event, 75+ min without a break, low battery, or a relevant learned habit). "
+                    "Never mash unrelated context items together (like weather + media/active window). "
                     "Stay silent (notify=false) if nothing actionable or new applies. "
                     "Never repeat recent or dismissed topics. Output valid JSON only."
                 ),

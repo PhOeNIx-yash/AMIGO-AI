@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useMemo, useState, useCallback } from "react";
 import { Orb, type OrbState, type OrbVariant } from "@yogesharc/thinking-orbs";
 import { torus, cube, octahedron, tetrahedron } from "@yogesharc/thinking-orbs/shapes";
-import { mesh, dashes, squares, crosses, halftone, lines, verticalLines } from "@yogesharc/thinking-orbs/renders";
+import { mesh, dashes } from "@yogesharc/thinking-orbs/renders";
 import { AssistantState, ColorTheme, ThinkingOrbStyle } from "../types";
 import { COLOR_THEMES } from "../data/presets";
 import { audioBus } from "../utils/audioBus";
@@ -103,40 +103,40 @@ function getIntentOrbConfig(intent: string | null | undefined, webSearchOrbStyle
     case "ask_document":
     case "local_files":
     case "search_files":
-      return { state: "using", variant: "scroll", render: lines, shapeId: "sphere", renderId: "lines", speed: 1.25, tilt: 20 };
+      return { state: "using", variant: "scroll", shapeId: "sphere", renderId: "dots", speed: 1.1, tilt: 20 };
     case "screen":
     case "read_screen":
     case "take_screenshot":
-      return { state: "using", variant: "zoom", render: crosses, shapeId: "sphere", renderId: "crosses", speed: 1.25, tilt: 20 };
+      return { state: "using", variant: "zoom", shapeId: "sphere", renderId: "dots", speed: 1.1, tilt: 20 };
     case "text_delivery":
     case "generate_content":
     case "rewrite_clipboard":
-      return { state: "using", variant: "type", render: verticalLines, shapeId: "sphere", renderId: "verticalLines", speed: 1.3, tilt: 20 };
+      return { state: "using", variant: "type", shapeId: "sphere", renderId: "dots", speed: 1.15, tilt: 20 };
     case "app_control":
     case "open_app":
     case "close_app":
-      return { state: "using", variant: "snap", render: squares, shapeId: "sphere", renderId: "squares", speed: 1.35, tilt: 20 };
+      return { state: "using", variant: "snap", shapeId: "sphere", renderId: "dots", speed: 1.15, tilt: 20 };
     case "browser":
     case "open_website":
     case "play_youtube":
-      return { state: "background", variant: "spiral", render: mesh, shapeId: "sphere", renderId: "mesh", speed: 1.35, tilt: 20 };
+      return { state: "background", variant: "spiral", shapeId: "sphere", renderId: "dots", speed: 1.15, tilt: 20 };
     case "media":
-      return { state: "background", variant: "default", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.25, tilt: 35 };
+      return { state: "background", variant: "default", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.1, tilt: 35 };
     case "system":
-      return { state: "working", variant: "gyro", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 1.4, tilt: 20 };
+      return { state: "working", variant: "gyro", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 1.2, tilt: 20 };
     case "schedule":
     case "set_timer":
     case "set_reminder":
-      return { state: "waiting", variant: "default", shape: tetrahedron, shapeId: "tetrahedron", renderId: "dots", speed: 1.25, tilt: 20 };
+      return { state: "waiting", variant: "default", shape: tetrahedron, shapeId: "tetrahedron", renderId: "dots", speed: 1.1, tilt: 20 };
     case "mail_calendar":
-      return { state: "using", variant: "scroll", render: halftone, shapeId: "sphere", renderId: "halftone", speed: 1.2, tilt: 20 };
+      return { state: "using", variant: "scroll", shapeId: "sphere", renderId: "dots", speed: 1.05, tilt: 20 };
     case "memory":
-      return { state: "compacting", variant: "fuse", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 1.3, tilt: 20 };
+      return { state: "compacting", variant: "fuse", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 1.15, tilt: 20 };
     case "info":
     case "weather":
-      return { state: "searching", variant: "default", render: dashes, shapeId: "sphere", renderId: "dashes", speed: 1.25, tilt: 20 };
+      return { state: "searching", variant: "default", shapeId: "sphere", renderId: "dots", speed: 1.1, tilt: 20 };
     case "pending_confirmation":
-      return { state: "retrying", variant: "surge", shape: tetrahedron, shapeId: "tetrahedron", renderId: "dots", speed: 1.3, tilt: 20 };
+      return { state: "retrying", variant: "surge", shape: tetrahedron, shapeId: "tetrahedron", renderId: "dots", speed: 1.15, tilt: 20 };
     default:
       return null;
   }
@@ -215,17 +215,17 @@ function getOrbRenderConfig(
 
   // 6. Contact picker / disambiguation
   if (state === "contact_picker") {
-    return { state: "searching", variant: "default", render: halftone, shapeId: "sphere", renderId: "halftone", speed: 1.2, tilt: 20 };
+    return { state: "searching", variant: "default", shapeId: "sphere", renderId: "dots", speed: 1.1, tilt: 20 };
   }
 
   // 7. Generated content: review mode
   if (state === "generated_content") {
-    return { state: "using", variant: "type", render: lines, shapeId: "sphere", renderId: "lines", speed: 1.2, tilt: 20 };
+    return { state: "using", variant: "type", shapeId: "sphere", renderId: "dots", speed: 1.1, tilt: 20 };
   }
 
   // 8. Completed task
   if (state === "completed") {
-    return { state: "waiting", variant: "default", shapeId: "sphere", renderId: "dots", speed: 1.25, tilt: 20 };
+    return { state: "waiting", variant: "default", shapeId: "sphere", renderId: "dots", speed: 1.15, tilt: 20 };
   }
 
   // 9. Idle (default standby): distinct calm look per preset
@@ -233,16 +233,16 @@ function getOrbRenderConfig(
     case "rubik":
       return { state: "reasoning", variant: "twins", shape: cube, shapeId: "cube", renderId: "dots", speed: 1.0, tilt: 20 };
     case "ring":
-      return { state: "working", variant: "default", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.05, tilt: 35 };
+      return { state: "working", variant: "default", shape: torus, shapeId: "torus", renderId: "dots", speed: 1.0, tilt: 35 };
     case "web":
       return { state: "reasoning", variant: "default", render: mesh, shapeId: "sphere", renderId: "mesh", speed: 1.0, tilt: 20 };
     case "morph":
       return { state: "compacting", variant: "default", shape: octahedron, shapeId: "octahedron", renderId: "dots", speed: 0.95, tilt: 20 };
     case "globe":
-      return { state: "searching", variant: "default", render: halftone, shapeId: "sphere", renderId: "halftone", speed: 1.0, tilt: 20 };
+      return { state: "searching", variant: "default", shapeId: "sphere", renderId: "dots", speed: 1.0, tilt: 20 };
     case "orbits":
     default:
-      return { state: "idle", variant: "blink", shapeId: "sphere", renderId: "dots", speed: 1.0, tilt: 25 };
+      return { state: "idle", variant: "blink", shapeId: "sphere", renderId: "dots", speed: 1.0, tilt: 20 };
   }
 }
 
@@ -282,7 +282,6 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
 
   const stageRef = useRef<HTMLDivElement>(null);
   const coreRef = useRef<HTMLDivElement>(null);
-  const glowRef = useRef<HTMLDivElement>(null);
   const audioTargetRef = useRef(0);
   const audioSmoothRef = useRef(0);
   const tiltTargetRef = useRef({ x: 0, y: 0 });
@@ -361,19 +360,14 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
       tiltSmoothRef.current.x += (tiltTargetRef.current.x - tiltSmoothRef.current.x) * tiltAlpha;
       tiltSmoothRef.current.y += (tiltTargetRef.current.y - tiltSmoothRef.current.y) * tiltAlpha;
 
-      // Organic subtle breathing cycle + gentle focus response when prompt dock is hovered/focused
-      const focusBoost = isPromptFocused && state === "idle" ? 0.032 : 0;
-      const breathing = Math.sin(now / 1200) * 0.018;
-      const scale = 1.0 + audioSmoothRef.current * 0.13 + breathing + focusBoost;
-      const glowScale = 1.0 + audioSmoothRef.current * 0.24 + breathing * 1.6 + focusBoost * 2.2;
+      // Subtle focus response when prompt dock is hovered/focused + live mic pulse
+      const focusBoost = isPromptFocused && state === "idle" ? 0.025 : 0;
+      const scale = 1.0 + audioSmoothRef.current * 0.1 + focusBoost;
       const tx = tiltSmoothRef.current.x;
       const ty = tiltSmoothRef.current.y;
 
       if (coreRef.current) {
         coreRef.current.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(3)})`;
-      }
-      if (glowRef.current) {
-        glowRef.current.style.transform = `translate3d(${(tx * 1.4).toFixed(2)}px, ${(ty * 1.4).toFixed(2)}px, 0) scale(${glowScale.toFixed(3)})`;
       }
       raf = requestAnimationFrame(updateVisuals);
     };
@@ -400,25 +394,6 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
         compact ? "compact opacity-0 scale-75 pointer-events-none" : "opacity-100 scale-100"
       } ${isInteractive ? "cursor-pointer pointer-events-auto" : "pointer-events-none"}`}
     >
-      {/* Pure GPU-composited Volumetric Radial Aura (tight luminous core + soft outer bloom) */}
-      <div
-        ref={glowRef}
-        className="absolute w-[22rem] h-[22rem] sm:w-[25rem] sm:h-[25rem] rounded-full pointer-events-none transition-opacity duration-500 overflow-visible will-change-transform"
-        style={{
-          background: isDark
-            ? `radial-gradient(circle, ${orbColor}4d 0%, ${orbColor}26 24%, ${orbColor}0d 48%, transparent 70%)`
-            : `radial-gradient(circle, ${orbColor}36 0%, ${orbColor}18 26%, ${orbColor}06 50%, transparent 70%)`,
-          opacity:
-            state === "listening"
-              ? 1.0
-              : state === "processing" || state === "working"
-                ? 0.92
-                : isPromptFocused
-                  ? 0.95
-                  : 0.78,
-        }}
-      />
-
       {/* Interactive Click Ripple Rings */}
       {ripples.map((id) => (
         <span
@@ -426,8 +401,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
           aria-hidden="true"
           className="orb-ripple-ring absolute w-[12.5rem] h-[12.5rem] rounded-full pointer-events-none"
           style={{
-            border: `1.5px solid ${orbColor}75`,
-            boxShadow: `0 0 18px ${orbColor}40`,
+            border: `1.5px solid ${orbColor}55`,
           }}
         />
       ))}
@@ -445,8 +419,8 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = React.memo(({
           render={orbConfig.render}
           tilt={orbConfig.tilt}
           size={compact ? 120 : 210}
-          density={compact ? 0.75 : 0.85}
-          dotSize={0.86}
+          density={1}
+          dotSize={1}
           speed={orbConfig.speed}
           paused={Boolean(isPaused)}
           label={ariaLabel}

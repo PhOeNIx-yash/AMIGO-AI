@@ -1,19 +1,19 @@
 {
-  "last_weather_check": 1797956466.8978655,
-  "last_calendar_check": 1797956466.8978655,
-  "last_system_check": 1797956887.966813,
-  "last_notification_time": 1797955375.91821,
+  "last_weather_check": 1798043389.850069,
+  "last_calendar_check": 1798043389.850069,
+  "last_system_check": 1798043696.25947,
+  "last_notification_time": 1798026734.3840528,
   "last_priority_alert_time": 0,
   "suggestions_this_hour": 0,
-  "last_hour_reset": 1797954399.8128269,
-  "active_window_start": 1797946603.8778439,
-  "current_window_title": "(10) \ud83d\udd34GTA V | Funny Car Parkour & Face To Face Fun - YouTube and 1 more page - Personal - Microsoft\u200b Edge",
+  "last_hour_reset": 1798043389.850069,
+  "active_window_start": 1798043573.842499,
+  "current_window_title": "Fix Update Error 0x800f0831 - Google Gemini and 2 more pages - Personal - Microsoft\u200b Edge",
   "current_app_name": "msedge",
   "recent_suggestions": [
     {
-      "id": "severe_smog_headup",
-      "text": "Severe smog in Kalkaji Devi; consider opening windows or wearing a mask.",
-      "time": 1797955374.6730685
+      "id": "smog_health_check",
+      "text": "Smog is high; please wear a mask while watching.",
+      "time": 1798026733.139531
     }
   ],
   "learned_patterns": {},
@@ -40,9 +40,10 @@
         "process_diagnostics": 4,
         "manage_files": 6,
         "chat": 26,
-        "play_youtube": 2
+        "play_youtube": 2,
+        "stop_speaking": 1
       },
-      "count": 40,
+      "count": 41,
       "common_action": "chat"
     },
     "3_14": {
@@ -385,9 +386,11 @@
         "chat": 14,
         "list_reminders": 2,
         "stop_speaking": 1,
-        "web_search": 3
+        "web_search": 5,
+        "document_qa": 1,
+        "info": 1
       },
-      "count": 23,
+      "count": 27,
       "common_action": "chat"
     },
     "2_17": {
@@ -395,9 +398,10 @@
         "change_setting": 4,
         "chat": 7,
         "open_app": 1,
-        "web_search": 1
+        "web_search": 3,
+        "stop_speaking": 1
       },
-      "count": 13,
+      "count": 16,
       "common_action": "chat"
     },
     "2_18": {
@@ -573,6 +577,15 @@
       },
       "count": 14,
       "common_action": "stop_speaking"
+    },
+    "2_13": {
+      "actions": {
+        "system": 2,
+        "stop_speaking": 1,
+        "document_qa": 2
+      },
+      "count": 5,
+      "common_action": "system"
     }
   },
   "dismissed_suggestions": [],
